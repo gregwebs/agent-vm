@@ -2005,16 +2005,18 @@ fn the_mode_reaches_every_route() {
 /// writable config directory, a core collision and a `persist` shadow.
 #[test]
 fn protections_refuse_automatic_binds_exactly_as_mount() {
-    let h = Harness::new();
-
     // (a) A bare repository at `$HOME/.pi` holding a protected Pi credential file.
+    let h = Harness::new();
     build_bare_pi(&h);
     let before = h.before();
     let out = h.launch(&[], "shell", &[]);
     h.assert_refused_before_launch_state(&out, &before, "auth.json");
 
     // (b) A bare repository at `$HOME/.config`, which is the writable config
-    //     directory: `rw` is refused, `ro` is accepted.
+    //     directory: `rw` is refused, `ro` is accepted. A fresh harness keeps
+    //     part (a)'s `~/.pi` credential directory from making snapshot-wide
+    //     host-file severity refuse `~/.config` before the config-dir guard.
+    let h = Harness::new();
     build_bare_worktree(&h, &h.home_root.join(".config"));
     std::fs::create_dir_all(h.home_root.join(".config/agent-vm")).unwrap();
     let before = h.before();
@@ -2035,6 +2037,7 @@ fn protections_refuse_automatic_binds_exactly_as_mount() {
     );
 
     // (c) A bare repository at `$HOME` collides with the guest HOME core mount.
+    let h = Harness::new();
     build_bare_worktree(&h, &h.home_root);
     let before = h.before();
     let out = h.launch(&[], "shell", &[]);

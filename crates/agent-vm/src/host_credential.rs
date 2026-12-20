@@ -113,7 +113,9 @@ mod fields;
 pub(crate) const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 
 /// `$HOME`-relative locations of the host credential files shared by launch
-/// capture, snapshots, and the provider table.
+/// capture, snapshots, the provider table, and `protected_host_files` (which
+/// reuses the four non-Pi constants so credential capture and mount protection
+/// cannot drift).
 pub(crate) const ANTHROPIC_HOST_CREDENTIAL_FILE: &str = ".claude/.credentials.json";
 pub(crate) const OPENAI_HOST_CREDENTIAL_FILE: &str = ".codex/auth.json";
 pub(crate) const OPENCODE_HOST_CREDENTIAL_FILE: &str = ".local/share/opencode/auth.json";

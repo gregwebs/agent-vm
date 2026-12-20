@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Amended by [ADR-0091](0091-protect-all-host-credential-mounts.md).
 
 ## Context
 

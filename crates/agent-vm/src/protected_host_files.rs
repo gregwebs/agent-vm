@@ -1,23 +1,22 @@
-//! The host files agent-vm must keep out of every guest mount, and the
-//! decision that says whether a mount would hand one over.
+//! The host credential files agent-vm must keep out of every guest mount, and
+//! the decision that says whether a mount would hand one over.
 //!
-//! Pi (issue #90/#95/#96) keeps imported host credentials **host-side** and
-//! gives the guest placeholders — Pi's mixed credential ownership, an ADR in
-//! another workstream (#91 is closed for its route, not on merit; #360 adopts
-//! the #164 route for the host Codex credential instead). A mount that put Pi's
-//! real `~/.pi/agent/auth.json` in front of the guest would defeat that for the
-//! one tool agent-vm is about to launch, so this module owns the whole of
-//! "which host files must never reach the guest, and is this mount one of the
-//! ways they would".
+//! Agent-vm shields host credentials by keeping them **host-side** and giving
+//! the guest placeholders (ADR-0020, extended to every store by ADR-0091). A
+//! mount that put a real host credential file in front of the guest would
+//! defeat that, so this module owns the whole of "which host files must never
+//! reach the guest, and is this mount one of the ways they would". The table
+//! covers Pi and every other host credential store the launcher shields:
+//! Claude, Codex, OpenCode, GitHub CLI, and Copilot.
 //!
 //! A caller hands in a path or an `fstat` result and gets a verdict; it never
-//! sees `dev`/`ino`, the route set, or Pi's on-disk layout.
+//! sees `dev`/`ino`, the route set, or the host's on-disk layout.
 //! [`ProtectedHostFiles::measure`] is the trusted adapter (all the I/O);
 //! [`exposing_index`] and `config::byte_path_contains` are the pure decisions,
 //! machine-checked per ADR-0018.
 //!
 //! **Why not `host_paths.rs`** (which the issue lists): that module is the
-//! `GuestStateDir`/`atomic_write` primitive for *state* files. Pi path
+//! `GuestStateDir`/`atomic_write` primitive for *state* files. Credential path
 //! knowledge there would couple unrelated concerns.
 
 use std::ffi::OsString;
@@ -35,12 +34,47 @@ use crate::one_line::path as one_line_path;
 /// `$HOME`-relative directory Pi calls its home.
 const PI_HOME_NAME: &str = ".pi";
 
+/// The credential store a protected file belongs to, keyed so severity
+/// statting, remedy scope, and directory spellings use one closed set rather
+/// than repeated path strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CredentialStore {
+    Pi,
+    Claude,
+    Codex,
+    OpenCode,
+    GitHubCli,
+    Copilot,
+}
+
+impl CredentialStore {
+    pub(crate) const ALL: [CredentialStore; 6] = [
+        Self::Pi,
+        Self::Claude,
+        Self::Codex,
+        Self::OpenCode,
+        Self::GitHubCli,
+        Self::Copilot,
+    ];
+
+    /// `$HOME`-relative directory whose existence makes a live bind dangerous
+    /// and whose `:fork` is the narrow safe remedy.
+    pub(crate) fn dir_relative(self) -> &'static str {
+        match self {
+            // `~/.pi` rather than `~/.pi/agent`: preserves the pre-existing
+            // conservative refusal for a newly created Pi home without an
+            // `agent` directory yet.
+            Self::Pi => ".pi",
+            Self::Claude => ".claude",
+            Self::Codex => ".codex",
+            Self::OpenCode => ".local/share/opencode",
+            Self::GitHubCli => ".config/gh",
+            Self::Copilot => ".cache/claude-vm",
+        }
+    }
+}
+
 /// A host file whose bytes must never be reachable from a guest.
-///
-/// Every protected file today belongs to Pi, so each variant carries a `Pi`
-/// prefix that names the owner rather than the file: it is what a second
-/// host's table entry would replace with its own.
-#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProtectedFile {
     /// `~/.pi/agent/auth.json` — the provider credential material.
@@ -52,33 +86,53 @@ pub(crate) enum ProtectedFile {
     /// Not a provider *configuration* file: every value in `accounts` is
     /// credential material (#508).
     PiAntigravityAccounts,
+    ClaudeCredentials,
+    CodexAuth,
+    OpencodeAuth,
+    GhHosts,
+    CopilotToken,
 }
 
 impl ProtectedFile {
-    pub(crate) const ALL: [ProtectedFile; 3] =
-        [Self::PiAuth, Self::PiModels, Self::PiAntigravityAccounts];
+    pub(crate) const ALL: [ProtectedFile; 8] = [
+        Self::PiAuth,
+        Self::PiModels,
+        Self::PiAntigravityAccounts,
+        Self::ClaudeCredentials,
+        Self::CodexAuth,
+        Self::OpencodeAuth,
+        Self::GhHosts,
+        Self::CopilotToken,
+    ];
 
     /// The single source of truth for these paths. The guest-side Pi scanner
-    /// (`#93`) derives `pi/<relative>` from them; a future host-Pi resolver
-    /// should import this table rather than re-spell the paths.
-    fn home_relative(self) -> &'static str {
+    /// keeps its own closed `PiFile` literals, pinned to this table by a test;
+    /// the four non-Pi `host_credential` constants are reused here so
+    /// credential capture and mount protection cannot drift.
+    pub(crate) fn home_relative(self) -> &'static str {
         match self {
+            // Pi literals stay independent of the provider-specific
+            // ANTIGRAVITY_HOST_CREDENTIAL_FILE constant, which could move.
             Self::PiAuth => ".pi/agent/auth.json",
             Self::PiModels => ".pi/agent/models.json",
             Self::PiAntigravityAccounts => ".pi/agent/antigravity-accounts.json",
+            Self::ClaudeCredentials => crate::host_credential::ANTHROPIC_HOST_CREDENTIAL_FILE,
+            Self::CodexAuth => crate::host_credential::OPENAI_HOST_CREDENTIAL_FILE,
+            Self::OpencodeAuth => crate::host_credential::OPENCODE_HOST_CREDENTIAL_FILE,
+            Self::GhHosts => ".config/gh/hosts.yml",
+            Self::CopilotToken => crate::host_credential::COPILOT_HOST_CREDENTIAL_FILE,
         }
     }
 
-    /// The same path relative to the Pi home (`~/.pi`) rather than `$HOME` —
-    /// used by the static fork-omission signal, which positions the file under
-    /// a *resolved* `~/.pi` target as well as under `$HOME`, and by the
-    /// project-scoped guest Pi scanner (#93), which derives `pi/<relative>`.
-    /// Derived from [`Self::home_relative`] so the two spellings cannot drift.
-    pub(crate) fn pi_home_relative(self) -> PathBuf {
-        Path::new(self.home_relative())
-            .strip_prefix(PI_HOME_NAME)
-            .expect("home_relative is always under ~/.pi")
-            .to_path_buf()
+    pub(crate) fn store(self) -> CredentialStore {
+        match self {
+            Self::PiAuth | Self::PiModels | Self::PiAntigravityAccounts => CredentialStore::Pi,
+            Self::ClaudeCredentials => CredentialStore::Claude,
+            Self::CodexAuth => CredentialStore::Codex,
+            Self::OpencodeAuth => CredentialStore::OpenCode,
+            Self::GhHosts => CredentialStore::GitHubCli,
+            Self::CopilotToken => CredentialStore::Copilot,
+        }
     }
 
     /// For operator-facing messages.
@@ -87,23 +141,33 @@ impl ProtectedFile {
             Self::PiAuth => "host Pi credential file",
             Self::PiModels => "host Pi provider-configuration file",
             Self::PiAntigravityAccounts => "host Pi Antigravity account store",
+            Self::ClaudeCredentials => "host Claude credential file",
+            Self::CodexAuth => "host Codex credential file",
+            Self::OpencodeAuth => "host OpenCode credential file",
+            Self::GhHosts => "host GitHub CLI credential file",
+            Self::CopilotToken => "host Copilot token file",
         }
     }
 }
 
-/// How bad an exposure is, decided once by whether `$HOME/.pi` exists.
+/// How bad an exposure is, decided once per snapshot by whether **any**
+/// protected credential directory exists.
 ///
-/// Without this split, *every* user who mounts `$HOME` or `/` — including
-/// users who have never installed Pi — would get a hard error about Pi
-/// credentials. With no `~/.pi` there is nothing to leak today, so that same
-/// route only advises.
+/// Severity is snapshot-wide, not per store: a host with any credential store
+/// (for example `~/.claude`) refuses a live bind of a broad ancestor such as
+/// `~/.config`, whose own credential directory may be absent, because a host
+/// login can create a credential during boot. With no credential directory
+/// present the same route only advises. Per-store severity was rejected
+/// (ADR-0091).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Severity {
-    /// `$HOME/.pi` exists: refuse the launch, whatever the protected files'
-    /// own existence. A live bind is a window onto bytes written *after* boot, and
-    /// `pi auth login` on the host can create `auth.json` inside it.
+    /// Any protected credential directory exists: refuse the launch, whatever
+    /// the protected files' own existence. A live bind is a window onto bytes
+    /// written *after* boot, and a host login can create the credential inside
+    /// it.
     Refuse,
-    /// `$HOME/.pi` is absent: a named, narrow residual risk, not a leak.
+    /// No protected credential directory exists: a named, narrow residual
+    /// risk, not a leak.
     Advise,
 }
 
@@ -116,6 +180,35 @@ struct Route {
     canonical: PathBuf,
     file: ProtectedFile,
     relative: PathBuf,
+    /// Whether the protected file itself existed at measurement: existing
+    /// routes outrank missing-path routes when several files match one root.
+    file_exists: bool,
+}
+
+/// One protected file's named and resolved spellings for static fork omission.
+#[derive(Clone, Debug)]
+struct ProtectedPath {
+    file: ProtectedFile,
+    /// Canonical-home spelling of the protected file.
+    named_path: PathBuf,
+    /// Deepest resolved spelling including any not-yet-existing remainder.
+    resolved_path: Option<PathBuf>,
+}
+
+/// One credential directory's named and resolved spellings, measured once per
+/// store (not once per file) for remedy scope.
+#[derive(Clone, Debug)]
+struct CredentialDir {
+    store: CredentialStore,
+    /// Canonical-home spelling of the credential directory.
+    named: PathBuf,
+    /// Canonicalised credential directory when it resolves.
+    resolved: Option<PathBuf>,
+    /// `(dev, ino)` of the resolved credential directory, so a firmlink or
+    /// bind-mount spelling of the store in a route chain is recognised as the
+    /// same directory even when its pathname is disjoint from `named` and
+    /// `resolved`.
+    identity: Option<(u64, u64)>,
 }
 
 /// One of agent-vm's own binds: *which* bind it is. The role is load-bearing
@@ -144,30 +237,66 @@ impl CoreBind {
 
     /// The remedy for an *exposure* of this bind, in the terms the user
     /// actually controls (the cwd for the project bind, `AGENT_VM_STATE_DIR`
-    /// for state).
-    fn remedy(self, source: &Path, pi_home: Option<&Path>) -> String {
-        match (self, pi_home) {
-            // The common case: the project bind *is* `$HOME`.
-            (Self::ProjectDir, Some(pi_home)) if pi_home.parent() == Some(source) => {
+    /// for state). `root` is the bind root's physical spelling compared
+    /// against `home` and `protected_path`: refusals pass the matched route's
+    /// physical path (canonical, or the route's canonical spelling when a
+    /// firmlink/bind alias made the spellings disjoint) while the refusal
+    /// keeps the supplied source spelling for display. `root_identity` and
+    /// `home_identity` compare a project bind against `$HOME` by physical
+    /// identity across such aliases. `protected_path` is the actually exposed
+    /// resolved path (credential directory or its target, or a symlinked
+    /// credential file's target), so the advice works for symlinked stores
+    /// and files.
+    fn remedy(
+        self,
+        root: &Path,
+        root_identity: Option<(u64, u64)>,
+        home: Option<&Path>,
+        home_identity: Option<(u64, u64)>,
+        protected_path: Option<&Path>,
+    ) -> String {
+        let at_home = match (root_identity, home_identity) {
+            (Some(root_id), Some(home_id)) => root_id == home_id,
+            _ => home == Some(root),
+        };
+        match (self, protected_path) {
+            // Project bind source is the canonicalized cwd; compare to canonical
+            // HOME, not the credential directory's parent (nested stores!).
+            (Self::ProjectDir, Some(_)) if at_home => {
                 "run agent-vm from a project directory instead of $HOME".to_string()
             }
-            (Self::ProjectDir, Some(pi_home)) => format!(
-                "run agent-vm from a project directory outside {}",
-                one_line_path(pi_home)
+            (Self::ProjectDir, Some(dir)) if contains_dir(root, dir) => format!(
+                "run agent-vm from a project directory that does not contain {}",
+                one_line_path(dir)
             ),
-            (Self::StateDir, Some(pi_home)) => {
-                format!(
-                    "point AGENT_VM_STATE_DIR outside {}",
-                    one_line_path(pi_home)
-                )
+            (Self::ProjectDir, Some(dir)) => format!(
+                "run agent-vm from a project directory outside {}",
+                one_line_path(dir)
+            ),
+            (Self::StateDir, Some(dir)) if contains_dir(root, dir) => format!(
+                "point AGENT_VM_STATE_DIR somewhere that does not contain {}",
+                one_line_path(dir)
+            ),
+            (Self::StateDir, Some(dir)) => {
+                format!("point AGENT_VM_STATE_DIR outside {}", one_line_path(dir))
             }
-            (Self::GuestHome, Some(pi_home)) => format!(
+            (Self::GuestHome, Some(dir)) if contains_dir(root, dir) => format!(
+                "move agent-vm's state directory somewhere that does not contain {}",
+                one_line_path(dir)
+            ),
+            (Self::GuestHome, Some(dir)) => format!(
                 "move agent-vm's state directory outside {}",
-                one_line_path(pi_home)
+                one_line_path(dir)
             ),
             (_, None) => "run agent-vm from a directory that does not contain it".to_string(),
         }
     }
+}
+
+/// Whether `source` is a strict ancestor of `dir`: mounting it contains the
+/// credential directory rather than sitting inside or beside it.
+fn contains_dir(source: &Path, dir: &Path) -> bool {
+    dir.starts_with(source) && dir != source
 }
 
 /// One of agent-vm's own binds: the role, and the host directory it exposes.
@@ -194,6 +323,9 @@ pub(crate) struct ProtectedHostFiles {
     /// when neither `$HOME` nor the account record could name a home, which is
     /// what [`Self::require_home`] refuses on.
     pi_home: Option<PathBuf>,
+    /// `(dev, ino)` of the measured home directory, so a project bind spelled
+    /// through a disjoint firmlink/bind alias still compares equal to `$HOME`.
+    home_identity: Option<(u64, u64)>,
     /// Where that name *resolves*, when `~/.pi` is itself a symlink. One
     /// `canonicalize` of one measurement, not an enumeration of spellings
     /// (R4.4.5). The configured spelling above and this one answer two
@@ -201,6 +333,12 @@ pub(crate) struct ProtectedHostFiles {
     /// a `:fork:follow-links` materializes the *named* `.pi/…` spelling, while
     /// a fork root spelled through the target needs the resolved one.
     resolved_pi_home: Option<PathBuf>,
+    /// Per-file named/resolved spellings for static fork omission.
+    /// Fresh-wins on `union`, like routes and Pi-home paths.
+    paths: Vec<ProtectedPath>,
+    /// Per-store named/resolved credential directories for remedy scope.
+    /// Fresh-wins on `union`, like routes and Pi-home paths.
+    dirs: Vec<CredentialDir>,
     severity: Severity,
     routes: Vec<Route>,
     /// `(dev, ino)` of the protected files themselves (not their ancestors),
@@ -219,8 +357,17 @@ pub(crate) struct Exposure {
     pub(crate) host_path: PathBuf,
     /// The root's canonical path. Printed, so a `--mount /tmp/…` spelling on
     /// macOS does not read as a different directory from the canonical file
-    /// path beside it, and consulted for the remedy below.
+    /// path beside it.
     pub(crate) root: PathBuf,
+    /// The root spelling used for physical containment in remedies: the
+    /// matched route's canonical path when the root hit only by identity
+    /// across a disjoint firmlink/bind alias, otherwise `root`. Kept separate
+    /// from the printed `root` so the supplied alias spelling is not mistaken
+    /// for a lexically disjoint directory in the remedy.
+    physical_root: PathBuf,
+    /// `(dev, ino)` of the root, for physical `$HOME` equality across aliases.
+    root_dev: u64,
+    root_ino: u64,
     /// Its path inside this mount root (`""` = the root *is* the file).
     pub(crate) relative: PathBuf,
     /// Whether the root is a regular file. A file root has **no** `:fork`
@@ -293,7 +440,10 @@ impl ProtectedHostFiles {
             return Ok(Self {
                 host_home: None,
                 pi_home: None,
+                home_identity: None,
                 resolved_pi_home: None,
+                paths: Vec::new(),
+                dirs: Vec::new(),
                 severity: Severity::Advise,
                 routes: Vec::new(),
                 identity_ids: Vec::new(),
@@ -302,14 +452,20 @@ impl ProtectedHostFiles {
         };
         let base = match fs::canonicalize(home) {
             Ok(path) => path,
-            // A `$HOME` that does not exist cannot contain Pi state. Treated as
-            // an empty route set, not an error: `require_home` is about `$HOME`
-            // being *unset*, and a nonexistent source is already rejected by
-            // the pre-existing "validating --mount source" check.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => home.to_path_buf(),
+            // A `$HOME` that does not exist (or cannot resolve through a
+            // non-directory) cannot contain protected credential files.
+            // Treated as an empty route set, not an error: `require_home` is
+            // about `$HOME` being *unset*, and a nonexistent source is already
+            // rejected by the pre-existing "validating --mount source" check.
+            Err(error) if is_absent(&error) => home.to_path_buf(),
             Err(error) => {
                 return Err(error).context(cannot_determine(home));
             }
+        };
+        let home_identity = match fs::metadata(&base) {
+            Ok(metadata) => Some((metadata.dev(), metadata.ino())),
+            Err(error) if is_absent(&error) => None,
+            Err(error) => return Err(error).context(cannot_determine(&base)),
         };
         let pi_home = base.join(PI_HOME_NAME);
         // Where that name resolves, when `~/.pi` is itself a symlink. One
@@ -319,18 +475,46 @@ impl ProtectedHostFiles {
         // recognise the target spelling too, and so a fork root spelled
         // through the target still gets the static signal.
         let resolved_pi_home = pi_home.canonicalize().ok();
-        let severity = match fs::symlink_metadata(&pi_home) {
-            // Existence of the *files* is irrelevant: the Pi home is what makes
-            // a live window dangerous (see `Severity`).
-            Ok(_) => Severity::Refuse,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Severity::Advise,
-            Err(error) => {
-                return Err(error).context(cannot_determine(&pi_home));
-            }
-        };
+        let mut severity = Severity::Advise;
+        let mut dirs = Vec::new();
+        for store in CredentialStore::ALL {
+            let named = base.join(store.dir_relative());
+            // Existence of the *files* is irrelevant: the credential directory
+            // is what makes a live window dangerous (see `Severity`). Do not
+            // short-circuit after `Refuse`; an unreadable other credential
+            // directory must still fail closed.
+            let resolved = match fs::symlink_metadata(&named) {
+                Ok(_) => {
+                    severity = Severity::Refuse;
+                    // Best-effort resolved spelling, mirroring
+                    // `resolved_pi_home`; only used to recognise a remedy's
+                    // target spelling, never to decide protection.
+                    named.canonicalize().ok()
+                }
+                Err(error) if is_absent(&error) => None,
+                Err(error) => return Err(error).context(cannot_determine(&named)),
+            };
+            let identity = fs::metadata(&named)
+                .ok()
+                .filter(|metadata| metadata.is_dir())
+                .map(|metadata| (metadata.dev(), metadata.ino()));
+            dirs.push(CredentialDir {
+                store,
+                named,
+                resolved,
+                identity,
+            });
+        }
         let mut routes = Vec::new();
+        let mut paths = Vec::new();
         for file in ProtectedFile::ALL {
-            routes.extend(measure_file(&base, file)?);
+            let measured = measure_file(&base, file)?;
+            routes.extend(measured.routes);
+            paths.push(ProtectedPath {
+                file,
+                named_path: base.join(file.home_relative()),
+                resolved_path: measured.resolved_path,
+            });
         }
         let mut identity_ids = Vec::new();
         let mut identity_files = Vec::new();
@@ -348,7 +532,10 @@ impl ProtectedHostFiles {
         Ok(Self {
             host_home: Some(home.to_path_buf()),
             pi_home: Some(pi_home),
+            home_identity,
             resolved_pi_home,
+            paths,
+            dirs,
             severity,
             routes,
             identity_ids,
@@ -376,13 +563,14 @@ impl ProtectedHostFiles {
     ///
     /// Identities are deduplicated by `(dev, ino, file)`, which is their key.
     ///
-    /// The routes, the configured Pi home and the resolved Pi home are
-    /// **fresh-wins** — `other`'s (`refreshed` measures the copy point last)
-    /// (R3.5). A historical *pathname* is deliberately never retained: a
-    /// positively identified inode is omitted wherever it appears, but a path
-    /// that named a credential earlier in the same launch is not omitted by
-    /// that history alone, so a new unrelated inode at a former credential path
-    /// is copied (the drop ruling's cost, pinned in §7.7.4).
+    /// The routes, static paths, credential directories, the configured Pi
+    /// home and the resolved Pi home are **fresh-wins** — `other`'s
+    /// (`refreshed` measures the copy point last) (R3.5). A historical
+    /// *pathname* is deliberately never retained: a positively identified inode
+    /// is omitted wherever it appears, but a path that named a credential
+    /// earlier in the same launch is not omitted by that history alone, so a
+    /// new unrelated inode at a former credential path is copied (the drop
+    /// ruling's cost, pinned in §7.7.4).
     pub(crate) fn union(&self, other: &Self) -> Self {
         let mut identity_ids = self.identity_ids.clone();
         let mut identity_files = self.identity_files.clone();
@@ -399,9 +587,12 @@ impl ProtectedHostFiles {
             // Fresh-wins (R3.5): the copy point's measurement describes the
             // world the copy is about to read.
             pi_home: other.pi_home.clone(),
+            home_identity: other.home_identity.or(self.home_identity),
             resolved_pi_home: other.resolved_pi_home.clone(),
-            // The more protective verdict wins; a `~/.pi` present in either
-            // snapshot is enough to make a live window dangerous.
+            paths: other.paths.clone(),
+            dirs: other.dirs.clone(),
+            // The more protective verdict wins; a credential directory present
+            // in either snapshot is enough to make a live window dangerous.
             severity: if self.severity == Severity::Refuse || other.severity == Severity::Refuse {
                 Severity::Refuse
             } else {
@@ -414,8 +605,8 @@ impl ProtectedHostFiles {
     }
 
     /// Fail closed when a launch declares mounts we cannot reason about:
-    /// without a home we cannot locate the Pi home (it may still exist on disk
-    /// under a daemon or CI), so we cannot decide.
+    /// without a home we cannot locate any host credential store (they may
+    /// still exist on disk under a daemon or CI), so we cannot decide.
     ///
     /// This is the **fallback** path only. `run.rs` resolves the launch's home
     /// as `$HOME`, or the account record's `pw_dir` when `$HOME` is unset, so
@@ -425,7 +616,7 @@ impl ProtectedHostFiles {
         if self.pi_home.is_none() && mount_count > 0 {
             bail!(
                 "neither $HOME nor the account record could name your home directory, so agent-vm \
-                 cannot tell whether a --mount would expose host Pi credential files. Set HOME, \
+                 cannot tell whether a --mount would expose host credential files. Set HOME, \
                  or drop --mount."
             );
         }
@@ -468,26 +659,93 @@ impl ProtectedHostFiles {
     }
 
     /// The static half of [`Self::relatives_under`]: where each protected file
-    /// *would* sit under `root`, from the path table alone — the configured
-    /// `~/.pi` and, when `~/.pi` is a symlink, the target it resolved to. It
-    /// reads no measured route and no `(dev, ino)`, so it holds for a root no
-    /// measurement saw. It is a *supplement*: a hardlink or a symlinked
-    /// credential target the table cannot name is still covered only by the
-    /// measured identity, and an *aliased* root spelling is folded by
-    /// `matches_at`'s identity arm, never here (R4.3, S6′).
+    /// *would* sit under `root`, from the per-file named and resolved spellings
+    /// alone. It reads no measured route and no `(dev, ino)`, so it holds for a
+    /// root no measurement saw, a file created after measurement, or a fork
+    /// root recreated or renamed after measurement. It is a *supplement*: a
+    /// hardlink or an arbitrary symlink target the table cannot name is still
+    /// covered only by the measured identity, and an *aliased* root spelling is
+    /// folded by `matches_at`'s identity arm, never here (R4.3, S6′).
     fn static_relatives(&self, root: &Path) -> Vec<(PathBuf, ProtectedFile)> {
         let mut relatives = Vec::new();
-        for pi_home in [self.pi_home.as_deref(), self.resolved_pi_home.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            for file in ProtectedFile::ALL {
-                if let Ok(relative) = pi_home.join(file.pi_home_relative()).strip_prefix(root) {
-                    push_relative(&mut relatives, relative.to_path_buf(), file);
+        for path in &self.paths {
+            for candidate in [Some(&path.named_path), path.resolved_path.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(relative) = candidate.strip_prefix(root) {
+                    push_relative(&mut relatives, relative.to_path_buf(), path.file);
                 }
             }
         }
         relatives
+    }
+
+    /// Is the exposure root at/inside this protected file's credential
+    /// directory (or its resolved symlink target)? Scopes the `:fork` remedy
+    /// to stores the user can safely fork. Besides the named and resolved
+    /// spellings, a route in the store's physical path family (one with the
+    /// credential directory's `(dev, ino)`) folds a credential-file symlink
+    /// target that crossed a firmlink/bind alias into the same comparison.
+    fn inside_credential_dir(&self, exposure: &Exposure) -> bool {
+        let root = &exposure.physical_root;
+        self.dirs
+            .iter()
+            .filter(|dir| dir.store == exposure.file.store())
+            .any(|dir| {
+                if root.starts_with(&dir.named)
+                    || dir
+                        .resolved
+                        .as_deref()
+                        .is_some_and(|resolved| root.starts_with(resolved))
+                {
+                    return true;
+                }
+                let Some(identity) = dir.identity else {
+                    return false;
+                };
+                (exposure.root_dev, exposure.root_ino) == identity
+                    || self.routes.iter().any(|route| {
+                        (route.dev, route.ino) == identity && root.starts_with(&route.canonical)
+                    })
+            })
+    }
+
+    /// The resolved path a core-bind remedy should name for this exposure.
+    /// Use the exposed credential directory (its resolved symlink target when
+    /// the store is a symlink) while the exposed file sits under it; otherwise
+    /// use the exposed file's own resolved path, because a credential file
+    /// symlinked to an external target cannot be avoided by naming the store
+    /// directory alone.
+    fn remedy_scope<'a>(&'a self, exposure: &'a Exposure) -> Option<&'a Path> {
+        if let Some(dir) = self
+            .dirs
+            .iter()
+            .find(|dir| dir.store == exposure.file.store())
+        {
+            if let Some(resolved) = dir.resolved.as_deref()
+                && exposure.host_path.starts_with(resolved)
+            {
+                return Some(resolved);
+            }
+            if exposure.host_path.starts_with(&dir.named) {
+                return Some(dir.named.as_path());
+            }
+            if let Some(identity) = dir.identity
+                && let Some(store_route) = self.routes.iter().find(|route| {
+                    (route.dev, route.ino) == identity
+                        && exposure.host_path.starts_with(&route.canonical)
+                })
+            {
+                return Some(store_route.canonical.as_path());
+            }
+        }
+        Some(exposure.host_path.as_path())
+    }
+
+    /// Canonical `$HOME` (parent of the canonical `~/.pi` spelling).
+    fn canonical_home(&self) -> Option<&Path> {
+        self.pi_home.as_deref().and_then(Path::parent)
     }
 
     /// Advisory-only: is `root` at/inside the host Pi home? Recognises the two
@@ -537,8 +795,8 @@ impl ProtectedHostFiles {
     ) -> String {
         if exposure.severity == Severity::Advise {
             return format!(
-                "==> {source_spelling} would expose host Pi credentials if you run `pi auth \
-                 login` on the host; there is no ~/{PI_HOME_NAME} today"
+                "==> {source_spelling} would expose host credential files if you create a \
+                 host login; no protected credential directory exists today"
             );
         }
         let discovered = match discovered_by {
@@ -547,7 +805,7 @@ impl ProtectedHostFiles {
         };
         format!(
             "{subject} {source_spelling} would expose the {} {}{}{discovered}\n\
-             agent-vm keeps host Pi credentials host-side and gives the guest placeholders.\n\
+             agent-vm keeps host credentials host-side and gives the guest placeholders.\n\
              {}",
             exposure.file.description(),
             one_line_path(&exposure.host_path),
@@ -562,21 +820,21 @@ impl ProtectedHostFiles {
     /// roots: forking `$HOME` copies every *other* secret in it into project
     /// state (a worse exposure than the live bind being refused), and a
     /// regular file cannot be forked at all — `:fork` sources must be
-    /// directories. `:fork` is exactly right at or inside the Pi home, which
-    /// is the case it was written for.
+    /// directories. `:fork` is exactly right at or inside that protected
+    /// file's credential directory.
     fn remedy(&self, source_spelling: &str, exposure: &Exposure) -> String {
         if exposure.is_file {
             return "Mount a different source instead: this file cannot be mounted at all."
                 .to_string();
         }
-        if self.inside_pi_home(&exposure.root) {
+        if self.inside_credential_dir(exposure) {
             return format!(
                 "Use `--mount {source_spelling}:fork` (a fork copies the source once and omits \
                  that file), or mount a path that does not contain it."
             );
         }
-        // Broad (an ancestor *above* the Pi home: `$HOME`, `/`) or an
-        // unrelated branch (a symlinked Pi home's target parent). Forking it
+        // Broad (an ancestor *above* the credential directory: `$HOME`, `/`)
+        // or an unrelated branch (a symlinked store's target parent). Forking it
         // would copy everything under the source — including every other
         // secret there — into writable project state.
         format!(
@@ -598,7 +856,13 @@ impl ProtectedHostFiles {
             exposure.file.description(),
             one_line_path(&exposure.host_path),
             inside(exposure),
-            source.bind.remedy(&source.path, self.pi_home()),
+            source.bind.remedy(
+                &exposure.physical_root,
+                Some((exposure.root_dev, exposure.root_ino)),
+                self.canonical_home(),
+                self.home_identity,
+                self.remedy_scope(exposure),
+            ),
         )
     }
 
@@ -639,7 +903,13 @@ impl ProtectedHostFiles {
              host Pi state and host changes cannot leak in",
             source.bind.description(),
             one_line_path(&source.path),
-            source.bind.remedy(&source.path, self.pi_home()),
+            source.bind.remedy(
+                &source.path,
+                None,
+                self.canonical_home(),
+                self.home_identity,
+                self.pi_home(),
+            ),
         )];
         advisories.extend(self.platform_artifact_advisories());
         advisories
@@ -661,9 +931,10 @@ impl ProtectedHostFiles {
             .unwrap_or_default()
     }
 
-    /// Every route `root` hits, deepest first — the live-bind path
-    /// (advisories, refusals, [`Self::exposure`]). Stats and canonicalizes the
-    /// caller's spelling, then delegates to [`Self::matches_at`].
+    /// Every route `root` hits, existing protected files first, then deepest
+    /// resolved canonical route first — the live-bind path (advisories,
+    /// refusals, [`Self::exposure`]). Stats and canonicalizes the caller's
+    /// spelling, then delegates to [`Self::matches_at`].
     fn matches(&self, root: &Path) -> Result<Vec<Exposure>> {
         let metadata = match fs::metadata(root) {
             Ok(metadata) => metadata,
@@ -684,11 +955,12 @@ impl ProtectedHostFiles {
     }
 
     /// The pure decision: every measured route a root described by its
-    /// canonical pathname and `(dev, ino, is_file)` hits, deepest first. No
-    /// syscalls — the copier's path calls this with the values
+    /// canonical pathname and `(dev, ino, is_file)` hits, routes whose
+    /// protected file exists first, then deepest resolved canonical route
+    /// first. No syscalls — the copier's path calls this with the values
     /// [`ResolvedRoot::resolve`] captured, and no body here re-resolves.
     fn matches_at(&self, canonical: &Path, dev: u64, ino: u64, is_file: bool) -> Vec<Exposure> {
-        let mut hits = Vec::new();
+        let mut hits: Vec<(bool, usize, Exposure)> = Vec::new();
         for route in &self.routes {
             // Identity folds aliases paths cannot: `canonicalize` does not fold
             // macOS firmlinks or Linux host bind mounts, so an aliased root
@@ -720,22 +992,48 @@ impl ProtectedHostFiles {
                     .unwrap_or(Path::new("")),
                 &route.relative,
             );
-            hits.push(Exposure {
-                file: route.file,
-                host_path: relative_from(&route.canonical, &route.relative),
-                root: canonical.to_path_buf(),
-                relative,
-                is_file,
-                severity: self.severity,
-            });
+            // The route's canonical path is a physical spelling of the same
+            // directory when identity matched a disjoint alias; using it for
+            // remedy containment keeps the comparison in the same path family
+            // as the protected path and resolved store target.
+            let physical_root = if identity {
+                route.canonical.clone()
+            } else {
+                canonical.to_path_buf()
+            };
+            hits.push((
+                route.file_exists,
+                route.canonical.components().count(),
+                Exposure {
+                    file: route.file,
+                    host_path: relative_from(&route.canonical, &route.relative),
+                    root: canonical.to_path_buf(),
+                    physical_root,
+                    root_dev: dev,
+                    root_ino: ino,
+                    relative,
+                    is_file,
+                    severity: self.severity,
+                },
+            ));
         }
-        hits
+        // Existing protected files first, then deepest resolved canonical
+        // route; stable sort keeps `ProtectedFile::ALL` order for ties.
+        hits.sort_by_key(|(exists, depth, _)| {
+            (std::cmp::Reverse(*exists), std::cmp::Reverse(*depth))
+        });
+        hits.into_iter().map(|(_, _, exposure)| exposure).collect()
     }
 }
 
+struct MeasuredFile {
+    routes: Vec<Route>,
+    resolved_path: Option<PathBuf>,
+}
+
 /// The traversal half of `measure`: the ancestor chain of one protected file's
-/// resolved path, deepest first.
-fn measure_file(base: &Path, file: ProtectedFile) -> Result<Vec<Route>> {
+/// resolved path, deepest first, plus that deepest resolved spelling.
+fn measure_file(base: &Path, file: ProtectedFile) -> Result<MeasuredFile> {
     let relative = Path::new(file.home_relative());
     let components: Vec<OsString> = relative.iter().map(|part| part.to_os_string()).collect();
     let mut resolved = fs::canonicalize(base).ok();
@@ -753,13 +1051,14 @@ fn measure_file(base: &Path, file: ProtectedFile) -> Result<Vec<Route>> {
                     resolved = Some(cursor.clone());
                     consumed = index + 1;
                 }
-                // A **dangling** symlink: the component exists, but resolves
-                // nowhere, so there is nothing at the target to protect. Stop
-                // descending exactly as for `ENOENT` — the last resolvable
-                // ancestor keeps the literal remainder, and it is that
-                // ancestor (not the link's target) a mount could still expose.
-                // Any other resolution error stays a hard failure.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                // A **dangling** symlink, or one whose target crosses a
+                // regular-file ancestor (`ENOENT`/`ENOTDIR`): there is nothing
+                // at the target to protect. Stop descending exactly as for an
+                // absent component — the last resolvable ancestor keeps the
+                // literal remainder, and it is that ancestor (not the link's
+                // target) a mount could still expose. Any other resolution
+                // error (`EACCES`, `ELOOP`) stays a hard failure.
+                Err(error) if is_absent(&error) => break,
                 Err(error) => {
                     return Err(error).context(cannot_determine(&candidate));
                 }
@@ -767,16 +1066,21 @@ fn measure_file(base: &Path, file: ProtectedFile) -> Result<Vec<Route>> {
             // The file does not exist yet: the last existing ancestor carries
             // the literal remainder. This is what protects a Pi home whose
             // `auth.json` appears only later (`pi auth login` during a boot).
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) if is_absent(&error) => break,
             Err(error) => {
                 return Err(error).context(cannot_determine(&candidate));
             }
         }
     }
     let Some(mut node) = resolved else {
-        return Ok(Vec::new());
+        return Ok(MeasuredFile {
+            routes: Vec::new(),
+            resolved_path: None,
+        });
     };
+    let file_exists = consumed == components.len();
     let mut remainder: PathBuf = components[consumed..].iter().collect();
+    let resolved_path = Some(relative_from(&node, &remainder));
     let mut routes = Vec::new();
     loop {
         let metadata = fs::symlink_metadata(&node).context(cannot_determine(&node))?;
@@ -789,6 +1093,7 @@ fn measure_file(base: &Path, file: ProtectedFile) -> Result<Vec<Route>> {
                 canonical: node.clone(),
                 file,
                 relative: remainder.clone(),
+                file_exists,
             });
         }
         let Some(parent) = node.parent() else { break };
@@ -804,7 +1109,21 @@ fn measure_file(base: &Path, file: ProtectedFile) -> Result<Vec<Route>> {
         }
         node = parent.to_path_buf();
     }
-    Ok(routes)
+    Ok(MeasuredFile {
+        routes,
+        resolved_path,
+    })
+}
+
+/// `ENOENT` and `ENOTDIR` both mean the path does not exist: under a
+/// non-directory ancestor (for example a `~/.config` file, or a symlink target
+/// crossing one) no protected file can exist, so it is treated as absent
+/// rather than undecidable.
+fn is_absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 fn cannot_determine(path: &Path) -> String {
@@ -934,7 +1253,7 @@ mod tests {
 
     #[test]
     fn measure_records_routes_deepest_first() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         write(&home.join(".pi/agent/auth.json"), "{\"token\":\"t\"}");
         write(&home.join(".pi/agent/models.json"), "{}");
         let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
@@ -973,7 +1292,7 @@ mod tests {
     /// recreated root, for **both** protected files.
     #[test]
     fn relatives_under_names_protected_files_the_measurement_never_saw() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         // No `~/.pi` at measurement time: the route set ends at `$HOME`.
         let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
         // A host writer recreates the Pi home with a credential *after*
@@ -996,7 +1315,7 @@ mod tests {
     /// sibling whose name is a byte prefix of the Pi home get no signal.
     #[test]
     fn relatives_under_static_signal_respects_component_boundaries() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         write(&home.join(".pi/agent/auth.json"), "{\"token\":\"t\"}");
         let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
 
@@ -1034,6 +1353,7 @@ mod tests {
             canonical: PathBuf::from("/alias/pi"),
             file: ProtectedFile::PiAuth,
             relative: PathBuf::from("agent/auth.json"),
+            file_exists: true,
         };
         let fresh_route = Route {
             dev: 3,
@@ -1041,11 +1361,37 @@ mod tests {
             canonical: PathBuf::from("/host-bind/pi"),
             file: ProtectedFile::PiModels,
             relative: PathBuf::from("agent/models.json"),
+            file_exists: true,
+        };
+        let self_path = ProtectedPath {
+            file: ProtectedFile::PiAuth,
+            named_path: PathBuf::from("/home/.pi/agent/auth.json"),
+            resolved_path: None,
+        };
+        let fresh_path = ProtectedPath {
+            file: ProtectedFile::PiModels,
+            named_path: PathBuf::from("/home/.pi/agent/models.json"),
+            resolved_path: None,
+        };
+        let self_dir = CredentialDir {
+            store: CredentialStore::Pi,
+            named: PathBuf::from("/home/.pi"),
+            resolved: Some(PathBuf::from("/ext/pi")),
+            identity: Some((9, 10)),
+        };
+        let fresh_dir = CredentialDir {
+            store: CredentialStore::Pi,
+            named: PathBuf::from("/home/.pi"),
+            resolved: Some(PathBuf::from("/other/pi")),
+            identity: Some((11, 12)),
         };
         let self_snapshot = ProtectedHostFiles {
             host_home: Some(PathBuf::from("/home")),
             pi_home: Some(PathBuf::from("/home/.pi")),
+            home_identity: Some((5, 6)),
             resolved_pi_home: Some(PathBuf::from("/ext/pi")),
+            paths: vec![self_path],
+            dirs: vec![self_dir],
             severity: Severity::Advise,
             routes: vec![self_route],
             identity_ids: vec![(1, 2)],
@@ -1054,7 +1400,10 @@ mod tests {
         let fresh = ProtectedHostFiles {
             host_home: Some(PathBuf::from("/home")),
             pi_home: Some(PathBuf::from("/home/.pi")),
+            home_identity: Some((7, 8)),
             resolved_pi_home: Some(PathBuf::from("/other/pi")),
+            paths: vec![fresh_path],
+            dirs: vec![fresh_dir],
             severity: Severity::Refuse,
             routes: vec![fresh_route],
             identity_ids: vec![(3, 4)],
@@ -1077,10 +1426,20 @@ mod tests {
         );
         assert_eq!(unioned.routes[0].canonical, PathBuf::from("/host-bind/pi"));
         assert_eq!(unioned.pi_home(), Some(Path::new("/home/.pi")));
+        assert_eq!(unioned.home_identity, Some((7, 8)));
         assert_eq!(
             unioned.resolved_pi_home.as_deref(),
             Some(Path::new("/other/pi"))
         );
+        // Static paths and credential directories are fresh-wins too.
+        assert_eq!(unioned.paths.len(), 1);
+        assert_eq!(unioned.paths[0].file, ProtectedFile::PiModels);
+        assert_eq!(unioned.dirs.len(), 1);
+        assert_eq!(
+            unioned.dirs[0].resolved.as_deref(),
+            Some(Path::new("/other/pi"))
+        );
+        assert_eq!(unioned.dirs[0].identity, Some((11, 12)));
         assert_eq!(unioned.severity, Severity::Refuse);
     }
 
@@ -1097,7 +1456,7 @@ mod tests {
     /// the routes (§7.7.5).
     #[test]
     fn refreshes_do_not_grow_the_relative_set() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         write(&home.join(".pi/agent/auth.json"), "{}");
         let root = resolve_root(&home.join(".pi"));
         let mut snapshot = ProtectedHostFiles::measure(Some(&home)).unwrap();
@@ -1117,6 +1476,62 @@ mod tests {
     /// against a real directory (R3.3: never a struct literal).
     fn resolve_root(path: &Path) -> ResolvedRoot {
         ResolvedRoot::resolve(path, Declaration::Argv).unwrap()
+    }
+
+    fn identity_alias_route(
+        dev: u64,
+        ino: u64,
+        canonical: &str,
+        file: ProtectedFile,
+        relative: &str,
+    ) -> Route {
+        Route {
+            dev,
+            ino,
+            canonical: PathBuf::from(canonical),
+            file,
+            relative: PathBuf::from(relative),
+            file_exists: true,
+        }
+    }
+
+    /// A snapshot whose routes and resolved credential directory live under
+    /// `home` on one physical spelling; the test supplies a disjoint canonical
+    /// alias path with the same `(dev, ino)` to `matches_at`, as a macOS
+    /// firmlink or Linux bind mount produces.
+    type ResolvedDirSpec<'a> = (CredentialStore, &'a str, Option<(u64, u64)>);
+
+    fn identity_alias_snapshot(
+        home: &str,
+        home_identity: Option<(u64, u64)>,
+        routes: Vec<Route>,
+        resolved_dirs: &[ResolvedDirSpec<'_>],
+    ) -> ProtectedHostFiles {
+        let base = PathBuf::from(home);
+        let dirs = CredentialStore::ALL
+            .into_iter()
+            .map(|store| {
+                let resolved = resolved_dirs.iter().find(|(s, _, _)| *s == store);
+                CredentialDir {
+                    store,
+                    named: base.join(store.dir_relative()),
+                    resolved: resolved.map(|(_, path, _)| PathBuf::from(path)),
+                    identity: resolved.and_then(|(_, _, identity)| *identity),
+                }
+            })
+            .collect();
+        ProtectedHostFiles {
+            host_home: Some(base.clone()),
+            pi_home: Some(base.join(PI_HOME_NAME)),
+            home_identity,
+            resolved_pi_home: None,
+            paths: Vec::new(),
+            dirs,
+            severity: Severity::Refuse,
+            routes,
+            identity_ids: Vec::new(),
+            identity_files: Vec::new(),
+        }
     }
 
     /// A config entry's fork root is named and escaped, so a newline in the
@@ -1187,7 +1602,7 @@ mod tests {
     /// *files* would pass every other test and fail this one.
     #[test]
     fn missing_pi_files_still_protect_their_ancestors() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         fs::create_dir(home.join(".pi")).unwrap();
         assert!(!home.join(".pi/agent").exists());
         let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
@@ -1214,16 +1629,21 @@ mod tests {
     /// route set is the *target's* branch — the ancestor chain, not `$HOME`.
     #[test]
     fn symlinked_pi_home_is_protected_at_its_target_not_at_home() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         let target_root = tempfile::tempdir().unwrap();
         let target_canonical = target_root.path().canonicalize().unwrap();
         fs::create_dir(target_canonical.join("pi")).unwrap();
         std::os::unix::fs::symlink(target_canonical.join("pi"), home.join(".pi")).unwrap();
         let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
 
+        // `$HOME` has routes for the missing non-Pi credential paths, but no
+        // Pi route: the Pi chain restarts at the link target.
+        let home_matches = protected.matches(&home).unwrap();
         assert!(
-            protected.exposure(&home).unwrap().is_none(),
-            "$HOME dangles"
+            home_matches
+                .iter()
+                .all(|exposure| exposure.file.store() != CredentialStore::Pi),
+            "$HOME must not expose Pi files through a dangling link: {home_matches:?}"
         );
         assert!(
             protected
@@ -1236,7 +1656,7 @@ mod tests {
 
     #[test]
     fn symlinked_credential_file_out_of_home_is_protected_at_its_target() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         let secrets = tempfile::tempdir().unwrap();
         let secrets_canonical = secrets.path().canonicalize().unwrap();
         write(&secrets_canonical.join("auth.json"), "{\"token\":\"t\"}");
@@ -1255,7 +1675,7 @@ mod tests {
 
     #[test]
     fn hardlink_and_symlink_aliases_hit_by_identity() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         write(&home.join(".pi/agent/auth.json"), "{\"token\":\"t\"}");
         // A hardlink under an unrelated name, and a symlink alias to the Pi
         // home. Neither alias path is a string prefix of the real path, so a
@@ -1292,7 +1712,7 @@ mod tests {
     /// its own, and this is the string a test elsewhere can rely on.
     #[test]
     fn refusal_message_names_the_file_and_the_fork_remedy() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         write(&home.join(".pi/agent/auth.json"), "{\"token\":\"t\"}");
         let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
         let exposure = protected.exposure(&home.join(".pi")).unwrap().unwrap();
@@ -1304,7 +1724,7 @@ mod tests {
             format!(
                 "--mount ~/.pi would expose the host Pi credential file {home}/.pi/agent/auth.json \
                  (as agent/auth.json inside {home}/.pi)\n\
-                 agent-vm keeps host Pi credentials host-side and gives the guest placeholders.\n\
+                 agent-vm keeps host credentials host-side and gives the guest placeholders.\n\
                  Use `--mount ~/.pi:fork` (a fork copies the source once and omits that file), \
                  or mount a path that does not contain it.",
                 home = home.display()
@@ -1358,7 +1778,7 @@ mod tests {
     /// credential lives on a volume that is not mounted today.
     #[test]
     fn dangling_symlink_stops_the_descent_without_an_error() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         write(&home.join(".pi/agent/other.json"), "{}");
         let missing = home.join("nowhere/auth.json");
         std::os::unix::fs::symlink(&missing, home.join(".pi/agent/auth.json")).unwrap();
@@ -1396,7 +1816,7 @@ mod tests {
         // mismatches before the separator. A route whose canonical path merely
         // *begins with* the root's bytes has to be constructed: make `~/.pi` a
         // symlink to `<tmp>/pistachio/pi` and mount the sibling `<tmp>/pi`.
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         let target_root = tempfile::tempdir().unwrap();
         let target = target_root.path().canonicalize().unwrap();
         write(&target.join("pistachio/pi/agent/auth.json"), "{}");
@@ -1422,7 +1842,7 @@ mod tests {
         if unsafe { libc::geteuid() } == 0 {
             return; // mode 0 is not restrictive for root
         }
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         write(&home.join(".pi/agent/auth.json"), "{\"token\":\"t\"}");
         use std::os::unix::fs::PermissionsExt;
         let agent = home.join(".pi/agent");
@@ -1437,7 +1857,7 @@ mod tests {
 
     #[test]
     fn absent_pi_home_downgrades_to_advice() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
 
         let exposure = protected.exposure(&home).unwrap().unwrap();
@@ -1467,7 +1887,7 @@ mod tests {
 
     #[test]
     fn models_json_is_protected_independently() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         write(&home.join(".pi/agent/models.json"), "{}");
         let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
 
@@ -1486,7 +1906,7 @@ mod tests {
     /// bind's cwd remedy would be useless advice for it.
     #[test]
     fn core_refusals_name_the_bind_role_and_its_own_remedy() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         write(&home.join(".pi/agent/auth.json"), "{\"token\":\"t\"}");
         let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
         let exposure = protected.exposure(&home.join(".pi")).unwrap().unwrap();
@@ -1520,7 +1940,7 @@ mod tests {
     /// `$HOME`.
     #[test]
     fn static_relatives_names_the_configured_pi_home_for_a_root_above_it() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         let ext = tempfile::tempdir().unwrap();
         let ext = ext.path().canonicalize().unwrap();
         // `~/.pi -> /ext/pi`: a real directory, no credential.
@@ -1532,16 +1952,17 @@ mod tests {
         assert!(
             protected
                 .matches_at(root.path(), root.dev, root.ino, root.is_file)
-                .is_empty(),
-            "measure restarts the chain at the link target: no route is under $HOME"
+                .iter()
+                .all(|exposure| exposure.file.store() != CredentialStore::Pi),
+            "measure restarts the chain at the link target: no Pi route is under $HOME"
         );
         for file in ProtectedFile::ALL {
-            let relative = Path::new(PI_HOME_NAME).join(file.pi_home_relative());
+            let relative = PathBuf::from(file.home_relative());
             assert!(
                 protected
                     .static_relatives(&home)
                     .contains(&(relative.clone(), file)),
-                "the configured pi_home names {relative:?}"
+                "the configured named path names {relative:?}"
             );
             assert!(
                 protected.relatives_under(&root).contains(&(relative, file)),
@@ -1559,7 +1980,7 @@ mod tests {
     /// forged `ResolvedRoot` — the `(dev, ino)` came from a real directory.
     #[test]
     fn matches_at_folds_a_root_that_is_identity_equal_to_a_route() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         let ext = tempfile::tempdir().unwrap();
         let ext = ext.path().canonicalize().unwrap();
         fs::create_dir(ext.join("pi")).unwrap();
@@ -1594,7 +2015,7 @@ mod tests {
     /// enforce this; the test does (R4.5).
     #[test]
     fn relatives_under_does_not_re_resolve_the_captured_root() {
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         write(&home.join(".pi/agent/auth.json"), "{}");
         let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
         let root = resolve_root(&home.join(".pi/agent"));
@@ -1624,7 +2045,7 @@ mod tests {
         if !firmlink_root.exists() {
             return;
         }
-        let (_home, home) = home();
+        let (_home, home) = self::home();
         write(&home.join(".pi/agent/auth.json"), "{\"token\":\"t\"}");
         write(&home.join(".pi/agent/models.json"), "{}");
         let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
@@ -1676,6 +2097,1374 @@ mod tests {
         // The static half is silent for the disjoint alias, so the identity
         // arm is demonstrably what answers.
         assert!(protected.static_relatives(&alias_canonical).is_empty());
+    }
+
+    /// The five non-Pi credential stores, in table order. `store`, `file`,
+    /// `home_relative`, credential directory, and `description`.
+    const NEW_STORES: [(CredentialStore, ProtectedFile, &str, &str, &str); 5] = [
+        (
+            CredentialStore::Claude,
+            ProtectedFile::ClaudeCredentials,
+            ".claude/.credentials.json",
+            ".claude",
+            "host Claude credential file",
+        ),
+        (
+            CredentialStore::Codex,
+            ProtectedFile::CodexAuth,
+            ".codex/auth.json",
+            ".codex",
+            "host Codex credential file",
+        ),
+        (
+            CredentialStore::OpenCode,
+            ProtectedFile::OpencodeAuth,
+            ".local/share/opencode/auth.json",
+            ".local/share/opencode",
+            "host OpenCode credential file",
+        ),
+        (
+            CredentialStore::GitHubCli,
+            ProtectedFile::GhHosts,
+            ".config/gh/hosts.yml",
+            ".config/gh",
+            "host GitHub CLI credential file",
+        ),
+        (
+            CredentialStore::Copilot,
+            ProtectedFile::CopilotToken,
+            ".cache/claude-vm/copilot-token.json",
+            ".cache/claude-vm",
+            "host Copilot token file",
+        ),
+    ];
+
+    /// Non-tautological literal agreement: expected literals, not the constant
+    /// each arm happens to return, so table and constant drift both fail.
+    #[test]
+    fn every_protected_file_has_expected_path_and_description() {
+        let expected = [
+            (
+                ProtectedFile::PiAuth,
+                ".pi/agent/auth.json",
+                ".pi",
+                "host Pi credential file",
+            ),
+            (
+                ProtectedFile::PiModels,
+                ".pi/agent/models.json",
+                ".pi",
+                "host Pi provider-configuration file",
+            ),
+            (
+                ProtectedFile::PiAntigravityAccounts,
+                ".pi/agent/antigravity-accounts.json",
+                ".pi",
+                "host Pi Antigravity account store",
+            ),
+            (
+                ProtectedFile::ClaudeCredentials,
+                ".claude/.credentials.json",
+                ".claude",
+                "host Claude credential file",
+            ),
+            (
+                ProtectedFile::CodexAuth,
+                ".codex/auth.json",
+                ".codex",
+                "host Codex credential file",
+            ),
+            (
+                ProtectedFile::OpencodeAuth,
+                ".local/share/opencode/auth.json",
+                ".local/share/opencode",
+                "host OpenCode credential file",
+            ),
+            (
+                ProtectedFile::GhHosts,
+                ".config/gh/hosts.yml",
+                ".config/gh",
+                "host GitHub CLI credential file",
+            ),
+            (
+                ProtectedFile::CopilotToken,
+                ".cache/claude-vm/copilot-token.json",
+                ".cache/claude-vm",
+                "host Copilot token file",
+            ),
+        ];
+        assert_eq!(ProtectedFile::ALL.len(), 8);
+        for (file, relative, dir, description) in expected {
+            assert_eq!(file.home_relative(), relative, "{file:?} home_relative");
+            assert_eq!(
+                file.store().dir_relative(),
+                dir,
+                "{file:?} credential directory"
+            );
+            assert_eq!(file.description(), description, "{file:?} description");
+            assert!(
+                Path::new(relative).starts_with(dir),
+                "{relative} must sit under {dir}"
+            );
+        }
+        // The four non-Pi constants are reused through the table; pin the
+        // literal spellings too so a constant change cannot silently move them.
+        assert_eq!(
+            crate::host_credential::ANTHROPIC_HOST_CREDENTIAL_FILE,
+            ".claude/.credentials.json"
+        );
+        assert_eq!(
+            crate::host_credential::OPENAI_HOST_CREDENTIAL_FILE,
+            ".codex/auth.json"
+        );
+        assert_eq!(
+            crate::host_credential::OPENCODE_HOST_CREDENTIAL_FILE,
+            ".local/share/opencode/auth.json"
+        );
+        assert_eq!(
+            crate::host_credential::COPILOT_HOST_CREDENTIAL_FILE,
+            ".cache/claude-vm/copilot-token.json"
+        );
+        assert_eq!(
+            ProtectedFile::ClaudeCredentials.home_relative(),
+            ".claude/.credentials.json"
+        );
+        assert_eq!(ProtectedFile::CodexAuth.home_relative(), ".codex/auth.json");
+        assert_eq!(
+            ProtectedFile::OpencodeAuth.home_relative(),
+            ".local/share/opencode/auth.json"
+        );
+        assert_eq!(
+            ProtectedFile::CopilotToken.home_relative(),
+            ".cache/claude-vm/copilot-token.json"
+        );
+        assert_eq!(
+            CredentialStore::ALL.map(CredentialStore::dir_relative),
+            [
+                ".pi",
+                ".claude",
+                ".codex",
+                ".local/share/opencode",
+                ".config/gh",
+                ".cache/claude-vm",
+            ]
+        );
+        // Pi stores share one credential directory; every other file maps to
+        // its own store.
+        for file in ProtectedFile::ALL {
+            assert!(CredentialStore::ALL.contains(&file.store()), "{file:?}");
+        }
+    }
+
+    #[test]
+    fn any_credential_directory_existence_refuses() {
+        // A bare home advises; each new store's directory alone refuses,
+        // without `~/.pi` and without the file itself.
+        let (_home, home) = self::home();
+        assert_eq!(
+            ProtectedHostFiles::measure(Some(&home)).unwrap().severity,
+            Severity::Advise
+        );
+        for (_, _, _, dir, _) in NEW_STORES {
+            let (_home, home) = self::home();
+            fs::create_dir_all(home.join(dir)).unwrap();
+            assert_eq!(
+                ProtectedHostFiles::measure(Some(&home)).unwrap().severity,
+                Severity::Refuse,
+                "{dir} must refuse"
+            );
+            fs::remove_dir_all(home.join(dir)).unwrap();
+            assert_eq!(
+                ProtectedHostFiles::measure(Some(&home)).unwrap().severity,
+                Severity::Advise,
+                "{dir} removal must advise"
+            );
+        }
+
+        // `~/.config/agent-vm` is not a protected credential directory.
+        let (_home, home) = self::home();
+        fs::create_dir_all(home.join(".config/agent-vm")).unwrap();
+        assert_eq!(
+            ProtectedHostFiles::measure(Some(&home)).unwrap().severity,
+            Severity::Advise
+        );
+
+        // Snapshot-wide consequence: any credential directory refuses a broad
+        // ancestor even when that mount's own credential directory is absent.
+        for (_, _, _, present_dir, _) in NEW_STORES {
+            let (_home, home) = self::home();
+            fs::create_dir_all(home.join(present_dir)).unwrap();
+            fs::create_dir_all(home.join(".config")).unwrap();
+            fs::create_dir_all(home.join(".cache")).unwrap();
+            fs::create_dir_all(home.join(".local/share")).unwrap();
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            assert_eq!(protected.severity, Severity::Refuse, "{present_dir}");
+            let config = protected.exposure(&home.join(".config")).unwrap();
+            let config = config.unwrap_or_else(|| panic!("~/.config: {present_dir}"));
+            assert_eq!(config.file, ProtectedFile::GhHosts);
+            assert_eq!(config.severity, Severity::Refuse);
+            let cache = protected
+                .exposure(&home.join(".cache"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("~/.cache: {present_dir}"));
+            assert_eq!(cache.file, ProtectedFile::CopilotToken);
+            assert_eq!(cache.severity, Severity::Refuse);
+            let share = protected
+                .exposure(&home.join(".local/share"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("~/.local/share: {present_dir}"));
+            assert_eq!(share.file, ProtectedFile::OpencodeAuth);
+            assert_eq!(share.severity, Severity::Refuse);
+            let local = protected
+                .exposure(&home.join(".local"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("~/.local: {present_dir}"));
+            assert_eq!(local.file, ProtectedFile::OpencodeAuth);
+            assert_eq!(local.severity, Severity::Refuse);
+        }
+    }
+
+    #[test]
+    fn empty_home_advises_broad_mount_with_generic_text() {
+        let (_home, home) = self::home();
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        let exposure = protected.exposure(&home).unwrap().unwrap();
+        assert_eq!(exposure.file, ProtectedFile::PiAuth);
+        assert_eq!(exposure.severity, Severity::Advise);
+        let message = protected.message("--mount", &home.display().to_string(), &exposure, None);
+        assert!(
+            message.contains("would expose host credential files if you create a host login"),
+            "{message}"
+        );
+        assert!(!message.contains("~/.pi"), "{message}");
+
+        fs::create_dir(home.join(".claude")).unwrap();
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        let exposure = protected.exposure(&home).unwrap().unwrap();
+        assert_eq!(exposure.file, ProtectedFile::ClaudeCredentials);
+        assert_eq!(exposure.severity, Severity::Refuse);
+    }
+
+    #[test]
+    fn exposure_names_deepest_existing_route_across_files() {
+        for (store, file, relative, _, _) in NEW_STORES {
+            let (_home, home) = self::home();
+            write(&home.join(file.home_relative()), "secret");
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            let exposure = protected.exposure(&home).unwrap().unwrap();
+            assert_eq!(
+                exposure.file, file,
+                "{store:?}: deepest existing route must win"
+            );
+            assert_eq!(exposure.relative, PathBuf::from(relative));
+        }
+
+        // Existing Pi file is deeper than the Claude file, preserving the
+        // historical Pi-first ordering.
+        let (_home, home) = self::home();
+        write(&home.join(".pi/agent/auth.json"), "{}");
+        write(&home.join(".claude/.credentials.json"), "{}");
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        assert_eq!(
+            protected.exposure(&home).unwrap().unwrap().file,
+            ProtectedFile::PiAuth
+        );
+    }
+
+    /// S1 supersedance: a route whose protected file exists outranks a deeper
+    /// route for a missing file, even when both tie on ancestor depth (the
+    /// empty-store shapes from the review probes).
+    #[test]
+    fn existing_protected_file_outranks_empty_store_directories() {
+        // Empty `~/.pi/agent` plus existing Claude credential: Claude wins
+        // over the missing PiAuth route.
+        let (_home, home) = self::home();
+        fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        write(&home.join(".claude/.credentials.json"), "secret");
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        let exposure = protected.exposure(&home).unwrap().unwrap();
+        assert_eq!(exposure.file, ProtectedFile::ClaudeCredentials);
+        assert_eq!(
+            exposure.relative,
+            PathBuf::from(".claude/.credentials.json")
+        );
+
+        // Existing Claude credential plus empty `~/.local/share/opencode`:
+        // Claude wins over the missing OpenCode route.
+        let (_home, home) = self::home();
+        write(&home.join(".claude/.credentials.json"), "secret");
+        fs::create_dir_all(home.join(".local/share/opencode")).unwrap();
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        let exposure = protected.exposure(&home).unwrap().unwrap();
+        assert_eq!(exposure.file, ProtectedFile::ClaudeCredentials);
+    }
+
+    /// A regular-file ancestor cannot contain a protected file: `ENOTDIR` is
+    /// treated like absence, so `measure` succeeds and only advises.
+    #[test]
+    fn regular_file_ancestor_is_treated_as_absent() {
+        let (_home, home) = self::home();
+        write(&home.join(".config"), "not a directory");
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        assert_eq!(protected.severity, Severity::Advise);
+        let exposure = protected.exposure(&home).unwrap().unwrap();
+        assert_eq!(exposure.severity, Severity::Advise);
+        let unrelated = tempfile::tempdir().unwrap();
+        assert!(
+            protected
+                .exposure(&unrelated.path().canonicalize().unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// S2: `ENOTDIR` is also treated as absent when a symlink's target cannot
+    /// resolve through a regular file, for both a credential-directory
+    /// symlink and a credential-file symlink. `EACCES`/`ELOOP` stay fail-closed.
+    #[test]
+    fn symlink_target_through_regular_file_is_treated_as_absent() {
+        for (store, file, relative, dir, _) in NEW_STORES {
+            let blocker_root = tempfile::tempdir().unwrap();
+            let blocker_root = blocker_root.path().canonicalize().unwrap();
+            let blocker = blocker_root.join("regular-file");
+            fs::write(&blocker, "not a directory").unwrap();
+
+            // Credential directory symlink -> regular-file/child.
+            let (_home, home) = self::home();
+            if let Some(parent) = home.join(dir).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            std::os::unix::fs::symlink(blocker.join("child"), home.join(dir)).unwrap();
+            let protected = ProtectedHostFiles::measure(Some(&home))
+                .unwrap_or_else(|error| panic!("{store:?} dir symlink ENOTDIR: {error}"));
+            assert_eq!(
+                protected.severity,
+                Severity::Refuse,
+                "{store:?}: the credential directory symlink itself exists"
+            );
+            assert!(
+                protected
+                    .matches(&home)
+                    .unwrap()
+                    .iter()
+                    .any(|exposure| exposure.file == file),
+                "{store:?}: last resolvable ancestor keeps the literal remainder"
+            );
+
+            // Credential file symlink -> regular-file/child.
+            let (_home, home) = self::home();
+            fs::create_dir_all(home.join(dir)).unwrap();
+            std::os::unix::fs::symlink(blocker.join("child"), home.join(relative)).unwrap();
+            let protected = ProtectedHostFiles::measure(Some(&home))
+                .unwrap_or_else(|error| panic!("{store:?} file symlink ENOTDIR: {error}"));
+            assert_eq!(protected.severity, Severity::Refuse, "{store:?}");
+            let exposure = protected
+                .exposure(&home.join(dir))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{store:?}: credential dir must expose its file"));
+            assert_eq!(exposure.file, file, "{store:?}");
+        }
+
+        // A symlink loop is ELOOP, not absence: fail closed.
+        let (_home, home) = self::home();
+        std::os::unix::fs::symlink(home.join(".claude-target"), home.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(home.join(".claude"), home.join(".claude-target")).unwrap();
+        let error = match ProtectedHostFiles::measure(Some(&home)) {
+            Ok(_) => panic!("ELOOP must fail closed"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("cannot determine"), "{error}");
+    }
+
+    /// Ordering combines live and dangling symlinks with equal-depth existing
+    /// files: a live file symlink counts as existing and ties by `ALL` order
+    /// with equal-depth regular files; a deeper dangling symlink route does
+    /// not outrank existing protected files.
+    #[test]
+    fn exposure_ordering_combines_live_dangling_symlinks_and_equal_depth_files() {
+        let (_home, home) = self::home();
+        write(&home.join(".claude/.credentials.json"), "secret");
+        write(&home.join(".codex/auth.json"), "secret");
+        write(&home.join("deep/target"), "secret");
+        fs::create_dir_all(home.join(".config/gh")).unwrap();
+        std::os::unix::fs::symlink(home.join("deep/target"), home.join(".config/gh/hosts.yml"))
+            .unwrap();
+        fs::create_dir_all(home.join(".local/share/opencode")).unwrap();
+        std::os::unix::fs::symlink(
+            home.join("missing-target"),
+            home.join(".local/share/opencode/auth.json"),
+        )
+        .unwrap();
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        let files: Vec<ProtectedFile> = protected
+            .matches(&home)
+            .unwrap()
+            .into_iter()
+            .map(|exposure| exposure.file)
+            .collect();
+        assert_eq!(
+            &files[..3],
+            &[
+                ProtectedFile::ClaudeCredentials,
+                ProtectedFile::CodexAuth,
+                ProtectedFile::GhHosts,
+            ],
+            "{files:?}"
+        );
+        let gh_at = files
+            .iter()
+            .position(|file| *file == ProtectedFile::GhHosts)
+            .unwrap();
+        let opencode_at = files
+            .iter()
+            .position(|file| *file == ProtectedFile::OpencodeAuth)
+            .expect("the dangling OpenCode symlink still has a route");
+        assert!(
+            gh_at < opencode_at,
+            "dangling deeper route outranked a live equal-depth file: {files:?}"
+        );
+    }
+
+    /// S3: a project bind that is a strict ancestor of a nested credential
+    /// directory must say "does not contain <dir>", not "outside <dir>".
+    #[test]
+    fn project_bind_ancestor_of_nested_store_names_the_contained_directory() {
+        let cases = [
+            (
+                ".claude",
+                ".config",
+                ".config/gh",
+                "run agent-vm from a project directory that does not contain",
+            ),
+            (
+                ".claude",
+                ".local",
+                ".local/share/opencode",
+                "run agent-vm from a project directory that does not contain",
+            ),
+            (
+                ".claude",
+                ".local/share",
+                ".local/share/opencode",
+                "run agent-vm from a project directory that does not contain",
+            ),
+            (
+                ".claude",
+                ".cache",
+                ".cache/claude-vm",
+                "run agent-vm from a project directory that does not contain",
+            ),
+            (
+                ".claude",
+                "",
+                ".claude",
+                "run agent-vm from a project directory instead of $HOME",
+            ),
+        ];
+        for (present, cwd_relative, credential_dir, expected) in cases {
+            let (_home, home) = self::home();
+            fs::create_dir_all(home.join(present)).unwrap();
+            let source_path = if cwd_relative.is_empty() {
+                home.clone()
+            } else {
+                fs::create_dir_all(home.join(cwd_relative)).unwrap();
+                home.join(cwd_relative)
+            };
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            let exposure = protected
+                .exposure(&source_path)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{cwd_relative:?} must expose a credential"));
+            let source = CoreHostSource::new(CoreBind::ProjectDir, source_path.clone());
+            let message = protected.core_message(&source, &exposure);
+            assert!(message.contains(expected), "{cwd_relative:?}: {message}");
+            if expected.contains("does not contain") {
+                let dir_display = home.join(credential_dir).display().to_string();
+                assert!(
+                    message.contains(&dir_display),
+                    "{cwd_relative:?}: {message}"
+                );
+                assert!(
+                    !message.contains(&format!("outside {dir_display}")),
+                    "{cwd_relative:?}: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ancestor_and_symlink_routes_cover_new_stores() {
+        let ancestors: [(CredentialStore, &[&str]); 5] = [
+            (CredentialStore::Claude, &[".claude", ""]),
+            (CredentialStore::Codex, &[".codex", ""]),
+            (
+                CredentialStore::OpenCode,
+                &[".local", ".local/share", ".local/share/opencode", ""],
+            ),
+            (CredentialStore::GitHubCli, &[".config", ".config/gh", ""]),
+            (
+                CredentialStore::Copilot,
+                &[".cache", ".cache/claude-vm", ""],
+            ),
+        ];
+        for ((store, file, relative, dir, _), (_, dirs)) in NEW_STORES.into_iter().zip(ancestors) {
+            assert_eq!(store, file.store());
+            // Ancestors, including `$HOME`.
+            let (_home, home) = self::home();
+            write(&home.join(relative), "secret");
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            for ancestor in dirs {
+                let root = if ancestor.is_empty() {
+                    home.clone()
+                } else {
+                    home.join(ancestor)
+                };
+                let exposure = protected
+                    .exposure(&root)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{store:?}: {ancestor} must expose"));
+                assert_eq!(exposure.file, file, "{store:?}: {ancestor}");
+                assert_eq!(exposure.severity, Severity::Refuse, "{store:?}");
+            }
+            assert_eq!(dir, file.store().dir_relative());
+
+            // Credential directory symlinked outside `$HOME`: protected at
+            // both spellings and the static table names both.
+            let (_home, home) = self::home();
+            let ext = tempfile::tempdir().unwrap();
+            let ext = ext.path().canonicalize().unwrap();
+            let target = ext.join("store");
+            let inside = Path::new(relative).strip_prefix(dir).unwrap().to_path_buf();
+            write(&target.join(&inside), "secret");
+            if let Some(parent) = home.join(dir).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            std::os::unix::fs::symlink(&target, home.join(dir)).unwrap();
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            for root in [home.join(dir), target.clone()] {
+                let exposure = protected.exposure(&root).unwrap();
+                assert_eq!(
+                    exposure
+                        .unwrap_or_else(|| panic!("{store:?}: {} must expose", root.display()))
+                        .file,
+                    file
+                );
+            }
+            assert!(
+                protected
+                    .static_relatives(&home)
+                    .contains(&(PathBuf::from(relative), file)),
+                "{store:?}: named spelling"
+            );
+            assert!(
+                protected
+                    .static_relatives(&target)
+                    .contains(&(inside, file)),
+                "{store:?}: resolved spelling"
+            );
+
+            // Credential file symlinked outside `$HOME`: the target and its
+            // directory expose it, and the file itself is an exposure.
+            let (_home, home) = self::home();
+            let ext = tempfile::tempdir().unwrap();
+            let ext = ext.path().canonicalize().unwrap();
+            let elsewhere = ext.join("elsewhere");
+            write(&elsewhere.join("secret"), "secret");
+            fs::create_dir_all(home.join(dir)).unwrap();
+            std::os::unix::fs::symlink(elsewhere.join("secret"), home.join(relative)).unwrap();
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            for root in [
+                home.join(relative),
+                elsewhere.clone(),
+                elsewhere.join("secret"),
+            ] {
+                let exposure = protected.exposure(&root).unwrap();
+                assert_eq!(
+                    exposure
+                        .unwrap_or_else(|| panic!("{store:?}: {} must expose", root.display()))
+                        .file,
+                    file
+                );
+            }
+
+            // Dangling credential symlink stops descent without error.
+            let (_home, home) = self::home();
+            fs::create_dir_all(home.join(dir)).unwrap();
+            std::os::unix::fs::symlink(home.join("nowhere"), home.join(relative)).unwrap();
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            assert!(protected.exposure(&home.join(relative)).unwrap().is_none());
+            assert_eq!(
+                protected.exposure(&home.join(dir)).unwrap().unwrap().file,
+                file
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_non_pi_ancestor_fails_closed() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // mode 0 is not restrictive for root
+        }
+        use std::os::unix::fs::PermissionsExt;
+        for (dir, unreadable) in [
+            (".cache/claude-vm", ".cache"),
+            (".local/share/opencode", ".local"),
+        ] {
+            let (_home, home) = self::home();
+            fs::create_dir_all(home.join(dir)).unwrap();
+            let blocked = home.join(unreadable);
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+            let error = ProtectedHostFiles::measure(Some(&home))
+                .unwrap_err()
+                .to_string();
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(error.contains("cannot determine"), "{error}");
+            assert!(
+                error.contains(&home.join(dir).display().to_string()),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn remedy_uses_credential_directory_per_file() {
+        for (store, file, relative, dir, _) in NEW_STORES {
+            let (_home, home) = self::home();
+            write(&home.join(relative), "secret");
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            let dir_path = home.join(dir);
+
+            // At/inside the credential directory: `:fork` is the remedy.
+            let dir_exposure = protected.exposure(&dir_path).unwrap().unwrap();
+            let dir_message = protected.message("--mount", dir, &dir_exposure, None);
+            assert!(
+                dir_message.contains(&format!("Use `--mount {dir}:fork`")),
+                "{store:?}: {dir_message}"
+            );
+
+            // `$HOME`: forking it would copy every other secret.
+            let home_exposure = protected.exposure(&home).unwrap().unwrap();
+            let home_message =
+                protected.message("--mount", &home.display().to_string(), &home_exposure, None);
+            assert!(
+                home_message.contains("Mount a narrower path"),
+                "{home_message}"
+            );
+            assert!(
+                !home_message.contains(&format!("Use `--mount {}:fork`", home.display())),
+                "{home_message}"
+            );
+
+            // The file itself cannot be mounted.
+            let file_exposure = protected.exposure(&home.join(relative)).unwrap().unwrap();
+            assert_eq!(file_exposure.file, file);
+            let file_message = protected.message("--mount", relative, &file_exposure, None);
+            assert!(
+                file_message.contains("cannot be mounted at all"),
+                "{file_message}"
+            );
+            assert!(!file_message.contains(":fork"), "{file_message}");
+
+            // Core binds name this exposure's credential directory even for
+            // nested stores.
+            let dir_display = dir_path.display().to_string();
+            for (bind, expected) in [
+                (CoreBind::ProjectDir, format!("outside {dir_display}")),
+                (
+                    CoreBind::StateDir,
+                    format!("AGENT_VM_STATE_DIR outside {dir_display}"),
+                ),
+                (
+                    CoreBind::GuestHome,
+                    format!("state directory outside {dir_display}"),
+                ),
+            ] {
+                let source = CoreHostSource::new(bind, dir_path.clone());
+                let message = protected.core_message(&source, &dir_exposure);
+                assert!(message.contains(&expected), "{store:?}: {message}");
+            }
+        }
+
+        // A project bind that *is* `$HOME` still says "instead of $HOME" for
+        // nested stores (credential-dir parent is not `$HOME`).
+        for (store, file, relative, _, _) in NEW_STORES.into_iter().filter(|(store, _, _, _, _)| {
+            matches!(
+                store,
+                CredentialStore::OpenCode | CredentialStore::GitHubCli | CredentialStore::Copilot
+            )
+        }) {
+            let (_home, home) = self::home();
+            write(&home.join(relative), "secret");
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            let exposure = protected.exposure(&home).unwrap().unwrap();
+            assert_eq!(exposure.file, file, "{store:?}");
+            let source = CoreHostSource::new(CoreBind::ProjectDir, home.clone());
+            let message = protected.core_message(&source, &exposure);
+            assert!(
+                message.contains("run agent-vm from a project directory instead of $HOME"),
+                "{store:?}: {message}"
+            );
+        }
+    }
+
+    /// S3 resolved paths: core-bind remedies use the actually exposed resolved
+    /// target for symlinked stores and files, and distinguish strict ancestors
+    /// ("does not contain <target>") from equal/inside targets ("outside
+    /// <target>").
+    #[test]
+    fn core_remedies_follow_the_resolved_exposed_target() {
+        fn assert_remedies(
+            protected: &ProtectedHostFiles,
+            root: &Path,
+            source: &Path,
+            contains: bool,
+            target: &Path,
+        ) {
+            let exposure = protected
+                .exposure(root)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{} must expose a credential", root.display()));
+            let target = target.display().to_string();
+            let expected = if contains {
+                [
+                    format!("run agent-vm from a project directory that does not contain {target}"),
+                    format!("point AGENT_VM_STATE_DIR somewhere that does not contain {target}"),
+                    format!(
+                        "move agent-vm's state directory somewhere that does not contain {target}"
+                    ),
+                ]
+            } else {
+                [
+                    format!("run agent-vm from a project directory outside {target}"),
+                    format!("point AGENT_VM_STATE_DIR outside {target}"),
+                    format!("move agent-vm's state directory outside {target}"),
+                ]
+            };
+            for (bind, expected) in [
+                (CoreBind::ProjectDir, &expected[0]),
+                (CoreBind::StateDir, &expected[1]),
+                (CoreBind::GuestHome, &expected[2]),
+            ] {
+                let source = CoreHostSource::new(bind, source.to_path_buf());
+                let message = protected.core_message(&source, &exposure);
+                assert!(
+                    message.contains(expected.as_str()),
+                    "{bind:?} for {}: expected {expected:?} in {message}",
+                    root.display()
+                );
+            }
+        }
+
+        for (store, file, relative, dir, _) in NEW_STORES {
+            let ext_root = tempfile::tempdir().unwrap();
+            let ext = ext_root.path().canonicalize().unwrap();
+
+            // Credential directory symlinked to an external target.
+            let (_home, home) = self::home();
+            let target = ext.join("store");
+            let inside = Path::new(relative).strip_prefix(dir).unwrap();
+            write(&target.join(inside), "secret");
+            if let Some(parent) = home.join(dir).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            std::os::unix::fs::symlink(&target, home.join(dir)).unwrap();
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            assert_eq!(protected.exposure(&ext).unwrap().unwrap().file, file);
+            assert_remedies(&protected, &ext, &ext, true, &target);
+            assert_remedies(&protected, &target, &target, false, &target);
+            let exposure = protected.exposure(&ext).unwrap().unwrap();
+            let source = CoreHostSource::new(CoreBind::ProjectDir, ext.clone());
+            let message = protected.core_message(&source, &exposure);
+            assert!(
+                !message.contains(&home.join(dir).display().to_string()),
+                "{store:?}: remedy named the link spelling instead of the target: {message}"
+            );
+
+            // Credential file symlinked to an external target.
+            let (_home, home) = self::home();
+            fs::create_dir_all(home.join(dir)).unwrap();
+            let target_file = ext.join("elsewhere/secret");
+            write(&target_file, "secret");
+            std::os::unix::fs::symlink(&target_file, home.join(relative)).unwrap();
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            assert_eq!(protected.exposure(&ext).unwrap().unwrap().file, file);
+            assert_remedies(&protected, &ext, &ext, true, &target_file);
+            let exposure = protected.exposure(&ext).unwrap().unwrap();
+            let source = CoreHostSource::new(CoreBind::ProjectDir, ext.clone());
+            let message = protected.core_message(&source, &exposure);
+            assert!(
+                !message.contains(&home.join(dir).display().to_string()),
+                "{store:?}: file-symlink remedy named only the store directory: {message}"
+            );
+        }
+
+        // Inside a symlinked credential directory target (Pi nests `agent/`):
+        // source inside the target says "outside <target>", not "does not
+        // contain".
+        let (_home, home) = self::home();
+        let ext_root = tempfile::tempdir().unwrap();
+        let ext = ext_root.path().canonicalize().unwrap();
+        let target = ext.join("store");
+        write(&target.join("agent/auth.json"), "{}");
+        std::os::unix::fs::symlink(&target, home.join(".pi")).unwrap();
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        let source = target.join("agent");
+        assert_eq!(
+            protected.exposure(&source).unwrap().unwrap().file,
+            ProtectedFile::PiAuth
+        );
+        assert_remedies(&protected, &source, &source, false, &target);
+
+        // The special `$HOME` wording is preserved with a symlinked target.
+        let (_home, home) = self::home();
+        let target = home.join("real-claude");
+        write(&target.join(".credentials.json"), "secret");
+        std::os::unix::fs::symlink(&target, home.join(".claude")).unwrap();
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        let exposure = protected.exposure(&home).unwrap().unwrap();
+        assert_eq!(exposure.file, ProtectedFile::ClaudeCredentials);
+        let source = CoreHostSource::new(CoreBind::ProjectDir, home.clone());
+        let message = protected.core_message(&source, &exposure);
+        assert!(
+            message.contains("run agent-vm from a project directory instead of $HOME"),
+            "{message}"
+        );
+    }
+
+    /// S3 symlinked state root: containment is decided on the canonical
+    /// exposure root, while the refusal still prints the supplied
+    /// `AGENT_VM_STATE_DIR` spelling.
+    #[test]
+    fn symlinked_state_root_compares_canonical_exposure_root_for_core_remedies() {
+        fn assert_remedy(
+            protected: &ProtectedHostFiles,
+            bind: CoreBind,
+            source: &Path,
+            file: ProtectedFile,
+            expected: &str,
+        ) {
+            let exposure = protected
+                .exposure(source)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{} must expose a credential", source.display()));
+            assert_eq!(exposure.file, file, "{bind:?} {}", source.display());
+            let source = CoreHostSource::new(bind, source.to_path_buf());
+            let message = protected.core_message(&source, &exposure);
+            assert!(
+                message.contains(expected),
+                "{bind:?} {}: expected {expected:?} in {message}",
+                source.path.display()
+            );
+            assert!(
+                message.contains(&source.path.display().to_string()),
+                "{bind:?}: remedy lost the supplied spelling: {message}"
+            );
+        }
+
+        for (_store, file, relative, dir, _) in NEW_STORES {
+            let (_home, home) = self::home();
+            let real_root = tempfile::tempdir().unwrap();
+            let real_dir = real_root.path().canonicalize().unwrap();
+            let alias_root = tempfile::tempdir().unwrap();
+            let alias = alias_root.path().canonicalize().unwrap().join("state");
+            std::os::unix::fs::symlink(&real_dir, &alias).unwrap();
+
+            // The resolved store target sits under the real state root's guest
+            // home, so both core state binds are strict ancestors when spelled
+            // through the symlinked state root.
+            let target = real_dir.join("abc123/home/store");
+            let inside = Path::new(relative).strip_prefix(dir).unwrap();
+            write(&target.join(inside), "secret");
+            if let Some(parent) = home.join(dir).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            std::os::unix::fs::symlink(&target, home.join(dir)).unwrap();
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            let target_display = target.display().to_string();
+
+            let alias_state = alias.join("abc123");
+            let alias_home = alias_state.join("home");
+            let alias_target = alias_home.join("store");
+            let alias_inside = alias_target.join(inside);
+
+            let ancestor_cases = [
+                (
+                    CoreBind::StateDir,
+                    alias_state.as_path(),
+                    format!(
+                        "point AGENT_VM_STATE_DIR somewhere that does not contain {target_display}"
+                    ),
+                ),
+                (
+                    CoreBind::GuestHome,
+                    alias_home.as_path(),
+                    format!(
+                        "move agent-vm's state directory somewhere that does not contain \
+                         {target_display}"
+                    ),
+                ),
+            ];
+            for (bind, source, expected) in ancestor_cases {
+                assert_remedy(&protected, bind, source, file, &expected);
+            }
+
+            for (bind, expected_prefix) in [
+                (CoreBind::StateDir, "point AGENT_VM_STATE_DIR outside"),
+                (
+                    CoreBind::GuestHome,
+                    "move agent-vm's state directory outside",
+                ),
+            ] {
+                let expected = format!("{expected_prefix} {target_display}");
+                // Equal to the resolved store target.
+                assert_remedy(&protected, bind, &alias_target, file, &expected);
+                // Inside the resolved store target.
+                assert_remedy(&protected, bind, &alias_inside, file, &expected);
+            }
+        }
+
+        // Inside a symlinked credential directory target (Pi nests `agent/`):
+        // the canonical exposure root is inside the resolved store, so the
+        // remedy says "outside <target>", not "does not contain".
+        let (_home, home) = self::home();
+        let real_root = tempfile::tempdir().unwrap();
+        let real_dir = real_root.path().canonicalize().unwrap();
+        let alias_root = tempfile::tempdir().unwrap();
+        let alias = alias_root.path().canonicalize().unwrap().join("state");
+        std::os::unix::fs::symlink(&real_dir, &alias).unwrap();
+        let target = real_dir.join("abc123/home/store");
+        write(&target.join("agent/auth.json"), "{\"token\":\"t\"}");
+        std::os::unix::fs::symlink(&target, home.join(".pi")).unwrap();
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        let inside_alias = alias.join("abc123/home/store/agent");
+        for bind in [CoreBind::StateDir, CoreBind::GuestHome] {
+            let expected = format!(
+                "{} outside {}",
+                if bind == CoreBind::StateDir {
+                    "point AGENT_VM_STATE_DIR"
+                } else {
+                    "move agent-vm's state directory"
+                },
+                target.display()
+            );
+            assert_remedy(
+                &protected,
+                bind,
+                &inside_alias,
+                ProtectedFile::PiAuth,
+                &expected,
+            );
+        }
+    }
+
+    /// Identity aliases (macOS firmlink / Linux bind): canonical spellings are
+    /// disjoint while `(dev, ino)` match. Core-bind remedies compare the
+    /// matched physical route path, not the disjoint canonical root spelling,
+    /// and keep the supplied `AGENT_VM_STATE_DIR` spelling for display.
+    #[test]
+    fn identity_aliased_state_root_compares_physical_path_for_core_remedies() {
+        fn assert_alias_remedy(
+            protected: &ProtectedHostFiles,
+            bind: CoreBind,
+            alias: &Path,
+            identity: (u64, u64, bool, ProtectedFile),
+            expected: &str,
+        ) {
+            let (dev, ino, is_file, file) = identity;
+            let exposure = protected
+                .matches_at(alias, dev, ino, is_file)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("{} must expose by identity", alias.display()));
+            assert_eq!(exposure.file, file, "{bind:?} {}", alias.display());
+            let source = CoreHostSource::new(bind, alias.to_path_buf());
+            let message = protected.core_message(&source, &exposure);
+            assert!(
+                message.contains(expected),
+                "{bind:?} {}: expected {expected:?} in {message}",
+                alias.display()
+            );
+            assert!(
+                message.contains(&alias.display().to_string()),
+                "{bind:?}: remedy lost the supplied spelling: {message}"
+            );
+        }
+
+        for (_store, file, relative, dir, _) in NEW_STORES {
+            let physical_state = "/Users/me/.state/abc123";
+            let physical_guest = "/Users/me/.state/abc123/home";
+            let physical_target = "/Users/me/.state/abc123/home/store";
+            let alias_prefix = "/System/Volumes/Data/Users/me/.state/abc123";
+            let inside = Path::new(relative).strip_prefix(dir).unwrap();
+            let inside = inside.display().to_string();
+            let physical_file = format!("{physical_target}/{inside}");
+            let routes = vec![
+                identity_alias_route(
+                    101,
+                    1,
+                    physical_state,
+                    file,
+                    &format!("home/store/{inside}"),
+                ),
+                identity_alias_route(101, 2, physical_guest, file, &format!("store/{inside}")),
+                identity_alias_route(101, 3, physical_target, file, &inside),
+                identity_alias_route(101, 4, &physical_file, file, ""),
+            ];
+            let protected = identity_alias_snapshot(
+                "/Users/me",
+                Some((100, 0)),
+                routes,
+                &[(file.store(), physical_target, Some((101, 3)))],
+            );
+
+            assert_alias_remedy(
+                &protected,
+                CoreBind::StateDir,
+                Path::new(alias_prefix),
+                (101, 1, false, file),
+                &format!(
+                    "point AGENT_VM_STATE_DIR somewhere that does not contain {physical_target}"
+                ),
+            );
+            let guest_alias = format!("{alias_prefix}/home");
+            assert_alias_remedy(
+                &protected,
+                CoreBind::GuestHome,
+                Path::new(&guest_alias),
+                (101, 2, false, file),
+                &format!(
+                    "move agent-vm's state directory somewhere that does not contain {physical_target}"
+                ),
+            );
+
+            let store_alias = format!("{alias_prefix}/home/store");
+            let file_alias = format!("{store_alias}/{inside}");
+            for (bind, prefix) in [
+                (CoreBind::StateDir, "point AGENT_VM_STATE_DIR outside"),
+                (
+                    CoreBind::GuestHome,
+                    "move agent-vm's state directory outside",
+                ),
+            ] {
+                let expected = format!("{prefix} {physical_target}");
+                assert_alias_remedy(
+                    &protected,
+                    bind,
+                    Path::new(&store_alias),
+                    (101, 3, false, file),
+                    &expected,
+                );
+                assert_alias_remedy(
+                    &protected,
+                    bind,
+                    Path::new(&file_alias),
+                    (101, 4, true, file),
+                    &expected,
+                );
+            }
+
+            // The live-bind remedy also sees the physical credential directory
+            // through the alias, so it recommends `:fork` with the supplied
+            // alias spelling.
+            let exposure = protected
+                .matches_at(Path::new(&store_alias), 101, 3, false)
+                .into_iter()
+                .next()
+                .expect("aliased store root must expose by identity");
+            let live = protected.message("--mount", &store_alias, &exposure, None);
+            assert!(
+                live.contains(&format!("Use `--mount {store_alias}:fork`")),
+                "{live}"
+            );
+        }
+
+        // Pi nests `agent/` under its store target: an aliased root inside the
+        // resolved store says "outside <target>", not "does not contain".
+        let physical_pi = "/Users/me/.state/abc123/home/pi-store";
+        let physical_inside = "/Users/me/.state/abc123/home/pi-store/agent";
+        let alias_inside = "/System/Volumes/Data/Users/me/.state/abc123/home/pi-store/agent";
+        let protected = identity_alias_snapshot(
+            "/Users/me",
+            Some((100, 0)),
+            vec![identity_alias_route(
+                102,
+                1,
+                physical_inside,
+                ProtectedFile::PiAuth,
+                "auth.json",
+            )],
+            &[(CredentialStore::Pi, physical_pi, Some((102, 0)))],
+        );
+        for (bind, prefix) in [
+            (CoreBind::StateDir, "point AGENT_VM_STATE_DIR"),
+            (CoreBind::GuestHome, "move agent-vm's state directory"),
+        ] {
+            let expected = format!("{prefix} outside {physical_pi}");
+            assert_alias_remedy(
+                &protected,
+                bind,
+                Path::new(alias_inside),
+                (102, 1, false, ProtectedFile::PiAuth),
+                &expected,
+            );
+        }
+    }
+
+    /// Identity aliases for `$HOME` and the project cwd: the project bind must
+    /// still say "instead of `$HOME`" when the two canonical spellings are
+    /// disjoint but physically the same directory, in either spelling direction.
+    #[test]
+    fn identity_aliased_home_matches_project_cwd_for_home_remedy() {
+        for (physical_home, alias_home) in [
+            ("/Users/me", "/System/Volumes/Data/Users/me"),
+            ("/System/Volumes/Data/Users/me", "/Users/me"),
+        ] {
+            for (_store, file, relative, dir, _) in NEW_STORES {
+                let physical_dir = format!("{physical_home}/{dir}");
+                let protected = identity_alias_snapshot(
+                    physical_home,
+                    Some((200, 7)),
+                    vec![identity_alias_route(200, 7, physical_home, file, relative)],
+                    &[(file.store(), physical_dir.as_str(), Some((200, 8)))],
+                );
+                let exposure = protected
+                    .matches_at(Path::new(alias_home), 200, 7, false)
+                    .into_iter()
+                    .next()
+                    .expect("aliased cwd must expose $HOME's store by identity");
+                assert_eq!(exposure.file, file);
+                let source = CoreHostSource::new(CoreBind::ProjectDir, PathBuf::from(alias_home));
+                let message = protected.core_message(&source, &exposure);
+                assert!(
+                    message.contains("run agent-vm from a project directory instead of $HOME"),
+                    "{physical_home} -> {alias_home}: {message}"
+                );
+                assert!(message.contains(alias_home), "{message}");
+            }
+        }
+    }
+
+    /// Mixed credential-file symlink + identity alias: the file's target
+    /// resolves in a disjoint firmlink/bind path family from the store's
+    /// named/resolved spelling. Store containment and remedy scope must still
+    /// recognise the store by physical directory identity and prefer the
+    /// store-scoped `:fork` recommendation, while external targets and broad
+    /// roots keep their non-fork remedies.
+    #[test]
+    fn mixed_file_symlink_and_identity_alias_keeps_store_scoped_remedies() {
+        fn exposure_at(
+            protected: &ProtectedHostFiles,
+            root: &str,
+            dev: u64,
+            ino: u64,
+            is_file: bool,
+            file: ProtectedFile,
+        ) -> Exposure {
+            protected
+                .matches_at(Path::new(root), dev, ino, is_file)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("{root} must expose {file:?}"))
+        }
+
+        for (_store, file, _relative, dir, _) in NEW_STORES {
+            let named_home = "/Users/me";
+            let alias_home = "/System/Volumes/Data/Users/me";
+            let named_store = format!("{named_home}/{dir}");
+            let alias_store = format!("{alias_home}/{dir}");
+            let named_sub = format!("{named_store}/sub");
+            let alias_sub = format!("{alias_store}/sub");
+            let alias_file = format!("{alias_sub}/real");
+            let routes = vec![
+                identity_alias_route(300, 9, alias_home, file, &format!("{dir}/sub/real")),
+                identity_alias_route(300, 10, &alias_store, file, "sub/real"),
+                identity_alias_route(300, 11, &alias_sub, file, "real"),
+                identity_alias_route(300, 12, &alias_file, file, ""),
+            ];
+            let protected = identity_alias_snapshot(
+                named_home,
+                Some((300, 9)),
+                routes,
+                &[(file.store(), &named_store, Some((300, 10)))],
+            );
+
+            // Store root spelled in the named family, matched by identity to
+            // the target-family store route: `:fork` is still the remedy.
+            let store_exposure = exposure_at(&protected, &named_store, 300, 10, false, file);
+            assert_eq!(store_exposure.host_path, PathBuf::from(&alias_file));
+            let store_message = protected.message("--mount", &named_store, &store_exposure, None);
+            assert!(
+                store_message.contains(&format!("Use `--mount {named_store}:fork`")),
+                "{store_message}"
+            );
+
+            // A real directory inside the store gets the store-scoped fork too.
+            let sub_exposure = exposure_at(&protected, &named_sub, 300, 11, false, file);
+            assert_eq!(sub_exposure.host_path, PathBuf::from(&alias_file));
+            let sub_message = protected.message("--mount", &named_sub, &sub_exposure, None);
+            assert!(
+                sub_message.contains(&format!("Use `--mount {named_sub}:fork`")),
+                "{sub_message}"
+            );
+
+            // Core binds at or inside the store name the store's physical
+            // route spelling and keep the supplied source spelling.
+            for (root, exposure) in [(&named_store, &store_exposure), (&named_sub, &sub_exposure)] {
+                for (bind, expected) in [
+                    (
+                        CoreBind::ProjectDir,
+                        format!("run agent-vm from a project directory outside {alias_store}"),
+                    ),
+                    (
+                        CoreBind::StateDir,
+                        format!("point AGENT_VM_STATE_DIR outside {alias_store}"),
+                    ),
+                    (
+                        CoreBind::GuestHome,
+                        format!("move agent-vm's state directory outside {alias_store}"),
+                    ),
+                ] {
+                    let source = CoreHostSource::new(bind, PathBuf::from(root));
+                    let message = protected.core_message(&source, exposure);
+                    assert!(
+                        message.contains(&expected),
+                        "{bind:?} {root}: expected {expected:?} in {message}"
+                    );
+                    assert!(message.contains(root), "{bind:?}: {message}");
+                }
+            }
+
+            // Regular file root still cannot be mounted.
+            let file_exposure = exposure_at(&protected, &alias_file, 300, 12, true, file);
+            let file_message = protected.message("--mount", &alias_file, &file_exposure, None);
+            assert!(
+                file_message.contains("cannot be mounted at all"),
+                "{file_message}"
+            );
+            assert!(!file_message.contains(":fork"), "{file_message}");
+
+            // Broad root above the store is refused without recommending fork.
+            let broad_exposure = exposure_at(&protected, named_home, 300, 9, false, file);
+            let broad_message = protected.message("--mount", named_home, &broad_exposure, None);
+            assert!(
+                broad_message.contains("Mount a narrower path"),
+                "{broad_message}"
+            );
+            assert!(
+                !broad_message.contains(&format!("Use `--mount {named_home}:fork`")),
+                "{broad_message}"
+            );
+
+            // External credential-file symlink target control: no store
+            // identity in the route chain, so no store-scoped fork and the
+            // core-bind remedy names the exposed target, not the store.
+            let external_root = "/tmp/ext-file";
+            let external_sub = "/tmp/ext-file/sub";
+            let external_file = "/tmp/ext-file/sub/secret";
+            let external_routes = vec![
+                identity_alias_route(400, 0, external_root, file, "sub/secret"),
+                identity_alias_route(400, 1, external_sub, file, "secret"),
+                identity_alias_route(400, 2, external_file, file, ""),
+            ];
+            let external = identity_alias_snapshot(
+                named_home,
+                Some((300, 9)),
+                external_routes,
+                &[(file.store(), &named_store, Some((300, 10)))],
+            );
+            let external_exposure = exposure_at(&external, external_sub, 400, 1, false, file);
+            assert_eq!(external_exposure.host_path, PathBuf::from(external_file));
+            let external_message =
+                external.message("--mount", external_sub, &external_exposure, None);
+            assert!(
+                external_message.contains("Mount a narrower path"),
+                "{external_message}"
+            );
+            assert!(
+                !external_message.contains("Use `--mount"),
+                "external target must not get a store-scoped fork: {external_message}"
+            );
+            let external_ancestor = exposure_at(&external, external_root, 400, 0, false, file);
+            for (bind, expected) in [
+                (
+                    CoreBind::ProjectDir,
+                    format!(
+                        "run agent-vm from a project directory that does not contain {external_file}"
+                    ),
+                ),
+                (
+                    CoreBind::StateDir,
+                    format!(
+                        "point AGENT_VM_STATE_DIR somewhere that does not contain {external_file}"
+                    ),
+                ),
+                (
+                    CoreBind::GuestHome,
+                    format!(
+                        "move agent-vm's state directory somewhere that does not contain {external_file}"
+                    ),
+                ),
+            ] {
+                let source = CoreHostSource::new(bind, PathBuf::from(external_root));
+                let message = external.core_message(&source, &external_ancestor);
+                assert!(
+                    message.contains(&expected),
+                    "{bind:?}: expected {expected:?} in {message}"
+                );
+                assert!(!message.contains(&named_store), "{bind:?}: {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn static_relatives_include_every_protected_file() {
+        // `$HOME` names all eight files, including ones absent at measurement.
+        let (_home, home) = self::home();
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        let home_root = resolve_root(&home);
+        let home_relatives = protected.relatives_under(&home_root);
+        for file in ProtectedFile::ALL {
+            assert!(
+                home_relatives.contains(&(PathBuf::from(file.home_relative()), file)),
+                "{file:?}: {home_relatives:?}"
+            );
+        }
+
+        // Each credential directory names its file even when the directory and
+        // file are created after measurement.
+        for (store, file, relative, dir, _) in NEW_STORES {
+            let (_home, home) = self::home();
+            let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+            let dir_path = home.join(dir);
+            fs::create_dir_all(&dir_path).unwrap();
+            let root = resolve_root(&dir_path);
+            let inside = Path::new(relative).strip_prefix(dir).unwrap().to_path_buf();
+            let relatives = protected.relatives_under(&root);
+            assert!(
+                relatives.contains(&(inside.clone(), file)),
+                "{store:?}: {relatives:?}"
+            );
+            // Creating the file afterwards does not change the static signal.
+            write(&home.join(relative), "secret");
+            assert!(protected.relatives_under(&root).contains(&(inside, file)));
+        }
+
+        // A symlinked credential directory's target names the resolved path.
+        let (_home, home) = self::home();
+        let ext = tempfile::tempdir().unwrap();
+        let ext = ext.path().canonicalize().unwrap();
+        let target = ext.join("claude");
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, home.join(".claude")).unwrap();
+        let protected = ProtectedHostFiles::measure(Some(&home)).unwrap();
+        let relatives = protected.relatives_under(&resolve_root(&target));
+        assert!(
+            relatives.contains(&(
+                PathBuf::from(".credentials.json"),
+                ProtectedFile::ClaudeCredentials
+            )),
+            "{relatives:?}"
+        );
     }
 
     proptest::proptest! {

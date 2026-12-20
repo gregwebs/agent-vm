@@ -263,7 +263,7 @@ fn resolve_host_home() -> Result<GuestHome> {
 /// The fallback matters because `$HOME` unset does **not** mean the home is
 /// unknown — only that this process was not told. A daemon, CI, or `env -i`
 /// launch would otherwise leave agent-vm unable to decide whether a bind
-/// exposes host Pi credentials, and the core project bind would fail *open*
+/// exposes host credential files, and the core project bind would fail *open*
 /// (ADR-0020). `None` only when even the account lookup fails, which is the
 /// state `ProtectedHostFiles::require_home` refuses on.
 ///

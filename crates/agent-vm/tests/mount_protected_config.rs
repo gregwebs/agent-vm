@@ -295,6 +295,16 @@ fn m3_rw_refused_ro_and_fork_allowed() {
     );
 }
 #[test]
+fn m3b_snapshot_wide_credential_dir_refuses_config_mount() {
+    // ~/.config/gh is absent, but ~/.claude exists: snapshot-wide severity
+    // refuses a read-only ~/.config mount naming the missing gh credential.
+    let h = Harness::new();
+    let dir = config_dir(&h);
+    std::fs::create_dir_all(h.home_path().join(".claude")).unwrap();
+    let out = h.run_shell(&[&format!("{}:/cfg:ro", dir.parent().unwrap().display())]);
+    refused(&h, out, "would expose the host GitHub CLI credential file");
+}
+#[test]
 fn m4_departing_symlink_protects_external_route() {
     use std::os::unix::fs::symlink;
     let h = Harness::new();

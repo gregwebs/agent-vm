@@ -35,6 +35,7 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use vstd::prelude::*;
 
 use crate::host_paths::{EntryType, GuestStateDir};
+#[cfg(test)]
 use crate::protected_host_files::ProtectedFile;
 use crate::secrets::is_known_placeholder;
 
@@ -319,8 +320,8 @@ impl Location {
 }
 
 /// The two state files this module knows about. Values are path-schema facts
-/// only; the concrete paths are derived from [`ProtectedFile`] so the spelling
-/// cannot drift from ADR-0020's protected-file table.
+/// only; the relative spellings are pinned against [`ProtectedFile`] by the
+/// mapping test so the two cannot drift from ADR-0020's protected-file table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PiFile {
     Auth,
@@ -337,10 +338,19 @@ impl PiFile {
         }
     }
 
+    #[cfg(test)]
     fn protected(self) -> ProtectedFile {
         match self {
             Self::Auth => ProtectedFile::PiAuth,
             Self::Models => ProtectedFile::PiModels,
+        }
+    }
+
+    /// `~/.pi`-relative spelling for the closed Pi subset. Total by type.
+    fn pi_home_relative(self) -> &'static str {
+        match self {
+            Self::Auth => "agent/auth.json",
+            Self::Models => "agent/models.json",
         }
     }
 }
@@ -623,7 +633,7 @@ fn inspect_location_at(
     sink: &mut FindingSink,
 ) {
     for file in PiFile::ALL {
-        let relative = root.join(file.protected().pi_home_relative());
+        let relative = root.join(file.pi_home_relative());
         match guest.read(&relative) {
             Ok(Some(bytes)) => {
                 match file {
@@ -1323,6 +1333,17 @@ fn configuration_finding(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn pi_file_mappings_match_the_protected_table() {
+        for file in PiFile::ALL {
+            assert_eq!(
+                Path::new(".pi").join(file.pi_home_relative()),
+                Path::new(file.protected().home_relative()),
+                "{file:?}"
+            );
+        }
+    }
 
     fn auth_findings(body: &str) -> Vec<Finding> {
         let mut sink = FindingSink::default();

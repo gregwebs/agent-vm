@@ -61,7 +61,7 @@ mounts = ["set:agent"]
 
 ### Complete copyable catalog
 
-This starter config keeps every shipped tool definition and adds an `agent` mount set plus a `~/.pi:fork` for Pi. Create the referenced paths (`~/.agents`, `~/.config/github-app`, `~/.pi`) or remove entries you do not use. Note that mounting a directory `:ro` exposes its contents to the guest; Pi's host credential files are automatically omitted from `~/.pi:fork`.
+This starter config keeps every shipped tool definition and adds an `agent` mount set plus a `~/.pi:fork` for Pi. Create the referenced paths (`~/.agents`, `~/.config/github-app`, `~/.pi`) or remove entries you do not use. Note that mounting a directory `:ro` exposes its contents to the guest; all host credential files are automatically omitted from any `:fork` copy (including `~/.pi:fork`).
 
 <!-- tool-mount-catalog -->
 ```toml
@@ -151,6 +151,25 @@ interactive_shell = true
 - Any mount (`ro`, `rw`, or `fork`) targeting `<state>/<hash>.sessions` or files inside it is refused. See [Moving the state root](troubleshooting.md#moving-the-state-root).
 - Authority files (`config.toml`, `allowances.json`, `pins.json`, `github-repos.json`) with more than one hard link are refused on launch.
 
-### Host Pi credential files
+### Host credential files
 
-Live binds (`ro`, `rw`, `follow-links`) that would expose `~/.pi/agent/auth.json` or `~/.pi/agent/models.json` are refused, including launching from `$HOME` or `~/.pi`. Use `~/.pi:fork` instead: forks copy `~/.pi` while omitting `auth.json`, `models.json`, and `antigravity-accounts.json`.
+Eight host credential files are protected (`ADR-0020` amended by `ADR-0091`):
+
+| Protected file | Credential directory |
+|---|---|
+| `~/.pi/agent/auth.json` | `~/.pi` |
+| `~/.pi/agent/models.json` | `~/.pi` |
+| `~/.pi/agent/antigravity-accounts.json` | `~/.pi` |
+| `~/.claude/.credentials.json` | `~/.claude` |
+| `~/.codex/auth.json` | `~/.codex` |
+| `~/.local/share/opencode/auth.json` | `~/.local/share/opencode` |
+| `~/.config/gh/hosts.yml` | `~/.config/gh` |
+| `~/.cache/claude-vm/copilot-token.json` | `~/.cache/claude-vm` |
+
+Live binds (`ro`, `rw`, `follow-links`, and discovered followed binds) that would expose any of them are refused, including launching from `$HOME`, mounting an ancestor such as `~/.config`, `~/.cache`, `~/.local`, or `~/.local/share`, or mounting a symlink alias/target. Use `:fork` of the relevant credential directory instead (for example `~/.claude:fork`): forks copy the directory while omitting the credential and copy harmless siblings. `:fork` is recommended only at or inside that file's credential directory; a root above it (`$HOME`, `~/.config`) gets the narrower-path remedy.
+
+Severity is snapshot-wide: refusal applies whenever **any** protected credential directory exists. Thus `~/.config:ro`, `~/.cache:ro`, `~/.local:ro`, and `~/.local/share:ro` are refused even when `~/.config/gh`, `~/.cache/claude-vm`, or `~/.local/share/opencode` is absent, for example when only `~/.claude` exists; the refusal names the not-yet-existing file found through the ancestor route. With no protected credential directory present, a broad mount only emits an advisory that a host login could create a protected credential file. This is deliberately more protective than per-store severity (ADR-0091).
+
+The measurement walks `~/.config`, `~/.cache`, `~/.local`, and `~/.local/share`; an ancestor without search permission (for example `EACCES`) or with a resolution error (for example a symlink loop) makes every launch fail closed with `cannot determine whether a mount would expose <path>`, including launches with no `--mount`. A path that cannot resolve through a regular-file ancestor (`ENOTDIR`), including a symlink whose target crosses one, is treated as absent because no protected file can exist under it. Accepted partial-symlink gap: static fork omission covers the fully named and fully resolved spellings only, so a file created after measurement through a partially resolved chain (for example `~/.config -> ~/dotfiles/config` with `gh -> /secure/gh` under a `:fork:follow-links` of `~/dotfiles/config`) is not statically named; this is the same class as the existing Pi model.
+
+Fork identity is `v4` (ADR-0091): every existing v3/v2 fork reseeds once when a new v4 fork must be initialized, including `~/.pi:fork`. Forks from `v3` and `v2` are reported as orphaned (v3 before v2) and never deleted; the launch notice names the printed fork directory to remove, and guest edits stay in that orphan directory until you remove it. A missing or unresolvable source (for example a dangling source symlink or a source whose parent is a regular file) prevents initialization only when a new v4 fork must be seeded or reached: without a `READY` v4 fork the launch fails, but the preserved orphan paths are still reported. An existing `READY` v4 fork remains reusable without reading its source, so its launch succeeds and still reports any surviving v3/v2 orphans.

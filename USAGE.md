@@ -422,8 +422,8 @@ Mount syntax is `HOST[:GUEST][:MODE]...` or `set:[ALIAS:]NAME`.
 
 ### Protected paths
 
-- **Host Pi credentials:** Live binds that would expose `~/.pi/agent/auth.json` or `~/.pi/agent/models.json` are refused.
-- **agent-vm config directory:** Writable live binds that expose `~/.config/agent-vm` are refused so a guest cannot modify launch authority.
+- **Host credential files:** Live binds that would expose `~/.pi/agent/auth.json`, `~/.pi/agent/models.json`, `~/.pi/agent/antigravity-accounts.json`, `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.local/share/opencode/auth.json`, `~/.config/gh/hosts.yml`, or `~/.cache/claude-vm/copilot-token.json` are refused; `:fork` copies omit them. Severity is snapshot-wide: `~/.config:ro`, `~/.cache:ro`, `~/.local:ro`, and `~/.local/share:ro` are refused whenever any protected credential directory exists (for example `~/.claude`), even if that mount's own credential directory is absent. With no protected credential directory present, a broad mount only advises.
+- **agent-vm config directory:** Writable live binds that expose `~/.config/agent-vm` are refused so a guest cannot modify launch authority (separate from host credential files).
 
 Details: [Mounts](docs/operations/mounts.md).
 
