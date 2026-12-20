@@ -346,7 +346,7 @@ fn external_termination_signals_restore_the_terminal() {
         assert_eq!(
             status.signal(),
             Some(signal),
-            "expected termination by the delivered signal (status {status:?})"
+            "expected termination by the delivered signal"
         );
         let after = pty.terminal_flags();
         assert_eq!(
@@ -377,7 +377,7 @@ fn external_signal_fixture_resets_inherited_sig_ign() {
         assert_eq!(
             status.signal(),
             Some(signal),
-            "expected termination by the delivered signal (status {status:?})"
+            "expected termination by the delivered signal"
         );
         assert_eq!(
             before,
