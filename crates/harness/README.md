@@ -9,7 +9,7 @@ Rust test-harness tooling ([ADR-0072](../../docs/adr/0072-no-host-python.md)). S
 - **Unit tests in CI:** `script/test/ci-contracts.sh` runs `cargo test -p agent-vm-harness --locked`.
 - **Mutation ledger (`egress-mutations`):**
   - `--check-anchors` verifies every mutation's find text still exists (runs in `ci-contracts.sh`).
-  - `--check-compiles` compiles mutated targets (seeded sample in `ci-contracts.sh`; full ledger nightly in `.github/workflows/mutation-ledger.yml`).
+  - `--check-compiles` compiles mutated targets: a seeded sample plus every row anchored in a changed path in `ci-contracts.sh`, and the full ledger nightly in `.github/workflows/mutation-ledger.yml`.
   - `--evidence DIR` runs the full manual native mutation matrix verifying each control catches its mutant.
 - **Shared PTY/signal primitives (`src/pty.rs`):** Used by `detached-run`, `launcher-standin`, and `direct-terminal` for pseudoterminal raw mode, signal relay, deadlines, and process-group cleanup (`OwnedChild`).
 
