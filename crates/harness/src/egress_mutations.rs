@@ -6393,20 +6393,72 @@ fn ledger() -> Vec<Row> {
             // Root-only placement is the reader's policy list.
             name: r#"use-set-misplaced-accepted"#,
             path: r#"crates/agent-vm/src/config.rs"#,
-            old: r#"const ROOT_ONLY_KEYS: [&str; 5] = [
+            old: r#"const ROOT_ONLY_KEYS: [&str; 6] = [
     "default_tools",
     "dockerfile",
+    "runtime_hook",
     "use_egress",
     "use_mounts",
     "use_tools",
 ];"#,
-            new: r#"const ROOT_ONLY_KEYS: [&str; 4] = [
+            new: r#"const ROOT_ONLY_KEYS: [&str; 5] = [
     "default_tools",
     "dockerfile",
+    "runtime_hook",
     "use_egress",
     "use_tools",
 ];"#,
             run: Run::AgentBin(r#"config::tests::use_set_keys_are_root_only_and_reserved"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #804: the EXIT trap is what cleans the temp hook and reports a
+            // failure that bypasses the normal tail (`exit`, bash 3.2 errexit).
+            name: r#"runtime-hook-bootstrap-exit-trap-dropped"#,
+            path: r#"crates/agent-vm/src/launch_plan.rs"#,
+            old: r#"trap "_avm_hook_status=\$?; ${{_hook_rm_q}} -f -- ${{_hook_tmp_q}} 2>/dev/null; if builtin test \"\$_avm_hook_status\" -ne 0; then builtin echo \"==> .agent-vm.runtime.sh failed (exit \$_avm_hook_status)\" >&2; fi" EXIT"#,
+            new: r#"builtin :"#,
+            run: Run::AgentBin(r#"run::tests::runtime_hook_exit_cleans_temp_and_emits_diagnostic"#),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #804: cleanup resolves rm before the hook can prepend its own PATH.
+            name: r#"runtime-hook-bootstrap-rm-path-trusted"#,
+            path: r#"crates/agent-vm/src/launch_plan.rs"#,
+            old: r#"_hook_rm=$(builtin type -P rm 2>/dev/null)"#,
+            new: r#"_hook_rm=rm"#,
+            run: Run::AgentBin(
+                r#"run::tests::runtime_hook_cannot_run_repository_rm_or_redirect_temp_deletion"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #804: the temp path is readonly so the hook cannot redirect deletion.
+            name: r#"runtime-hook-bootstrap-temp-variable-writable"#,
+            path: r#"crates/agent-vm/src/launch_plan.rs"#,
+            old: r#"readonly _hook_tmp"#,
+            new: r#"builtin : # readonly _hook_tmp"#,
+            run: Run::AgentBin(
+                r#"run::tests::runtime_hook_cannot_run_repository_rm_or_redirect_temp_deletion"#,
+            ),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
+        Row {
+            // #804: hook lookups use the purpose-qualified runtime_hook key, so
+            // a same-path source approval can never authorize hook bytes.
+            name: r#"runtime-hook-witness-reuses-source-key"#,
+            path: r#"crates/agent-vm/src/config_pins.rs"#,
+            old: r#"        let hash = hook.hash();
+        let key = hook.key().clone();"#,
+            new: r#"        let hash = hook.hash();
+        let key = PinRecordKey::source(hook.key().path().clone());"#,
+            run: Run::AgentBin(
+                r#"config::tests::enabled_hook_is_pending_then_approved_exact_bytes_with_no_snapshot"#,
+            ),
             markers: &[r#"test result: FAILED"#],
             anchors: 1,
         },

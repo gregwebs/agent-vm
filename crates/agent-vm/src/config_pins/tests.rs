@@ -23,6 +23,11 @@ fn key(path: &str) -> PinRecordKey {
     PinRecordKey::source(pin_key(path))
 }
 
+/// The record key a runtime hook path pins (#804).
+fn runtime_hook_key(path: &str) -> PinRecordKey {
+    PinRecordKey::runtime_hook(pin_key(path))
+}
+
 /// The bare path key, for the tests that are about `PinKey` itself.
 fn pin_key(path: &str) -> PinKey {
     PinKey::for_source(Path::new(path)).unwrap()
@@ -334,14 +339,14 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
         "every v1 record is a source"
     );
 
-    // Dispatch is on `v` alone: v3 is newer, v0 is older, and a v1 payload read
-    // as v2 is damage rather than a silent retry.
+    // Dispatch is on `v` alone: v4 is newer, v0 is older, and a v1 payload
+    // read as v2 or v3 is damage rather than a silent retry.
     assert_eq!(
         decode_error(
             &valid_manifest_json(ID, 1, &one_source("/w/a.toml", H1, &approval(H1, 1, 2)))
-                .replace("\"v\":1", "\"v\":3")
+                .replace("\"v\":1", "\"v\":4")
         ),
-        DecodeFailure::Newer { v: 3 }
+        DecodeFailure::Newer { v: 4 }
     );
     assert_eq!(
         decode_error(
@@ -357,6 +362,14 @@ fn manifest_decode_enforces_the_schema_and_the_store_bound() {
         ),
         DecodeFailure::Undecodable,
         "a v1 payload is not a v2 store"
+    );
+    assert_eq!(
+        decode_error(
+            &valid_manifest_json(ID, 1, &one_source("/w/a.toml", H1, &approval(H1, 1, 2)))
+                .replace("\"v\":1", "\"v\":3")
+        ),
+        DecodeFailure::Undecodable,
+        "a v1 payload is not a v3 store"
     );
     assert_eq!(
         decode_error(&valid_manifest_json("nothex", 1, "")),
@@ -483,6 +496,15 @@ fn the_pin_alias_is_the_dockerfile_or_a_source_name() {
         Some(PinAlias::Dockerfile)
     );
     assert_eq!(PinAlias::Dockerfile.to_string(), ":dockerfile");
+    assert_eq!(
+        PinAlias::parse(PinAlias::RUNTIME_HOOK),
+        Some(PinAlias::RuntimeHook)
+    );
+    assert_eq!(PinAlias::RuntimeHook.to_string(), ":runtime-hook");
+    assert_eq!(
+        PinSubject::RuntimeHook.label(),
+        "project runtime hook :runtime-hook"
+    );
     // A source may be named `dockerfile`; that is exactly what `:dockerfile`
     // keeps apart, in parsing and in printing.
     let named = PinAlias::parse("dockerfile").expect("a source name");
@@ -588,6 +610,15 @@ fn v2_rejects_an_unknown_or_missing_purpose_and_duplicate_pairs() {
             "{broken}"
         );
     }
+    assert_eq!(
+        decode_error(&valid_manifest_v2_json(
+            ID,
+            1,
+            &one_record("runtime_hook", "/w/a.toml", H1, &approval(H1, 1, 1))
+        )),
+        DecodeFailure::Undecodable,
+        "a v2 manifest cannot name the v3 runtime_hook purpose"
+    );
     let dockerfile = one_record("dockerfile", "/w/a.toml", H2, &approval(H2, 1, 1));
     // Both purposes of one path are legal; the same pair twice is not.
     assert!(
@@ -609,7 +640,7 @@ fn v2_rejects_an_unknown_or_missing_purpose_and_duplicate_pairs() {
 }
 
 #[test]
-fn the_encoder_writes_the_v2_wire_and_a_v1_store_migrates_on_first_commit() {
+fn the_encoder_writes_the_v3_wire_and_a_v1_store_migrates_on_first_commit() {
     let f = Fixture::new();
     f.create_store_dir();
     // A v1 store on disk, hand-written, as the last release left it: two
@@ -640,7 +671,7 @@ fn the_encoder_writes_the_v2_wire_and_a_v1_store_migrates_on_first_commit() {
         "a read or a no-op update never republishes a v1 store"
     );
     // A mutating transaction migrates: the very first activation-only write
-    // republishes every record as v2, preserving generation and clocks.
+    // republishes every record as v3, preserving generation and clocks.
     let observed = f.store().observe().unwrap();
     f.store()
         .update(
@@ -655,7 +686,7 @@ fn the_encoder_writes_the_v2_wire_and_a_v1_store_migrates_on_first_commit() {
         )
         .unwrap();
     let migrated = std::fs::read_to_string(f.pins_path()).unwrap();
-    assert!(migrated.starts_with(r#"{"v":2,"#), "{migrated}");
+    assert!(migrated.starts_with(r#"{"v":3,"#), "{migrated}");
     assert!(migrated.contains(r#""purpose":"source""#), "{migrated}");
     let current = Current::decode(migrated.as_bytes()).unwrap();
     let record = PinRecordKey::source(pin_key("/w/a.toml"));
@@ -986,11 +1017,11 @@ fn a_first_commit_writes_the_hand_written_manifest_snapshot_and_live_header() {
     let generation = outcome.generation;
     assert_eq!(generation.reset_epoch, 1);
 
-    // The canonical wire is v2 and every record names its purpose: this is the
-    // one shape a mutation writes, so a v1 store migrates on first write.
+    // The canonical wire is v3 and every record names its purpose: this is the
+    // one shape a mutation writes, so a v1/v2 store migrates on first write.
     let expected = format!(
         concat!(
-            r#"{{"v":2,"store_id":"{}","reset_epoch":1,"records":["#,
+            r#"{{"v":3,"store_id":"{}","reset_epoch":1,"records":["#,
             r#"{{"purpose":"source","path":"/w/a.toml","active":"{}","approved":["#,
             r#"{{"sha256":"{}","approved_ms":1000,"active_ms":1000}}"#,
             r#"]}}]}}"#
@@ -1289,7 +1320,7 @@ fn reset_force_repairs_a_corrupt_header_and_bumps_past_u64_max() {
 #[test]
 fn an_oversized_manifest_is_classified_by_the_schema_this_build_reads() {
     const OVERSIZED: usize = 1_048_576 + 1;
-    for version in [1_u32, 2, 3] {
+    for version in [1_u32, 2, 3, 4] {
         let f = Fixture::new();
         let dir = f.create_store_dir();
         let generation = LiveGeneration {
@@ -1309,7 +1340,7 @@ fn an_oversized_manifest_is_classified_by_the_schema_this_build_reads() {
         std::fs::set_permissions(f.pins_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let problem = f.store().read_state().unwrap_err();
-        if version > 2 {
+        if version > 3 {
             assert!(
                 matches!(problem, Problem::Newer { v } if v == version),
                 "an oversized v{version} manifest is {problem:?}"
@@ -1325,9 +1356,9 @@ fn an_oversized_manifest_is_classified_by_the_schema_this_build_reads() {
         // known-schema oversized manifest is recoverable, a newer one is refused
         // and left exactly as it was.
         match version {
-            3 => {
+            4 => {
                 let error = f.store().reset(ResetMode::Force).unwrap_err();
-                assert!(matches!(error, WriteError::Newer { v: 3 }), "{error:?}");
+                assert!(matches!(error, WriteError::Newer { v: 4 }), "{error:?}");
                 assert_eq!(
                     std::fs::read(f.pins_path()).unwrap(),
                     bytes,
@@ -1357,14 +1388,14 @@ fn an_oversized_manifest_is_classified_by_the_schema_this_build_reads() {
 fn an_oversized_manifest_with_a_later_v_in_the_window_is_newer() {
     let f = Fixture::new();
     f.create_store_dir();
-    let mut text = String::from("{\"x\":0,\"v\":3,");
+    let mut text = String::from("{\"x\":0,\"v\":4,");
     text.push_str(&" ".repeat(usize::try_from(MAX_PIN_STORE_BYTES).unwrap() + 1 - text.len()));
     std::fs::write(f.pins_path(), &text).unwrap();
     std::fs::set_permissions(f.pins_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let problem = f.store().observe().unwrap_err();
     assert!(
-        matches!(problem, Problem::Newer { v: 3 }),
+        matches!(problem, Problem::Newer { v: 4 }),
         "the window probe finds the later `v`: {problem:?}"
     );
 }
@@ -2719,6 +2750,7 @@ fn no_debug_or_error_form_of_the_typed_refusal_carries_pending_bytes() {
         vec![pending],
         std::collections::BTreeSet::from([key]),
         None,
+        std::collections::BTreeSet::new(),
     );
     let carrier = debug_forms(&unapproved);
     assert_byte_free(&carrier);
@@ -3540,4 +3572,300 @@ fn a_dotconfig_the_owner_can_search_but_not_read_makes_the_pin_store_unreadable(
         matches!(f.observe().state, ObservedStoreState::Absent { lock: None }),
         "restoring the mode makes the same store readable again"
     );
+}
+
+// ---- #804: schema v3 runtime-hook purpose and diff ----
+
+#[test]
+fn v3_runtime_hook_records_round_trip_and_store_a_snapshot() {
+    let fixture = Fixture::new();
+    fixture.create_store_dir();
+    let hook_path = "/w/.agent-vm.runtime.sh";
+    let hook_key = runtime_hook_key(hook_path);
+    let first = b"export HOOK_V=one\n";
+    let first_hash = hash(first);
+    let observed = fixture.observe();
+    let batch = CommitBatch {
+        approve: vec![ApprovalCandidate {
+            key: hook_key.clone(),
+            hash: first_hash,
+            bytes: first.to_vec(),
+            activate: true,
+        }],
+        activate: Vec::new(),
+        witness: Vec::new(),
+        retained_keys: vec![hook_key.clone()],
+    };
+    let committed = fixture.store().update(&observed, &batch, 1_000).unwrap();
+
+    let manifest = std::fs::read_to_string(fixture.pins_path()).unwrap();
+    assert!(manifest.starts_with(r#"{"v":3,"#), "{manifest}");
+    assert!(
+        manifest.contains(r#""purpose":"runtime_hook""#),
+        "{manifest}"
+    );
+    let snapshot = fixture
+        .store_dir()
+        .join(snapshot_name(committed.generation.store_id, &first_hash));
+    assert_eq!(
+        std::fs::read(&snapshot).unwrap(),
+        first,
+        "a runtime hook approval stores its reviewed snapshot"
+    );
+    let current = Current::decode(manifest.as_bytes()).unwrap();
+    assert_eq!(
+        current.lookup(&hook_key, &first_hash),
+        Lookup::Approved { active: true }
+    );
+
+    // A changed hook reviews against its stored approved baseline.
+    let second = b"export HOOK_V=two\n";
+    let state = fixture
+        .store()
+        .read_for_diff(
+            &fixture.observe(),
+            &[DiffRequest {
+                key: &hook_key,
+                candidate: second,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        state.snapshots.get(&first_hash).map(String::as_str),
+        Some("export HOOK_V=one\n")
+    );
+    let pending = PendingSource {
+        subject: PinSubject::RuntimeHook,
+        scope: SourceScope::Checkout,
+        display_path: PathBuf::from(hook_path),
+        key: hook_key.clone(),
+        hash: hash(second),
+        reason: PendingReason::Changed {
+            last_active: first_hash,
+        },
+        candidate: second.to_vec(),
+    };
+    let (reviews, _) = prompt::reviews(std::slice::from_ref(&pending), &state);
+    let transcript = diff::render_review(&reviews).unwrap();
+    assert!(transcript.contains("-export HOOK_V=one\n"), "{transcript}");
+    assert!(transcript.contains("+export HOOK_V=two\n"), "{transcript}");
+}
+
+#[test]
+fn a_peer_won_runtime_hook_approval_still_activates_like_a_source() {
+    let fixture = Fixture::new();
+    fixture.create_store_dir();
+    let hook_key = runtime_hook_key("/w/.agent-vm.runtime.sh");
+    let one = b"one\n";
+    let two = b"two\n";
+    let commit = |body: &[u8], now| {
+        let observed = fixture.observe();
+        fixture
+            .store()
+            .update(
+                &observed,
+                &CommitBatch {
+                    approve: vec![ApprovalCandidate {
+                        key: hook_key.clone(),
+                        hash: hash(body),
+                        bytes: body.to_vec(),
+                        activate: true,
+                    }],
+                    activate: Vec::new(),
+                    witness: Vec::new(),
+                    retained_keys: vec![hook_key.clone()],
+                },
+                now,
+            )
+            .unwrap();
+    };
+    commit(two, 1);
+    let observed = fixture.observe();
+    let outcome = fixture
+        .store()
+        .update(
+            &observed,
+            &CommitBatch {
+                approve: vec![ApprovalCandidate {
+                    key: hook_key.clone(),
+                    hash: hash(one),
+                    bytes: one.to_vec(),
+                    activate: true,
+                }],
+                activate: Vec::new(),
+                witness: Vec::new(),
+                retained_keys: vec![hook_key.clone()],
+            },
+            2,
+        )
+        .unwrap();
+    assert_eq!(outcome.receipts[0].kind, ReceiptKind::Approved);
+    let current = Current::decode(&std::fs::read(fixture.pins_path()).unwrap()).unwrap();
+    assert_eq!(
+        current.key_state(&hook_key).unwrap().active,
+        hash(one),
+        "hook approvals follow the source activation rule, not the Dockerfile one"
+    );
+}
+
+#[test]
+fn v3_decodes_runtime_hook_and_v2_cannot_name_it() {
+    let record = one_record(
+        "runtime_hook",
+        "/w/.agent-vm.runtime.sh",
+        H1,
+        &approval(H1, 1, 1),
+    );
+    let v3 = format!(r#"{{"v":3,"store_id":"{ID}","reset_epoch":1,"records":[{record}]}}"#);
+    let current = Current::decode(v3.as_bytes()).unwrap();
+    let key = runtime_hook_key("/w/.agent-vm.runtime.sh");
+    assert_eq!(key.purpose(), PinPurpose::RuntimeHook);
+    assert_eq!(
+        current.lookup(&key, &hash_of(H1)),
+        Lookup::Approved { active: true }
+    );
+    assert_eq!(
+        decode_error(&valid_manifest_v2_json(ID, 1, &record)),
+        DecodeFailure::Undecodable,
+        "v2 cannot express the runtime_hook purpose"
+    );
+    assert_eq!(
+        decode_error(&v3.replace("\"v\":3", "\"v\":4")),
+        DecodeFailure::Newer { v: 4 }
+    );
+}
+
+#[test]
+fn runtime_hook_and_source_approvals_at_the_same_path_are_purpose_isolated() {
+    let fixture = Fixture::new();
+    fixture.create_store_dir();
+    let path = "/w/.agent-vm.runtime.sh";
+    let hook_key = PinRecordKey::runtime_hook(pin_key(path));
+    let source_key = PinRecordKey::source(pin_key(path));
+    assert_ne!(hook_key, source_key);
+    let hook = b"export HOOK=1\n";
+    let source = b"export HOOK=1\n";
+    let observed = fixture.observe();
+    fixture
+        .store()
+        .update(
+            &observed,
+            &CommitBatch {
+                approve: vec![ApprovalCandidate {
+                    key: hook_key.clone(),
+                    hash: hash(hook),
+                    bytes: hook.to_vec(),
+                    activate: true,
+                }],
+                activate: Vec::new(),
+                witness: Vec::new(),
+                retained_keys: vec![hook_key.clone(), source_key.clone()],
+            },
+            1_000,
+        )
+        .unwrap();
+    let current = Current::decode(&std::fs::read(fixture.pins_path()).unwrap()).unwrap();
+    assert_eq!(
+        current.lookup(&hook_key, &hash(hook)),
+        Lookup::Approved { active: true }
+    );
+    assert_eq!(
+        current.lookup(&source_key, &hash(source)),
+        Lookup::Unapproved(PendingReason::NeverApproved),
+        "approving the hook must not approve a source at the same path"
+    );
+
+    // And the reverse with a distinct digest: approving the source at that path
+    // for H2 does not approve a runtime hook for H2.
+    let source_other = b"export HOOK=2\n";
+    let observed = fixture.observe();
+    fixture
+        .store()
+        .update(
+            &observed,
+            &CommitBatch {
+                approve: vec![ApprovalCandidate {
+                    key: source_key.clone(),
+                    hash: hash(source_other),
+                    bytes: source_other.to_vec(),
+                    activate: true,
+                }],
+                activate: Vec::new(),
+                witness: Vec::new(),
+                retained_keys: vec![hook_key.clone(), source_key.clone()],
+            },
+            2_000,
+        )
+        .unwrap();
+    let current = Current::decode(&std::fs::read(fixture.pins_path()).unwrap()).unwrap();
+    assert_eq!(
+        current.lookup(&hook_key, &hash(source_other)),
+        Lookup::Unapproved(PendingReason::Changed {
+            last_active: hash(hook)
+        }),
+        "source approval did not add the hook digest"
+    );
+    assert_eq!(
+        current.lookup(&source_key, &hash(source_other)),
+        Lookup::Approved { active: true }
+    );
+}
+
+#[test]
+fn approved_runtime_hook_requires_a_matching_hash_witness() {
+    let fixture = Fixture::new();
+    fixture.create_store_dir();
+    let path = "/w/.agent-vm.runtime.sh";
+    let hook_key = PinRecordKey::runtime_hook(pin_key(path));
+    let source_key = PinRecordKey::source(pin_key(path));
+    let hook_bytes = b"export HOOK=1\n";
+    let source_bytes = b"export SOURCE=1\n";
+    let observed = fixture.observe();
+    fixture
+        .store()
+        .update(
+            &observed,
+            &CommitBatch {
+                approve: vec![
+                    ApprovalCandidate {
+                        key: hook_key.clone(),
+                        hash: hash(hook_bytes),
+                        bytes: hook_bytes.to_vec(),
+                        activate: true,
+                    },
+                    ApprovalCandidate {
+                        key: source_key.clone(),
+                        hash: hash(source_bytes),
+                        bytes: source_bytes.to_vec(),
+                        activate: true,
+                    },
+                ],
+                activate: Vec::new(),
+                witness: Vec::new(),
+                retained_keys: vec![hook_key.clone(), source_key.clone()],
+            },
+            1_000,
+        )
+        .unwrap();
+    let current = Current::decode(&std::fs::read(fixture.pins_path()).unwrap()).unwrap();
+    let hook = crate::config_pins::ProjectRuntimeHook::new(
+        PathBuf::from(path),
+        SourceScope::Checkout,
+        crate::config_pins::RuntimeHookScript::for_test("export HOOK=1\n"),
+    )
+    .unwrap();
+
+    let wrong = ApprovedHashMatch::find(&current, &source_key, &hash(source_bytes))
+        .expect("the source lookup is approved");
+    assert!(
+        crate::config_pins::ApprovedRuntimeHook::new(hook.clone(), wrong).is_none(),
+        "a witness for another key must not approve the runtime hook"
+    );
+
+    let matched = ApprovedHashMatch::find(&current, &hook_key, &hook.hash())
+        .expect("the hook lookup is approved");
+    let approved = crate::config_pins::ApprovedRuntimeHook::new(hook.clone(), matched)
+        .expect("the matching witness approves the hook");
+    assert_eq!(approved.pin().key(), hook.key());
+    assert_eq!(approved.pin().hash(), hook.hash());
 }

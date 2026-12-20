@@ -194,6 +194,10 @@ impl<'a> PendingReview<'a> {
                 "==> declared: project config dockerfile {}, scope {scope}\n",
                 super::PinAlias::DOCKERFILE
             ),
+            PinSubject::RuntimeHook => format!(
+                "==> declared: project runtime hook {}, scope {scope}\n",
+                super::PinAlias::RUNTIME_HOOK
+            ),
         }
     }
 
@@ -214,6 +218,14 @@ impl<'a> PendingReview<'a> {
                 "==> approving lets every launch in this project build and boot this Dockerfile; \
                  its build context, .dockerignore and FROM images are not covered by this \
                  approval\n"
+                    .to_owned(),
+            ),
+            PinSubject::RuntimeHook => Some(
+                "==> approving lets every launch in this project source these exact hook bytes \
+                 inside the guest from a private temporary file; the approved bytes are stored \
+                 in the pin snapshot for review, sibling repository files are not covered, \
+                 BASH_SOURCE and source diagnostics name the temporary file rather than the \
+                 repository path, and no secret should be placed in the hook\n"
                     .to_owned(),
             ),
         }
@@ -317,6 +329,7 @@ fn render_source(
     let kind = match review.subject {
         PinSubject::Source { .. } => "source",
         PinSubject::Dockerfile => "dockerfile",
+        PinSubject::RuntimeHook => "runtime hook",
     };
     let banner = format!("==> {kind} {path}: {}\n", review.baseline.banner());
     let declared = review.declared_line();

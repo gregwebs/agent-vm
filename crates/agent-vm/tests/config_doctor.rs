@@ -3240,3 +3240,32 @@ fn doctor_reports_pin_state_read_only_and_never_prompts() {
     assert!(combined.contains("pins.json"), "{combined}");
     assert!(!combined.contains("pin=approved"), "{combined}");
 }
+
+// ---- #804: runtime hook reporting in doctor ----
+
+#[test]
+fn doctor_reports_a_pending_runtime_hook_as_the_typed_load_refusal() {
+    let h = Harness::new();
+    h.write_project("runtime_hook = true\nsources = []\n");
+    let hook = h.project_root.join(".agent-vm.runtime.sh");
+    let body = b"export HOOK_V=pending\n";
+    std::fs::write(&hook, body).unwrap();
+    let digest = source_pins::sha256_hex(body);
+
+    let out = h.run_doctor();
+    assert_failure(&out);
+    let combined = format!("{}{}", stdout_of(&out), stderr_of(&out));
+    assert!(
+        combined.contains("the project runtime hook is not approved"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("project runtime hook :runtime-hook"),
+        "{combined}"
+    );
+    assert!(combined.contains(&digest), "{combined}");
+    assert!(
+        !combined.contains("pinned source"),
+        "a hook-only pending project must not call it a source: {combined}"
+    );
+}

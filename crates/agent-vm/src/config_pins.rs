@@ -45,6 +45,7 @@ use self::store::ObservedStore;
 pub(crate) mod diff;
 pub(crate) mod dockerfile;
 pub(crate) mod prompt;
+pub(crate) mod runtime_hook;
 pub(crate) mod store;
 
 #[cfg(test)]
@@ -297,6 +298,7 @@ impl fmt::Display for PinKey {
 pub(crate) enum PinPurpose {
     Source,
     Dockerfile,
+    RuntimeHook,
 }
 
 /// One record's identity in the pin store: what the pinned file is for, and its
@@ -323,6 +325,13 @@ impl PinRecordKey {
     pub(crate) fn dockerfile(path: PinKey) -> Self {
         Self {
             purpose: PinPurpose::Dockerfile,
+            path,
+        }
+    }
+
+    pub(crate) fn runtime_hook(path: PinKey) -> Self {
+        Self {
+            purpose: PinPurpose::RuntimeHook,
             path,
         }
     }
@@ -380,6 +389,21 @@ impl KeyRefusal {
             }
         }
     }
+
+    pub(crate) fn runtime_hook_clause(self) -> &'static str {
+        match self {
+            Self::NotUtf8 => "the runtime hook path is not valid UTF-8, so agent-vm cannot pin it",
+            Self::NotNormalized => {
+                "the runtime hook path is not in normalized absolute form, so agent-vm cannot pin it"
+            }
+            Self::TooLong => {
+                "the runtime hook path is longer than 4096 bytes, so agent-vm cannot pin it"
+            }
+            Self::Control => {
+                "the runtime hook path contains a control character, so agent-vm cannot pin it"
+            }
+        }
+    }
 }
 
 /// How one pinned file is named on a command line and in review output.
@@ -394,24 +418,33 @@ pub(crate) enum PinAlias {
     /// `[[sources]]` entry can spell, so a source named `dockerfile` and
     /// `:dockerfile` stay distinct everywhere.
     Dockerfile,
+    /// The fixed project runtime hook (#804): a purpose-qualified alias no
+    /// source can spell, just like `:dockerfile`.
+    RuntimeHook,
 }
 
 impl PinAlias {
     /// The Dockerfile's alias, exactly as a command line writes it.
     pub(crate) const DOCKERFILE: &'static str = ":dockerfile";
+    /// The runtime hook's alias, exactly as a command line writes it.
+    pub(crate) const RUNTIME_HOOK: &'static str = ":runtime-hook";
 
     pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::Source(alias) => alias.as_str(),
             Self::Dockerfile => Self::DOCKERFILE,
+            Self::RuntimeHook => Self::RUNTIME_HOOK,
         }
     }
 
     /// The one alias grammar `config diff` and `config approve --expect` take:
-    /// `:dockerfile`, or a `[[sources]]` name.
+    /// `:dockerfile`, `:runtime-hook`, or a `[[sources]]` name.
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         if raw == Self::DOCKERFILE {
             return Some(Self::Dockerfile);
+        }
+        if raw == Self::RUNTIME_HOOK {
+            return Some(Self::RuntimeHook);
         }
         SourceAlias::parse(raw).map(Self::Source)
     }
@@ -437,13 +470,98 @@ pub(crate) enum PinSubject {
     /// The project config's `dockerfile` (ADR-0087): named by one fixed phrase,
     /// because no `[[sources]]` entry can produce it.
     Dockerfile,
+    /// The fixed project runtime hook (#804): named by its own phrase, never
+    /// called a source.
+    RuntimeHook,
+}
+
+/// The kind half of a [`PinSubject`], for wording that must distinguish
+/// source, Dockerfile and runtime hook without repeating a match at every call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PinSubjectKind {
+    Source,
+    Dockerfile,
+    RuntimeHook,
+}
+
+/// The counts of each pinned-file kind in one review, for the shared noun and
+/// question wording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PinKinds {
+    pub(crate) sources: usize,
+    pub(crate) dockerfiles: usize,
+    pub(crate) runtime_hooks: usize,
+}
+
+impl PinKinds {
+    pub(crate) fn of(kinds: impl IntoIterator<Item = PinSubjectKind>) -> Self {
+        let mut counts = Self::default();
+        for kind in kinds {
+            match kind {
+                PinSubjectKind::Source => counts.sources += 1,
+                PinSubjectKind::Dockerfile => counts.dockerfiles += 1,
+                PinSubjectKind::RuntimeHook => counts.runtime_hooks += 1,
+            }
+        }
+        counts
+    }
+
+    pub(crate) fn total(self) -> usize {
+        self.sources + self.dockerfiles + self.runtime_hooks
+    }
+
+    pub(crate) fn all_sources(self) -> bool {
+        self.sources > 0 && self.dockerfiles == 0 && self.runtime_hooks == 0
+    }
+
+    pub(crate) fn single_kind(self) -> Option<PinSubjectKind> {
+        if self.total() != 1 {
+            return None;
+        }
+        if self.sources == 1 {
+            Some(PinSubjectKind::Source)
+        } else if self.dockerfiles == 1 {
+            Some(PinSubjectKind::Dockerfile)
+        } else {
+            Some(PinSubjectKind::RuntimeHook)
+        }
+    }
+
+    /// `source`, `dockerfile`, `runtime hook` or `file`, from the kinds one
+    /// review showed.
+    #[allow(dead_code)]
+    pub(crate) fn noun(self) -> &'static str {
+        match (
+            self.sources > 0,
+            self.dockerfiles > 0,
+            self.runtime_hooks > 0,
+        ) {
+            (true, false, false) => "source",
+            (false, true, false) => "dockerfile",
+            (false, false, true) => "runtime hook",
+            _ => "file",
+        }
+    }
 }
 
 impl PinSubject {
+    pub(crate) fn is_dockerfile(&self) -> bool {
+        matches!(self, Self::Dockerfile)
+    }
+
+    pub(crate) fn kind(&self) -> PinSubjectKind {
+        match self {
+            Self::Source { .. } => PinSubjectKind::Source,
+            Self::Dockerfile => PinSubjectKind::Dockerfile,
+            Self::RuntimeHook => PinSubjectKind::RuntimeHook,
+        }
+    }
+
     pub(crate) fn alias(&self) -> PinAlias {
         match self {
             Self::Source { alias, .. } => PinAlias::Source(alias.clone()),
             Self::Dockerfile => PinAlias::Dockerfile,
+            Self::RuntimeHook => PinAlias::RuntimeHook,
         }
     }
 
@@ -454,11 +572,8 @@ impl PinSubject {
                 alias, declared, ..
             } => format!("{declared} {alias}"),
             Self::Dockerfile => format!("project dockerfile {}", PinAlias::DOCKERFILE),
+            Self::RuntimeHook => format!("project runtime hook {}", PinAlias::RUNTIME_HOOK),
         }
-    }
-
-    pub(crate) fn is_dockerfile(&self) -> bool {
-        matches!(self, Self::Dockerfile)
     }
 
     #[cfg(test)]
@@ -681,12 +796,13 @@ impl Current {
         true
     }
 
-    /// Decode strict JSON, dispatching on `v` alone (ADR-0087 R11).
+    /// Decode strict JSON, dispatching on `v` alone (ADR-0087 R11, #804).
     ///
-    /// V1 and v2 have separate decoders and v2 never retries as v1: a v2 file
-    /// this build cannot read is damage, not a legacy store. Only a version
-    /// above this build's own is `Newer`, so a v1 store stays readable and the
-    /// first mutating transaction republishes it as v2.
+    /// V1, v2 and v3 have separate decoders and never retry as one another: a
+    /// newer-version file this build cannot read is damage, not a legacy store.
+    /// Only a version above this build's own is `Newer`, so a v1/v2 store stays
+    /// readable (v2 cannot name a runtime-hook purpose) and the first mutating
+    /// transaction republishes it as v3.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DecodeFailure> {
         #[derive(Deserialize)]
         struct VersionProbe {
@@ -700,10 +816,15 @@ impl Current {
                     serde_json::from_slice(bytes).map_err(|_| DecodeFailure::Undecodable)?;
                 Self::from_v1(file).map_err(DecodeFailure::Invalid)
             }
-            SCHEMA_VERSION => {
+            V2_SCHEMA_VERSION => {
                 let file: RawPinFileV2 =
                     serde_json::from_slice(bytes).map_err(|_| DecodeFailure::Undecodable)?;
                 Self::from_v2(file).map_err(DecodeFailure::Invalid)
+            }
+            SCHEMA_VERSION => {
+                let file: RawPinFileV3 =
+                    serde_json::from_slice(bytes).map_err(|_| DecodeFailure::Undecodable)?;
+                Self::from_v3(file).map_err(DecodeFailure::Invalid)
             }
             v if v > SCHEMA_VERSION => Err(DecodeFailure::Newer { v }),
             v => Err(DecodeFailure::OlderVersion(v)),
@@ -731,6 +852,30 @@ impl Current {
     }
 
     fn from_v2(file: RawPinFileV2) -> Result<Self, &'static str> {
+        let generation = decode_generation(&file.store_id, file.reset_epoch)?;
+        if file.records.len() > MAX_PINNED_KEYS {
+            return Err("more than 64 pinned keys");
+        }
+        let mut records = Vec::with_capacity(file.records.len());
+        for record in file.records {
+            let path = PinKey::from_stored(&record.path)
+                .map_err(|_| "a pinned path is not normalized absolute UTF-8")?;
+            let key = PinRecordKey {
+                purpose: record.purpose.into_purpose(),
+                path,
+            };
+            records.push((
+                key,
+                RawLine {
+                    active: record.active,
+                    approved: record.approved,
+                },
+            ));
+        }
+        Self::from_lines(generation, records)
+    }
+
+    fn from_v3(file: RawPinFileV3) -> Result<Self, &'static str> {
         let generation = decode_generation(&file.store_id, file.reset_epoch)?;
         if file.records.len() > MAX_PINNED_KEYS {
             return Err("more than 64 pinned keys");
@@ -799,15 +944,15 @@ impl Current {
         })
     }
 
-    /// Canonical compact JSON v2: records sorted by `(purpose, path)`,
+    /// Canonical compact JSON v3: records sorted by `(purpose, path)`,
     /// approvals by digest. Every column, including the purpose, is written for
-    /// every record, so a store written here is read by this version and a
-    /// v2-aware successor only.
+    /// every record; an older binary reads the v3 boundary as `Newer` and
+    /// refuses the store rather than misreading it.
     pub(crate) fn encode(&self) -> Result<Vec<u8>, EncodeFailure> {
         if self.records.len() > MAX_PINNED_KEYS {
             return Err(EncodeFailure::TooManyKeys);
         }
-        let mut raw = RawPinFileV2 {
+        let mut raw = RawPinFileV3 {
             v: SCHEMA_VERSION,
             store_id: self.generation.store_id.hex(),
             reset_epoch: self.generation.reset_epoch,
@@ -833,7 +978,7 @@ impl Current {
                 })
                 .collect();
             approved.sort_by(|left, right| left.sha256.cmp(&right.sha256));
-            raw.records.push(RawRecordV2 {
+            raw.records.push(RawRecordV3 {
                 purpose: key.purpose,
                 path: key.path.as_str().to_owned(),
                 active: state.active.hex(),
@@ -851,8 +996,10 @@ impl Current {
 /// The version this build writes, and the newest it reads. The bounded readers
 /// classify an oversized manifest by this boundary too, so "too large" and
 /// "written by a newer agent-vm" cannot disagree between the decoder and them.
-pub(crate) const SCHEMA_VERSION: u32 = 2;
-/// The one legacy version still readable; its records are all sources.
+pub(crate) const SCHEMA_VERSION: u32 = 3;
+/// The v2 schema: purpose-qualified records, but no `runtime_hook` purpose.
+pub(crate) const V2_SCHEMA_VERSION: u32 = 2;
+/// The oldest legacy version still readable; its records are all sources.
 pub(crate) const LEGACY_SCHEMA_VERSION: u32 = 1;
 
 fn decode_generation(store_id: &str, reset_epoch: u64) -> Result<LiveGeneration, &'static str> {
@@ -944,9 +1091,9 @@ impl RawRecordV1 {
     }
 }
 
-/// One v2 `pins.json`, strictly. The purpose is required on every record and
-/// unknown purposes are refused by the enum, so a record cannot be read as the
-/// wrong kind.
+/// One v2 `pins.json`, strictly. Its purpose vocabulary predates the runtime
+/// hook, so a v2 manifest naming `runtime_hook` is refused rather than read as a
+/// different kind.
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawPinFileV2 {
@@ -957,8 +1104,44 @@ struct RawPinFileV2 {
 }
 
 #[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RawPurposeV2 {
+    Source,
+    Dockerfile,
+}
+
+impl RawPurposeV2 {
+    fn into_purpose(self) -> PinPurpose {
+        match self {
+            Self::Source => PinPurpose::Source,
+            Self::Dockerfile => PinPurpose::Dockerfile,
+        }
+    }
+}
+
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawRecordV2 {
+    purpose: RawPurposeV2,
+    path: String,
+    active: String,
+    approved: Vec<RawApproval>,
+}
+
+/// One v3 `pins.json`, strictly: full purpose-qualified records including the
+/// runtime hook.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawPinFileV3 {
+    v: u32,
+    store_id: String,
+    reset_epoch: u64,
+    records: Vec<RawRecordV3>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecordV3 {
     purpose: PinPurpose,
     path: String,
     active: String,
@@ -1111,6 +1294,20 @@ mod match_witness {
                 active: self.active,
             }
         }
+
+        /// The same membership projected onto the key/hash the caller already
+        /// holds, refusing a witness observed for a different pair.
+        pub(super) fn pin_for(&self, key: &PinRecordKey, hash: &ContentHash) -> Option<SourcePin> {
+            if &self.key == key && self.hash == *hash {
+                Some(SourcePin {
+                    key: key.clone(),
+                    hash: *hash,
+                    active: self.active,
+                })
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -1118,6 +1315,10 @@ pub(crate) use dockerfile::{
     ApprovedDockerfile, DeclaredPinInventory, HeldContext, ProjectDockerfile, UnapprovedDockerfile,
 };
 pub(crate) use match_witness::ApprovedHashMatch;
+pub(crate) use runtime_hook::{
+    ApprovedRuntimeHook, IgnoredRuntimeHookProbe, MAX_RUNTIME_HOOK_BYTES, ProjectRuntimeHook,
+    RUNTIME_HOOK_FILE, RuntimeHookLookup, RuntimeHookScript, probe_runtime_hook,
+};
 
 /// One pinned source awaiting approval: the exact bytes that were read, and
 /// everything a review needs to describe them without reopening the path.
@@ -1232,6 +1433,37 @@ pub(crate) struct InspectedSource {
     pub(crate) key: PinRecordKey,
     pub(crate) hash: ContentHash,
     pub(crate) status: InspectedStatus,
+}
+
+impl InspectedSource {
+    pub(crate) fn approved(
+        subject: PinSubject,
+        scope: SourceScope,
+        display_path: PathBuf,
+        key: PinRecordKey,
+        hash: ContentHash,
+        active: bool,
+    ) -> Self {
+        Self {
+            subject,
+            scope,
+            display_path,
+            key,
+            hash,
+            status: InspectedStatus::Approved { active },
+        }
+    }
+
+    pub(crate) fn pending(source: &PendingSource) -> Self {
+        Self {
+            subject: source.subject.clone(),
+            scope: source.scope,
+            display_path: source.display_path.clone(),
+            key: source.key.clone(),
+            hash: source.hash,
+            status: InspectedStatus::Pending(source.reason),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1393,6 +1625,7 @@ pub(crate) struct UnapprovedSources {
 #[allow(dead_code)] // `pins_cmd` reads these
 impl UnapprovedSources {
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         project_config: PathBuf,
         store_dir: PathBuf,
@@ -1401,20 +1634,35 @@ impl UnapprovedSources {
         pending: Vec<PendingSource>,
         all_declared_keys: BTreeSet<PinRecordKey>,
         revision: Option<ProjectRevision>,
+        declared_source_aliases: BTreeSet<crate::config_sources::SourceAlias>,
     ) -> Self {
+        let pending_aliases = {
+            let pending_sources: BTreeSet<_> = pending
+                .iter()
+                .filter_map(|source| match &source.subject {
+                    PinSubject::Source { alias, .. } => Some(alias.clone()),
+                    PinSubject::Dockerfile | PinSubject::RuntimeHook => None,
+                })
+                .collect();
+            if pending_sources.is_empty()
+                && pending
+                    .iter()
+                    .any(|source| source.subject.kind() != PinSubjectKind::Source)
+            {
+                // Only load-time pins (Dockerfile/runtime hook) are pending:
+                // approving them reloads the catalog that already declares its
+                // sources, so every declared qualified verb is eligible.
+                declared_source_aliases
+            } else {
+                pending_sources
+            }
+        };
         Self {
             project_config,
             store_dir,
             observed,
             entries,
-            pending_aliases: pending
-                .iter()
-                .filter_map(|source| match &source.subject {
-                    PinSubject::Source { alias, .. } => Some(alias.clone()),
-                    // The Dockerfile is not a launch verb's source.
-                    PinSubject::Dockerfile => None,
-                })
-                .collect(),
+            pending_aliases,
             pending,
             all_declared_keys,
             revision,
@@ -1450,7 +1698,10 @@ impl UnapprovedSources {
     /// Any declaration is launchable (#749), so a pending source may supply any
     /// **bare** name; a qualified `<alias>:<name>` can only be one of these
     /// pending aliases, because an approved source's verbs are already in the
-    /// catalog the reload offers.
+    /// catalog the reload offers. With no pending source, only load-time pins
+    /// (project Dockerfile/runtime hook) are blocking, so the set holds every
+    /// declared source alias to make the reloaded catalog's qualified verbs
+    /// eligible too.
     pub(crate) fn verb_candidates(&self) -> crate::cli::VerbCandidates<'_> {
         crate::cli::VerbCandidates::Pending(&self.pending_aliases)
     }
@@ -1485,16 +1736,36 @@ pub(crate) struct ReviewBatch<'a> {
 impl fmt::Display for UnapprovedSources {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = self.pending.len();
-        if count == 1 {
+        let kinds = PinKinds::of(self.pending.iter().map(|source| source.subject.kind()));
+        let singular_kind = match kinds.single_kind() {
+            Some(PinSubjectKind::Source) | None => None,
+            Some(PinSubjectKind::Dockerfile) => Some("the project dockerfile"),
+            Some(PinSubjectKind::RuntimeHook) => Some("the project runtime hook"),
+        };
+        if kinds.all_sources() {
+            if count == 1 {
+                writeln!(
+                    formatter,
+                    "config: {}: 1 pinned source is not approved for this project:",
+                    crate::one_line::quoted_path(&self.project_config)
+                )?;
+            } else {
+                writeln!(
+                    formatter,
+                    "config: {}: {count} pinned sources are not approved for this project:",
+                    crate::one_line::quoted_path(&self.project_config)
+                )?;
+            }
+        } else if let Some(kind) = singular_kind {
             writeln!(
                 formatter,
-                "config: {}: 1 pinned source is not approved for this project:",
+                "config: {}: {kind} is not approved for this project:",
                 crate::one_line::quoted_path(&self.project_config)
             )?;
         } else {
             writeln!(
                 formatter,
-                "config: {}: {count} pinned sources are not approved for this project:",
+                "config: {}: {count} pinned files are not approved for this project:",
                 crate::one_line::quoted_path(&self.project_config)
             )?;
         }
@@ -1602,14 +1873,21 @@ impl PinsContentPolicy {
         }
     }
 
-    fn pins(&mut self) -> anyhow::Result<&LoadPins> {
-        if self.pins.is_none() {
-            let project = self.project.as_ref().ok_or_else(|| {
+    fn pins_for<'a>(
+        project: &Option<ProjectTierPaths>,
+        pins: &'a mut Option<LoadPins>,
+    ) -> anyhow::Result<&'a LoadPins> {
+        if pins.is_none() {
+            let project = project.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("internal: a trust = false source without a project config store")
             })?;
-            self.pins = Some(LoadPins::read(project)?);
+            *pins = Some(LoadPins::read(project)?);
         }
-        Ok(self.pins.as_ref().expect("the pin state was just loaded"))
+        Ok(pins.as_ref().expect("the pin state was just loaded"))
+    }
+
+    fn pins(&mut self) -> anyhow::Result<&LoadPins> {
+        Self::pins_for(&self.project, &mut self.pins)
     }
 
     /// Read the store once even when nothing is pending, so an inspection always
@@ -1735,6 +2013,51 @@ impl DockerfileLookup {
 }
 
 impl PinsContentPolicy {
+    pub(crate) fn check_runtime_hook(
+        &mut self,
+        hook: &crate::config_pins::ProjectRuntimeHook,
+    ) -> anyhow::Result<crate::config_pins::RuntimeHookLookup> {
+        use crate::config_pins::{ApprovedHashMatch, ApprovedRuntimeHook, RuntimeHookLookup};
+
+        let hash = hook.hash();
+        let key = hook.key().clone();
+        let Self {
+            project,
+            pins,
+            #[cfg(test)]
+            looked_up,
+        } = self;
+        let pins = Self::pins_for(project, pins)?;
+        #[cfg(test)]
+        if let Some(looked_up) = looked_up.as_mut() {
+            looked_up(key.path(), &hash);
+        }
+        match pins.current.lookup(&key, &hash) {
+            Lookup::Approved { .. } => {
+                let matched =
+                    ApprovedHashMatch::find(pins.current(), &key, &hash).ok_or_else(|| {
+                        anyhow::anyhow!("internal: an approved lookup produced no witness")
+                    })?;
+                let approved =
+                    ApprovedRuntimeHook::new(hook.clone(), matched).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "internal: the runtime-hook witness did not match the hook it approved"
+                        )
+                    })?;
+                Ok(RuntimeHookLookup::Approved(approved))
+            }
+            Lookup::Unapproved(reason) => Ok(RuntimeHookLookup::Pending(PendingSource {
+                subject: PinSubject::RuntimeHook,
+                scope: hook.scope(),
+                display_path: hook.path().to_path_buf(),
+                key,
+                hash,
+                reason,
+                candidate: hook.script().as_str().as_bytes().to_vec(),
+            })),
+        }
+    }
+
     /// The project Dockerfile's pin for one read (ADR-0087 D7): the same single
     /// lock-free store read the sources use, qualified by purpose.
     ///

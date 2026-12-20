@@ -974,6 +974,51 @@ write_host_project_config() {
   printf '%s\n' "$cfg"
 }
 
+# Opt a project's host-managed config into its fixed runtime hook (#804). The
+# root key must precede every table, so it is prepended to a new temporary and
+# moved over the config. Prints the config path like write_host_project_config.
+enable_runtime_hook() {
+  local proj="$1" home="${2:-$CUSTOM_HOME}" cfg tmp
+  cfg="$(host_project_config "$proj" "$home")" || return 1
+  mkdir -p "$(dirname "$cfg")" || return 1
+  if [ -f "$cfg" ] && grep -Eq '^[[:space:]]*runtime_hook[[:space:]]*=' "$cfg"; then
+    if grep -Eq '^[[:space:]]*runtime_hook[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$' "$cfg"; then
+      printf '%s\n' "$cfg"
+      return 0
+    fi
+    echo "    FAIL: project config already sets runtime_hook to a non-true value: $cfg" >&2
+    return 1
+  fi
+  tmp="$(mktemp "$cfg.XXXXXX")" || return 1
+  {
+    printf 'runtime_hook = true\n'
+    if [ -f "$cfg" ]; then cat "$cfg"; fi
+  } >"$tmp" || { rm -f "$tmp"; return 1; }
+  mv "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
+  printf '%s\n' "$cfg"
+}
+
+# Approve the project's current runtime hook bytes with the candidate binary, in
+# the project's own HOME and cwd. The caller must have written the hook already.
+approve_runtime_hook() {
+  local proj="$1" home="${2:-$CUSTOM_HOME}" hook sha
+  hook="$proj/.agent-vm.runtime.sh"
+  [ -f "$hook" ] || { echo "    FAIL: no runtime hook to approve at $hook" >&2; return 1; }
+  sha="$(shasum -a 256 "$hook" | cut -d' ' -f1)" || return 1
+  if ! (
+    cd "$proj" || exit 1
+    "${CUSTOM_ENV[@]}" "${OFFLINE_ENV[@]}" \
+      XDG_CONFIG_HOME="$WORK/offline-config" PATH="$SHIM_DIR:/usr/bin:/bin" \
+      HOME="$home" \
+      "$AGENT_VM" config approve --expect ":runtime-hook=sha256:$sha"
+  ) >"$WORK/runtime-hook-approve.out" 2>&1; then
+    echo "    FAIL: approving the runtime hook failed:" >&2
+    cat "$WORK/runtime-hook-approve.out" >&2 || true
+    return 1
+  fi
+  return 0
+}
+
 write_custom_tools_config() {
   local dir="$1" home="${2:-$CUSTOM_HOME}"
   mkdir -p "$dir" || return 1
@@ -3084,6 +3129,8 @@ direct_terminal_row() {
   proj="$(custom_project "$row")" || return 1
   cp "$REPO_ROOT/script/test/fixtures/direct-terminal/guest-probe.sh" "$proj/guest-probe.sh" || return 1
   hook_path="$(terminal_hook_project "$proj")" || return 1
+  enable_runtime_hook "$proj" >/dev/null || return 1
+  approve_runtime_hook "$proj" || return 1
   extra=(--expect-hook hook-exported-400 --expect-hook-path "$hook_path")
   evidence="$(terminal_evidence_root)" || return 1
   for case in "$@"; do
@@ -5467,6 +5514,8 @@ custom_image_missing_program() {
 not-installed-258() { printf 'function-body\n'; }
 alias not-installed-258='printf alias-body\n'
 HOOK
+  enable_runtime_hook "$hookproj" >/dev/null || return 1
+  approve_runtime_hook "$hookproj" || return 1
   capture_custom_launch "$hookname" "$hookproj" --no-git --image "$CUSTOM_MARKER" missing-258 || return 1
   assert_eq "function/alias exit status" "127" "$CAPTURE_STATUS" || return 1
   out="$(launch_output "$hookname")"
@@ -5689,6 +5738,8 @@ EOF
 export PATH="$PWD/bin:$PATH"
 export HOOK_ENV_258=hook-exported-258
 HOOK
+  enable_runtime_hook "$proj" >/dev/null || return 1
+  approve_runtime_hook "$proj" || return 1
 
   capture_custom_launch "$name" "$proj" --no-git --image "$CUSTOM_MARKER" hook-only-258 alpha "beta gamma" || return 1
   require_launch_ok "$name" || return 1
@@ -5712,11 +5763,49 @@ EOF
   cat >"$noproj/.agent-vm.runtime.sh" <<'HOOK' || return 1
 export HOOK_ENV_258=hook-exported-258
 HOOK
+  enable_runtime_hook "$noproj" >/dev/null || return 1
+  approve_runtime_hook "$noproj" || return 1
   capture_custom_launch "$nopath" "$noproj" --no-git --image "$CUSTOM_MARKER" hook-only-258 || return 1
   assert_eq "without PATH export the tool is missing" "127" "$CAPTURE_STATUS" || return 1
   out="$(launch_output "$nopath")"
   assert_match "no-PATH: names the configured command" "hook-only-258" "$out" || return 1
   assert_match "no-PATH: contract diagnostic" "does not install software" "$out" || return 1
+  assert_no_host_calls || return 1
+
+  # An un-opted-in hook is inert (with a one-line warning), and an opted-in but
+  # unapproved hook fails closed before boot.
+  local ignored="custom-hook-ignored" iproj
+  iproj="$(custom_project "$ignored")" || return 1
+  write_host_project_config "$iproj" "$CUSTOM_HOME" >/dev/null <<'EOF' || return 1
+[[tools]]
+name = "hook-only-258"
+command = "hook-only-258"
+EOF
+  cat >"$iproj/.agent-vm.runtime.sh" <<'HOOK' || return 1
+export PATH="$PWD/bin:$PATH"
+HOOK
+  capture_custom_launch "$ignored" "$iproj" --no-git --image "$CUSTOM_MARKER" hook-only-258 || return 1
+  assert_eq "ignored hook: tool stays missing" "127" "$CAPTURE_STATUS" || return 1
+  assert_match "ignored hook: warning names the ignored hook" \
+    "ignoring project runtime hook" "$(launch_output "$ignored")" || return 1
+  assert_no_host_calls || return 1
+
+  local unapproved="custom-hook-unapproved" uproj
+  uproj="$(custom_project "$unapproved")" || return 1
+  write_host_project_config "$uproj" "$CUSTOM_HOME" >/dev/null <<'EOF' || return 1
+[[tools]]
+name = "hook-only-258"
+command = "hook-only-258"
+EOF
+  cat >"$uproj/.agent-vm.runtime.sh" <<'HOOK' || return 1
+export PATH="$PWD/bin:$PATH"
+HOOK
+  enable_runtime_hook "$uproj" >/dev/null || return 1
+  capture_custom_launch "$unapproved" "$uproj" --no-git --image "$CUSTOM_MARKER" hook-only-258 || return 1
+  assert_eq "opted-in unapproved hook fails before boot" "1" "$CAPTURE_STATUS" || return 1
+  out="$(launch_output "$unapproved")"
+  assert_match "unapproved hook names the subject" "project runtime hook :runtime-hook" "$out" || return 1
+  assert_match "unapproved hook is pending" "is not approved for this project" "$out" || return 1
   assert_no_host_calls || return 1
 
   # A configured pathname containing spaces and quoted argv survives the guard
@@ -8519,6 +8608,10 @@ export DIRECT_HOOK_ENV
 PATH="$PWD/bin:$PATH"
 export PATH
 HOOK
+    enable_runtime_hook "$proj" >/dev/null ||
+      { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
+    approve_runtime_hook "$proj" ||
+      { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
     if ! capture_custom_direct "$name" "$proj" --no-git --image "$CUSTOM_MARKER" \
       "$route" hooked-398 hook-arg; then
       result=1
@@ -8543,6 +8636,10 @@ HOOK
     proj="$(custom_project "$name")" ||
       { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
     printf '%s\n' "$body" >"$proj/.agent-vm.runtime.sh" ||
+      { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
+    enable_runtime_hook "$proj" >/dev/null ||
+      { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
+    approve_runtime_hook "$proj" ||
       { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
     if ! capture_custom_direct "$name" "$proj" --no-git --image "$CUSTOM_MARKER" \
       run direct-probe-398 identity; then
@@ -9042,6 +9139,8 @@ if IFS= read -r _line; then echo "hook-read=GOT" >&2; else echo "hook-read=EOF" 
 V=hook-value
 export V
 HOOK
+  enable_runtime_hook "$proj" >/dev/null || return 1
+  approve_runtime_hook "$proj" || return 1
   for form in run dash; do
     capture="$name-$form"
     stdin_fifo_closed "$capture" "hello-stdin" || { result=1; continue; }

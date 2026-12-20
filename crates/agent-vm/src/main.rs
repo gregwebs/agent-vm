@@ -573,6 +573,10 @@ impl PreparedAsync {
             } => {
                 let project = project?;
                 let plan = *plan;
+                if let Some(warning) = report.ignored_runtime_hook_warning() {
+                    let _ = launch_notice::LaunchNotices::to_stderr().emit(warning);
+                }
+                let runtime_hook = report.runtime_hook().cloned();
                 exit_with(
                     run::launch(
                         target,
@@ -585,6 +589,7 @@ impl PreparedAsync {
                         report.trusted_source_files(),
                         *args,
                         &project,
+                        runtime_hook,
                     )
                     .await?,
                 )

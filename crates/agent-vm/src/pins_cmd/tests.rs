@@ -1737,3 +1737,265 @@ fn every_dockerfile_no_consent_outcome_prints_the_complete_exact_set_advice() {
         );
     }
 }
+
+// ---- #804: runtime-hook launch gate ----
+
+const HOOK_V1: &str = "export HOOK_V=one\n";
+const HOOK_V2: &str = "export HOOK_V=two\n";
+
+fn hook_fixture(body: &str) -> (Fixture, PathBuf) {
+    let fixture = Fixture::new();
+    fixture.write_project("runtime_hook = true\nsources = []\n");
+    let hook = fixture.write_repo(".agent-vm.runtime.sh", body);
+    (fixture, hook)
+}
+
+#[test]
+fn pending_runtime_hook_launch_gate_approves_once_and_names_the_hook() {
+    let (fixture, hook) = hook_fixture(HOOK_V1);
+    let refusal = fixture.refusal();
+    assert_eq!(refusal.pending().len(), 1);
+    assert_eq!(
+        refusal.pending()[0].subject.kind(),
+        crate::config_pins::PinSubjectKind::RuntimeHook
+    );
+    let candidate = refusal.pending()[0].hash;
+    let before = fixture.store_entries();
+    let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
+    let (result, transcript) = interact(
+        &fixture,
+        refusal,
+        Some(LaunchRoute::Verb),
+        Some(&mut terminal),
+        1_000,
+    );
+    let report = result.expect("the approved hook reloads");
+    assert_eq!(terminal.reads(), 1, "one question, asked once");
+    let hook_path = diff_path(&hook);
+    assert!(
+        transcript.contains(&format!("==> runtime hook {hook_path}: never approved\n")),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains("==> declared: project runtime hook :runtime-hook, scope checkout\n"),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains(&format!("+++ {hook_path}\t(current {candidate})\n")),
+        "{transcript}"
+    );
+    assert!(transcript.contains("+export HOOK_V=one\n"), "{transcript}");
+    assert!(
+        transcript.contains("Approve 1 pinned source change for this project? [y/N] "),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains("==> approved :runtime-hook /")
+            && transcript.contains(&candidate.to_string()),
+        "{transcript}"
+    );
+    let approved = report.runtime_hook().expect("approved hook on report");
+    assert_eq!(approved.script().as_str(), HOOK_V1);
+    assert_eq!(approved.hash(), candidate);
+    assert!(approved.pin().active());
+    let after = fixture.store_entries();
+    assert!(after.iter().any(|name| name == "pins.json"), "{after:?}");
+    assert!(
+        after
+            .iter()
+            .any(|name| crate::config_pins::is_snapshot_name(name.as_ref())),
+        "hook approval stores a reviewed snapshot: {after:?}"
+    );
+    assert_eq!(
+        before.len() + 4,
+        after.len(),
+        "the locks, manifest and snapshot were added: {before:?} -> {after:?}"
+    );
+    let _ = hook;
+}
+
+#[test]
+fn pending_runtime_hook_decline_eof_and_no_terminal_fail_closed() {
+    for (case, answer, with_terminal) in [
+        ("decline", Some(Answer::Decline), true),
+        ("eof", None, true),
+        ("no terminal", Some(Answer::Approve), false),
+    ] {
+        let (fixture, _hook) = hook_fixture(HOOK_V1);
+        let refusal = fixture.refusal();
+        let before = fixture.store_entries();
+        let mut terminal = FakeTerminal {
+            answers: answer.into_iter().collect(),
+            reads: Rc::new(Cell::new(0)),
+            flushes: Rc::new(Cell::new(0)),
+            foreground: true,
+        };
+        let (result, transcript) = interact(
+            &fixture,
+            refusal,
+            Some(LaunchRoute::Verb),
+            with_terminal.then_some(&mut terminal),
+            1_000,
+        );
+        let error = format!("{:#}", result.expect_err("no approval fails closed"));
+        if case == "decline" {
+            assert!(
+                error.contains("the pinned source change was not approved; nothing was recorded"),
+                "{error}"
+            );
+        } else if case == "eof" {
+            assert!(
+                error.contains("no answer was read (end of input); nothing was approved"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                error.contains("the project runtime hook is not approved")
+                    && error.contains("project runtime hook :runtime-hook"),
+                "{error}"
+            );
+            assert_eq!(transcript, "", "no transcript without an eligible terminal");
+        }
+        assert_eq!(
+            terminal.reads(),
+            usize::from(with_terminal),
+            "{case}: only an eligible terminal reads an answer"
+        );
+        assert_eq!(
+            fixture.store_entries(),
+            before,
+            "{case}: nothing was written"
+        );
+    }
+}
+
+#[test]
+fn a_second_runtime_hook_change_during_review_is_not_prompted_twice() {
+    let (fixture, hook) = hook_fixture(HOOK_V1);
+    let refusal = fixture.refusal();
+    let reviewed = refusal.pending()[0].hash;
+    fs::write(&hook, HOOK_V2).unwrap();
+    let rewritten = crate::config_pins::ContentHash::of(HOOK_V2.as_bytes());
+
+    let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
+    let (result, transcript) = interact(
+        &fixture,
+        refusal,
+        Some(LaunchRoute::Verb),
+        Some(&mut terminal),
+        1_000,
+    );
+    let error = format!(
+        "{:#}",
+        result.expect_err("the reload refuses the new bytes")
+    );
+    assert_eq!(
+        terminal.reads(),
+        1,
+        "the hook is never prompted a second time"
+    );
+    assert!(transcript.contains(&reviewed.to_string()), "{transcript}");
+    assert!(
+        error.contains(&rewritten.to_string())
+            && error.contains("the project runtime hook is not approved"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_oversized_runtime_hook_review_asks_nothing_and_writes_nothing() {
+    let oversized = format!("#{}\n", "x".repeat(MAX_LINE_CHARS + 1));
+    let (fixture, _hook) = hook_fixture(&oversized);
+    let refusal = fixture.refusal();
+    let before = fixture.store_entries();
+    let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
+    let (result, transcript) = interact(
+        &fixture,
+        refusal,
+        Some(LaunchRoute::Verb),
+        Some(&mut terminal),
+        1_000,
+    );
+    let error = format!(
+        "{:#}",
+        result.expect_err("an oversized hook review refuses")
+    );
+    assert_eq!(terminal.reads(), 0);
+    assert!(
+        transcript.contains("too large to approve interactively"),
+        "{transcript}"
+    );
+    assert!(
+        error.contains("too large to approve interactively"),
+        "{error}"
+    );
+    assert_eq!(fixture.store_entries(), before);
+}
+
+#[test]
+fn a_project_config_revision_swap_refuses_the_runtime_hook_review_commit() {
+    let fixture = Fixture::new();
+    fixture.write_project("runtime_hook = true\n");
+    let _hook = fixture.write_repo(".agent-vm.runtime.sh", HOOK_V1);
+    let refusal = fixture.refusal();
+    let before = fixture.store_entries();
+    fixture.write_project("runtime_hook = true\nsources = []\n# edited during review\n");
+    let mut terminal = FakeTerminal::answering(&[Answer::Approve]);
+    let (result, _transcript) = interact(
+        &fixture,
+        refusal,
+        Some(LaunchRoute::Verb),
+        Some(&mut terminal),
+        1_000,
+    );
+    let error = format!(
+        "{:#}",
+        result.expect_err("the swapped revision refuses the commit")
+    );
+    assert_eq!(terminal.reads(), 1);
+    assert!(
+        error.contains("replaced while you were reviewing")
+            && error.contains("nothing was approved"),
+        "the refusal names the revision fence: {error}"
+    );
+    let after = fixture.store_entries();
+    assert!(
+        after.iter().any(|name| name == "pins.lock")
+            && after.iter().any(|name| name == "config.lock"),
+        "the commit took its coordination locks: {after:?}"
+    );
+    assert!(
+        !after.iter().any(|name| name == "pins.json")
+            && !after
+                .iter()
+                .any(|name| crate::config_pins::is_snapshot_name(name.as_ref())),
+        "a stale revision writes no manifest or snapshot: {after:?} (before: {before:?})"
+    );
+}
+
+#[test]
+fn a_pending_load_time_pin_keeps_qualified_verbs_promptable() {
+    let _env = crate::test_env::guard();
+    let argv = argv_of(&["agent-vm", "home:other"]);
+    // A project Dockerfile's pin is checked at its use site (`BootPlan`), not in
+    // `config::load`, so a load-time `UnapprovedSources` blocker is the runtime
+    // hook (or a pending source, which keeps the alias restriction above).
+    let fixture = Fixture::new();
+    fixture.write_project("runtime_hook = true\n");
+    let _hook = fixture.write_repo(".agent-vm.runtime.sh", HOOK_V1);
+    let refusal = fixture.refusal();
+    assert_eq!(
+        refusal.pending()[0].subject.kind(),
+        crate::config_pins::PinSubjectKind::RuntimeHook
+    );
+    assert_eq!(
+        crate::cli::preflight_unapproved_route(&argv, refusal.verb_candidates()),
+        Some(LaunchRoute::Verb),
+        "a pending runtime hook is a load-time pin, so the reload reveals declared verbs"
+    );
+    assert_eq!(
+        crate::cli::preflight_unapproved_route(&argv, crate::cli::VerbCandidates::AnyPendingSource),
+        None,
+        "an unknown pending source set still never prompts for a qualified verb"
+    );
+}

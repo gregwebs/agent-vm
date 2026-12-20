@@ -175,10 +175,19 @@ pub(crate) struct DirectStreamMode;
 
 /// Guest `bash -c` bootstrap payload tagged at compile time with the execution
 /// mode `M` it was rendered for. Constructible only by [`AgentShellLine::render`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ShellArgv<M> {
     line: String,
     _mode: PhantomData<M>,
+}
+
+impl<M> std::fmt::Debug for ShellArgv<M> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ShellArgv")
+            .field("len", &self.line.len())
+            .finish()
+    }
 }
 
 impl<M> ShellArgv<M> {
@@ -205,12 +214,23 @@ impl<M> ShellArgv<M> {
 /// `SessionRunner::run` matches directly on this enum, so a bootstrap rendered
 /// for one direct terminal policy cannot be executed under another and no
 /// runtime check or bare `?` is needed after `LaunchTeardown::new`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum PreparedExecution {
     ToolAttach(ShellArgv<ToolAttachMode>),
     ToolStream(ShellArgv<ToolStreamMode>),
     DirectPty(ShellArgv<DirectPtyMode>),
     DirectStream(ShellArgv<DirectStreamMode>),
+}
+
+impl std::fmt::Debug for PreparedExecution {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ToolAttach(argv) => formatter.debug_tuple("ToolAttach").field(argv).finish(),
+            Self::ToolStream(argv) => formatter.debug_tuple("ToolStream").field(argv).finish(),
+            Self::DirectPty(argv) => formatter.debug_tuple("DirectPty").field(argv).finish(),
+            Self::DirectStream(argv) => formatter.debug_tuple("DirectStream").field(argv).finish(),
+        }
+    }
 }
 
 impl PreparedExecution {
@@ -243,7 +263,9 @@ impl PreparedExecution {
 ///    (`[ -t 0 ] || exec < /dev/null`), or isolates setup in `{ ... } </dev/null`
 ///    for [`ExecutionMode::DirectStream`] so host stdin belongs exclusively to the
 ///    program (ADR-0052).
-/// 3. Sources `.agent-vm.runtime.sh` from the project root if present.
+/// 3. Sources the project runtime hook only when opted in and approved: the
+///    exact approved bytes are written to a private `/tmp` file and sourced
+///    from there, never from the mutable repository path (#804).
 /// 4. Runs the program-presence guard ([`ProgramGuard::Direct`] or
 ///    [`ProgramGuard::ImageContract`]) and `exec`s the command.
 pub(crate) struct AgentShellLine<'a> {
@@ -252,6 +274,7 @@ pub(crate) struct AgentShellLine<'a> {
     pub(crate) image: &'a str,
     pub(crate) command: &'a str,
     pub(crate) args: &'a [String],
+    pub(crate) runtime_hook: Option<&'a crate::config_pins::RuntimeHookScript>,
 }
 
 impl AgentShellLine<'_> {
@@ -273,6 +296,11 @@ impl AgentShellLine<'_> {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn render_with_setup(&self, setup: &str) -> String {
         let hook = self.project_hook();
+        let hook = if hook.is_empty() {
+            hook
+        } else {
+            format!("{hook}\n")
+        };
         let guard = self.program_guard();
         let exec = self.exec_line();
         if self.mode.reserves_stdin() {
@@ -282,29 +310,60 @@ impl AgentShellLine<'_> {
             // too, unlike a reserved descriptor (ADR-0052). So no setup child
             // inherits a copy of the command's input, and the program's `exec`
             // is the only command that runs with it on fd 0.
-            format!("{{\n{setup}\n{hook}\n{guard}\n}} </dev/null{exec}")
+            format!("{{\n{setup}\n{hook}{guard}\n}} </dev/null{exec}")
         } else {
-            // Byte-identical to every pre-#399 launch: setup, then the
-            // redirect that supplies /dev/null, then the hook, the guard and
-            // the program's own `exec`.
-            format!("{setup}\n[ -t 0 ] || exec < /dev/null\n{hook}\n{guard}{exec}")
+            // Byte-identical to every pre-#399 launch apart from the hook block
+            // (#804): setup, then the redirect that supplies /dev/null, then the
+            // optional hook, the guard and the program's own `exec`.
+            format!("{setup}\n[ -t 0 ] || exec < /dev/null\n{hook}{guard}{exec}")
         }
     }
 
-    /// The project-runtime hook, unchanged from #258/#398: sourced after the
-    /// image seed hooks so its `PATH` export counts for the guard, and a
-    /// non-zero status aborts the launch with that status.
+    /// The project-runtime hook, present only when the project opted in and the
+    /// exact bytes were approved (#804). The repository path is diagnostic
+    /// display only; the guest writes the approved bytes to a private temp file
+    /// and sources that file instead.
     fn project_hook(&self) -> String {
+        let Some(script) = self.runtime_hook else {
+            return String::new();
+        };
         let path = guest_script_word(self.project_guest_path);
+        let payload = guest_script_word(script.as_str());
         format!(
-            "_hook={path}/.agent-vm.runtime.sh\n\
-             if [ -f \"$_hook\" ]; then\n\
-             \techo \"==> sourcing $_hook\" >&2\n\
-             \tcd {path} && . \"$_hook\" || {{ rc=$?; echo \"==> .agent-vm.runtime.sh failed (exit $rc)\" >&2; exit $rc; }}\n\
-             fi",
+            r#"_hook_tmp="/tmp/.agent-vm-runtime-hook.$$"
+readonly _hook_tmp
+_hook_rm=$(builtin type -P rm 2>/dev/null) || {{ rc=$?; builtin echo "==> .agent-vm.runtime.sh could not be materialized: rm was not found (exit $rc)" >&2; exit "$rc"; }}
+readonly _hook_rm
+if builtin test -e "$_hook_tmp" || builtin test -L "$_hook_tmp"; then
+	builtin echo "==> .agent-vm.runtime.sh could not be materialized: the temp path already exists" >&2
+	exit 1
+fi
+(set -C; umask 077; builtin printf '%s' {payload} > "$_hook_tmp") || {{ rc=$?; if builtin test ! -L "$_hook_tmp" && builtin test -f "$_hook_tmp"; then "$_hook_rm" -f -- "$_hook_tmp"; fi; builtin echo "==> .agent-vm.runtime.sh could not be materialized (exit $rc)" >&2; exit "$rc"; }}
+if ! builtin test -f "$_hook_tmp" || builtin test -L "$_hook_tmp" || ! builtin test -O "$_hook_tmp"; then
+	builtin echo "==> .agent-vm.runtime.sh could not be materialized: not a regular owned file" >&2
+	"$_hook_rm" -f -- "$_hook_tmp" 2>/dev/null || builtin :
+	exit 1
+fi
+_hook={path}/.agent-vm.runtime.sh
+builtin printf -v _hook_tmp_q '%q' "$_hook_tmp"
+builtin printf -v _hook_rm_q '%q' "$_hook_rm"
+trap "_avm_hook_status=\$?; ${{_hook_rm_q}} -f -- ${{_hook_tmp_q}} 2>/dev/null; if builtin test \"\$_avm_hook_status\" -ne 0; then builtin echo \"==> .agent-vm.runtime.sh failed (exit \$_avm_hook_status)\" >&2; fi" EXIT
+builtin echo "==> sourcing $_hook" >&2
+if builtin cd {path} && . "$_hook_tmp"; then
+	_avm_hook_status=0
+else
+	_avm_hook_status=$?
+fi
+trap - EXIT
+"$_hook_rm" -f -- "$_hook_tmp" 2>/dev/null || builtin :
+if builtin test "$_avm_hook_status" -ne 0; then
+	builtin echo "==> .agent-vm.runtime.sh failed (exit $_avm_hook_status)" >&2
+	exit "$_avm_hook_status"
+fi"#,
+            payload = payload,
+            path = path,
         )
     }
-
     /// The final `exec` of the configured command and argv.
     pub(crate) fn exec_line(&self) -> String {
         let mut out = String::from("; exec -- ");
@@ -596,6 +655,7 @@ pub(crate) struct LaunchInputs<'a> {
     pub(crate) args: Args,
     pub(crate) project: &'a ProjectDir,
     pub(crate) stdin_is_terminal: bool,
+    pub(crate) runtime_hook: Option<crate::config_pins::ApprovedRuntimeHook>,
 }
 
 /// Whether the GitHub repo gate may use the process foreground terminal.
@@ -1029,6 +1089,10 @@ impl LaunchPlan {
             image: &image_display,
             command: &inner_cmd,
             args: inner_argv,
+            runtime_hook: inputs
+                .runtime_hook
+                .as_ref()
+                .map(crate::config_pins::ApprovedRuntimeHook::script),
         }
         .render();
 
@@ -1616,6 +1680,7 @@ mod tests {
                         project,
                         // Deterministic: no case depends on the harness's tty.
                         stdin_is_terminal: false,
+                        runtime_hook: report.runtime_hook().cloned(),
                     },
                     &mut notices,
                 )
@@ -1788,6 +1853,30 @@ mod tests {
         stdin_is_terminal: bool,
         repo_approval: RepoApproval,
     ) -> (Result<LaunchPlan>, Vec<u8>) {
+        prepare_with_sink_and_runtime_hook(
+            env,
+            target,
+            stub,
+            args,
+            preflight,
+            stdin_is_terminal,
+            repo_approval,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_with_sink_and_runtime_hook(
+        env: &TestEnv,
+        target: LaunchTarget,
+        stub: TestImageStub,
+        args: Args,
+        preflight: CredentialPreflight,
+        stdin_is_terminal: bool,
+        repo_approval: RepoApproval,
+        runtime_hook: Option<crate::config_pins::ApprovedRuntimeHook>,
+    ) -> (Result<LaunchPlan>, Vec<u8>) {
         let mut sink = Vec::new();
         let result = {
             let mut notices = LaunchNotices::new(&mut sink);
@@ -1809,6 +1898,7 @@ mod tests {
                     args,
                     project: &env.project,
                     stdin_is_terminal,
+                    runtime_hook,
                 },
                 &mut notices,
                 repo_approval,
@@ -2435,6 +2525,7 @@ mod tests {
                 args,
                 project: &env.project,
                 stdin_is_terminal: false,
+                runtime_hook: None,
             },
             &mut notices,
         )
@@ -3125,6 +3216,7 @@ mod tests {
                 args,
                 project: &env.project,
                 stdin_is_terminal: false,
+                runtime_hook: None,
             },
             &mut notices,
         )
@@ -3952,6 +4044,7 @@ mod tests {
                 image: "stub-image",
                 command: "cat",
                 args: &[],
+                runtime_hook: None,
             }
             .render();
             assert_eq!(execution.mode(), mode);

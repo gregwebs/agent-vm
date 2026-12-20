@@ -38,10 +38,11 @@ pub(crate) enum ConfigCmd {
     /// Show how each pinned file differs from its approved version.
     ///
     /// Writes the review transcript to stdout and names the changed pinned files
-    /// in a final stderr line. `SOURCE` is the `name` of a `[[sources]]` entry, or
-    /// `:dockerfile` for the project config's Dockerfile; with none, every
-    /// declared pinned file is reviewed. Read-only: no store is created, no lock
-    /// is taken and nothing is approved.
+    /// in a final stderr line. `SOURCE` is the `name` of a `[[sources]]` entry,
+    /// `:dockerfile` for the project config's Dockerfile, or `:runtime-hook` for
+    /// an enabled project runtime hook; with none, every declared pinned file is
+    /// reviewed. Read-only: no store is created, no lock is taken and nothing is
+    /// approved.
     ///
     /// Exit status: 0 when every **selected** pinned file matches its approved
     /// version (nothing is printed), 1 when a diff was printed, and 2 for a
@@ -95,12 +96,13 @@ pub(crate) enum ConfigCmd {
     Show,
     /// Remove this project's config and its pinned-file approvals.
     ///
-    /// Removes this project's `config.toml` and resets its source and project
-    /// `dockerfile` pins (the manifest and every stored snapshot). The project
-    /// store directory and its lock files stay: they are permanent coordination
-    /// inodes. Image approvals, `allowances.json`, and `github-repos.json` (use
-    /// `agent-vm config repos revoke --all`) are untouched — they are not project
-    /// configuration.
+    /// Removes this project's `config.toml` and resets its source, project
+    /// `dockerfile`, and runtime-hook pins (the manifest and every stored
+    /// snapshot). The
+    /// project store directory and its lock files stay: they are permanent
+    /// coordination inodes. Image approvals, `allowances.json`, and
+    /// `github-repos.json` (use `agent-vm config repos revoke --all`) are
+    /// untouched — they are not project configuration.
     Rm,
     /// Inspect, approve, decline, or revoke host-managed GitHub repository decisions.
     Repos(repos::ReposArgs),
@@ -157,7 +159,8 @@ fn parse_pin_alias(raw: &str) -> Result<PinAlias, String> {
         format!(
             "{raw:?} is not a pinned file: name a `[[sources]]` `name`, which starts with a \
              lowercase letter and is at most 32 characters of lowercase ASCII letters, digits, \
-             `_` or `-`, or `:dockerfile` for the project config's Dockerfile"
+             `_` or `-`, or `:dockerfile` for the project config's Dockerfile or `:runtime-hook` \
+             for its enabled runtime hook"
         )
     })
 }

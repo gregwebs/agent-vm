@@ -144,7 +144,7 @@ struct Record {
     approved: Vec<String>,
 }
 
-/// A record's identity on the v2 wire: its purpose and its normalized path.
+/// A record's identity on the v3 wire: its purpose and its normalized path.
 type RecordKey = (&'static str, String);
 
 /// The hand-built store a fixture states, then writes once.
@@ -197,6 +197,22 @@ impl Pins {
         self
     }
 
+    /// Approve a runtime hook's bytes without writing a snapshot: hook records
+    /// are purpose-qualified on the v3 wire.
+    pub fn approve_runtime_hook_bytes(&mut self, hook: &Path, bytes: &[u8]) -> &mut Self {
+        let hash = sha256_hex(bytes);
+        let key = ("runtime_hook", pin_key(hook));
+        let record = self.records.entry(key).or_insert_with(|| Record {
+            active: hash.clone(),
+            approved: Vec::new(),
+        });
+        if !record.approved.iter().any(|seen| seen == &hash) {
+            record.approved.push(hash.clone());
+        }
+        record.active = hash;
+        self
+    }
+
     /// Approve the file at `dockerfile` and make those bytes active.
     pub fn approve_dockerfile(&mut self, dockerfile: &Path) -> &mut Self {
         let bytes = std::fs::read(dockerfile)
@@ -237,10 +253,13 @@ impl Pins {
         }
         // The snapshot for every approved digest must exist: a diff that needs
         // it later would otherwise report `missing`, which is a different state.
-        let store = self.store_dir();
-        std::fs::create_dir_all(&store).expect("create the oracle's store dir");
-        set_mode(&store, 0o700);
-        write_file(&snapshot_path(&store, hash), bytes);
+        // Runtime hooks use the runtime_hook purpose.
+        if purpose != "runtime_hook" {
+            let store = self.store_dir();
+            std::fs::create_dir_all(&store).expect("create the oracle's store dir");
+            set_mode(&store, 0o700);
+            write_file(&snapshot_path(&store, hash), bytes);
+        }
         self
     }
 
@@ -273,9 +292,9 @@ impl Pins {
     /// The exact compact JSON a real writer produces: records sorted by
     /// `(purpose, path)`, approvals sorted by digest, no whitespace.
     ///
-    /// ADR-0087 R11: this build writes v2, and every record names its purpose.
-    /// The v1 wire is still *read*, and the unit tests beside the decoder cover
-    /// that literal; this oracle is the independent writer for what the real
+    /// #804: this build writes v3, and every record names its purpose. The
+    /// v1/v2 wires are still read, and the unit tests beside the decoder cover
+    /// those literals; this oracle is the independent writer for what the real
     /// writer now emits.
     fn manifest(&self) -> String {
         let mut sources: Vec<String> = Vec::new();
@@ -298,7 +317,7 @@ impl Pins {
             ));
         }
         format!(
-            r#"{{"v":2,"store_id":"{STORE_ID}","reset_epoch":{RESET_EPOCH},"records":[{}]}}"#,
+            r#"{{"v":3,"store_id":"{STORE_ID}","reset_epoch":{RESET_EPOCH},"records":[{}]}}"#,
             sources.join(",")
         )
     }
@@ -318,7 +337,7 @@ impl Pins {
         let text = std::fs::read_to_string(store.join("pins.json")).expect("read the manifest");
         let parsed: serde_json::Value =
             serde_json::from_str(&text).expect("the oracle's manifest is JSON");
-        assert_eq!(parsed["v"], 2);
+        assert_eq!(parsed["v"], 3);
         assert_eq!(parsed["store_id"], STORE_ID);
         assert_eq!(parsed["reset_epoch"], RESET_EPOCH);
         let sources = parsed["records"].as_array().expect("a records array");
@@ -543,7 +562,7 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(store.join("pins.json")).unwrap(),
             format!(
-                r#"{{"v":2,"store_id":"{STORE_ID}","reset_epoch":1,"records":[{{"purpose":"source","path":{},"active":"{hash}","approved":[{{"sha256":"{hash}","approved_ms":1000,"active_ms":1000}}]}}]}}"#,
+                r#"{{"v":3,"store_id":"{STORE_ID}","reset_epoch":1,"records":[{{"purpose":"source","path":{},"active":"{hash}","approved":[{{"sha256":"{hash}","approved_ms":1000,"active_ms":1000}}]}}]}}"#,
                 json_string(source.to_str().unwrap())
             )
         );

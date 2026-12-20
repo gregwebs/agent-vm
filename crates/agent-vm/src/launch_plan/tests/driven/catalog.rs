@@ -2527,3 +2527,59 @@ async fn custom_catalog_and_tool_edits_do_not_change_the_boot_image() {
         "the removed declaration is no longer a verb"
     );
 }
+
+#[tokio::test]
+async fn approved_runtime_hook_reaches_the_plan_execution_and_survives_host_mutation() {
+    let mut env = TestEnv::new();
+    let hook = env.project.path().join(".agent-vm.runtime.sh");
+    std::fs::write(&hook, "export HOOK_V=approved\n").unwrap();
+    env.write_project_config("runtime_hook = true\nsources = []\n");
+    let paths = crate::config::ConfigPaths::for_test_captured(env.home.clone(), &env.project);
+    crate::config::approve_all_pinned(&paths);
+
+    // The real dispatch chain (load -> parse -> prepare) carries the approved
+    // hook into the rendered execution.
+    let (result, _sink) = launch(&mut env, "shell", &[], &[]).await;
+    let plan = expect_plan(result, "approved runtime hook launch");
+    let line = rendered(&plan);
+    assert!(line.contains("_hook_tmp="), "{line}");
+    assert!(line.contains("export HOOK_V=approved"), "{line}");
+    assert!(!line.contains("mutated"), "{line}");
+    drop(plan);
+
+    // Post-load mutation through the same real load + LaunchPlan path: the
+    // approved bytes loaded before the write remain what prepare renders.
+    let mut loaded = crate::config::load(&paths).expect("approved hook loads");
+    let approved = loaded
+        .runtime_hook()
+        .cloned()
+        .expect("approved hook on report");
+    assert_eq!(approved.script().as_str(), "export HOOK_V=approved\n");
+    std::fs::write(&hook, "export HOOK_V=mutated\n").unwrap();
+    let refused = crate::config::load(&paths).expect_err("the mutated hook needs approval");
+    let unapproved = refused
+        .downcast_ref::<crate::config_pins::UnapprovedSources>()
+        .expect("a typed UnapprovedSources refusal");
+    assert_eq!(
+        unapproved.pending()[0].subject.kind(),
+        crate::config_pins::PinSubjectKind::RuntimeHook
+    );
+    let target = target_of(&mut loaded, "shell");
+    let (result, _sink) = prepare_with_sink_and_runtime_hook(
+        &env,
+        target,
+        stub_image(),
+        env.args(&[]),
+        CredentialPreflight::none(),
+        false,
+        RepoApproval::Detect,
+        Some(approved),
+    )
+    .await;
+    let plan = expect_plan(result, "loaded hook bytes survive host mutation");
+    let line = rendered(&plan);
+    assert!(line.contains("_hook_tmp="), "{line}");
+    assert!(line.contains("export HOOK_V=approved"), "{line}");
+    assert!(!line.contains("mutated"), "{line}");
+    drop(plan);
+}

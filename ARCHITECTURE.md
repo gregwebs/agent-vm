@@ -110,6 +110,7 @@ Configuration is host-managed under `$HOME/.config/agent-vm/`:
   - `allow = true`: adopts top-level `image`, `mounts`, `[network]`, and `default_tools`. `allow = false` leaves top-level authority fields inert while exposing `[[tools]]` and set tables.
 - **Verb resolution:** Every `[[tools]]` block is a launch verb. Project declarations win bare names; user/sourced declarations are always addressable as `<alias>:<name>`. Tool references (`tools = [...]`) resolve strictly within their declaring file. There is no compiled-in runtime tool catalog; `default-tools.toml` holds templates for `tools print` plus the isolated `shell` fallback.
 - **Project `dockerfile` pin:** Stored in the same `pins.json` under purpose `dockerfile` (alias `:dockerfile`). Launches stage a private `0600` copy of the approved bytes and pass `-f` with a held context directory descriptor so post-approval edits cannot alter the build.
+- **Project runtime hook (`runtime_hook`):** Fixed `<project>/.agent-vm.runtime.sh`, inert unless project config opts in and the exact bytes are approved under purpose `runtime_hook` (alias `:runtime-hook`). The guest materializes the approved bytes in a private `/tmp` file (noclobber, owned regular check, pre-captured `rm`, `EXIT` cleanup/diagnostic) and never sources the repository path; `BASH_SOURCE[0]` names the temp file ([ADR-0092](docs/adr/0092-project-runtime-hook-opt-in-and-pin.md)).
 
 ## Sandboxes, mounts, and sessions
 
@@ -238,6 +239,7 @@ Pure security-boundary predicates (path containment, mount validation, allowance
 | Ignored egress destinations | [ADR-0088](docs/adr/0088-ignored-destinations.md) |
 | `agy` shares the Antigravity credential | [ADR-0089](docs/adr/0089-agy-shares-the-antigravity-credential.md) |
 | Selective GitHub repository approval with declined repositories | [ADR-0090](docs/adr/0090-selective-github-repo-approval.md) |
+| Project runtime hook opt-in and content pin | [ADR-0092](docs/adr/0092-project-runtime-hook-opt-in-and-pin.md) |
 
 ## Deliberate non-goals
 

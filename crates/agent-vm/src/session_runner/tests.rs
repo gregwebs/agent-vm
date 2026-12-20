@@ -325,6 +325,7 @@ impl Prepared {
             image: "fixture",
             command: "cat",
             args: &args,
+            runtime_hook: None,
         }
         .render();
         let expected_args = vec!["-c".to_owned(), execution.as_str().to_owned()];

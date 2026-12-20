@@ -846,6 +846,7 @@ pub(crate) async fn launch(
     trusted_sources: Vec<PathBuf>,
     args: Args,
     project: &ProjectDir,
+    runtime_hook: Option<crate::config_pins::ApprovedRuntimeHook>,
 ) -> Result<i32> {
     let mut notices = LaunchNotices::to_stderr();
     let plan = crate::launch_plan::LaunchPlan::prepare(
@@ -861,6 +862,7 @@ pub(crate) async fn launch(
             args,
             project,
             stdin_is_terminal: std::io::stdin().is_terminal(),
+            runtime_hook,
         },
         &mut notices,
     )
@@ -1713,7 +1715,8 @@ mod tests {
         let project = dir.path().join("config.toml");
         std::fs::write(
             &project,
-            include_str!("../../../script/test/fixtures/egress-config.toml"),
+            include_str!("../../../script/test/fixtures/egress-config.toml")
+                .replace("runtime_hook = true\n\n", ""),
         )
         .unwrap();
         let loaded_report =
@@ -1784,6 +1787,7 @@ mod tests {
                 image: "unused",
                 command: program,
                 args,
+                runtime_hook: None,
             };
             let script = line.render_with_setup(&format!("true\n{before}"));
             // The shape is the rendered one, never a hand-assembled tail: a
@@ -2167,6 +2171,7 @@ mod tests {
             image: "unused",
             command: "probe --help",
             args: &[],
+            runtime_hook: None,
         }
         .program_guard();
         assert_eq!(guard.matches("hash -r").count(), 2, "{guard}");
@@ -2257,20 +2262,24 @@ mod tests {
     /// syntax error as an expected failure.
     #[test]
     fn direct_guard_follows_hook_and_hook_failure_prevents_exec() {
+        let hook = crate::config_pins::RuntimeHookScript::for_test(":");
         let rendered = AgentShellLine {
             mode: ExecutionMode::DirectPty,
             project_guest_path: "/work",
             image: "unused",
             command: "printf",
             args: &[],
+            runtime_hook: Some(&hook),
         }
         .render();
         let line = rendered.as_str();
         assert!(
             line.find(STRIP_IPV6_NAMESERVERS).unwrap() < line.find(RUN_IMAGE_SEED_HOOKS).unwrap()
         );
-        assert!(line.find("[ -t 0 ] || exec < /dev/null").unwrap() < line.find("_hook=").unwrap());
-        assert!(line.find(". \"$_hook\"").unwrap() < line.find("_avm_command=").unwrap());
+        assert!(
+            line.find("[ -t 0 ] || exec < /dev/null").unwrap() < line.find("_hook_tmp=").unwrap()
+        );
+        assert!(line.find(". \"$_hook_tmp\"").unwrap() < line.find("_avm_command=").unwrap());
         assert!(line.find("_avm_command=").unwrap() < line.find("; exec --").unwrap());
 
         let bootstrap = Bootstrap::new();
@@ -2283,6 +2292,7 @@ mod tests {
             ),
         );
         let program = program.to_str().unwrap();
+        bootstrap.project_hook(":");
         for bash in host_bashes() {
             for mode in [ExecutionMode::DirectStream, ExecutionMode::DirectPty] {
                 let whole = bootstrap_line(&bootstrap, mode, program, &[]);
@@ -2318,12 +2328,10 @@ mod tests {
                         output.stdout.is_empty(),
                         "{bash} {mode:?} {body}: {output:?}"
                     );
-                    if body == "return 9" {
-                        assert!(
-                            String::from_utf8_lossy(&output.stderr).contains("failed (exit 9)"),
-                            "{bash} {mode:?} {body}: {output:?}"
-                        );
-                    }
+                    assert!(
+                        String::from_utf8_lossy(&output.stderr).contains("failed (exit 9)"),
+                        "{bash} {mode:?} {body}: {output:?}"
+                    );
                 }
 
                 bootstrap.project_hook("export HOOK_V=hook-value");
@@ -2350,6 +2358,7 @@ mod tests {
             image,
             command,
             args,
+            runtime_hook: None,
         }
         .render()
         .as_str()
@@ -2365,6 +2374,10 @@ mod tests {
         assert!(line.starts_with(STRIP_IPV6_NAMESERVERS), "got: {line}");
         assert!(line.starts_with("sed -i '/^nameserver .*:/d' /etc/resolv.conf"));
         assert!(line.contains("exec -- 'claude'"), "got: {line}");
+        assert!(
+            !line.contains(".agent-vm.runtime.sh") && !line.contains("_hook"),
+            "no opted-in hook renders no hook block: {line}"
+        );
     }
 
     #[test]
@@ -2408,7 +2421,18 @@ mod tests {
         // Ordering is load-bearing: the seed entry points and the project
         // runtime hook run first (a hook's `PATH` export must count for the
         // guard), then the external-program guard, then `exec`.
-        let line = shell_line("/work/proj", "alpine:3.22", "claude", &[]);
+        let hook = crate::config_pins::RuntimeHookScript::for_test("export PATH=$PATH\n");
+        let line = AgentShellLine {
+            mode: ExecutionMode::ToolStream,
+            project_guest_path: "/work/proj",
+            image: "alpine:3.22",
+            command: "claude",
+            args: &[],
+            runtime_hook: Some(&hook),
+        }
+        .render()
+        .as_str()
+        .to_owned();
         let seed = line
             .find(RUN_IMAGE_SEED_HOOKS)
             .expect("seed-entry-point step present");
@@ -2468,6 +2492,7 @@ mod tests {
             image: "e2e-258/img with spaces",
             command,
             args,
+            runtime_hook: None,
         };
         // Mirror `render` exactly: the guard and the `exec` line are concatenated
         // with no separator (`exec_line` opens with `; `), so a newline here would
@@ -3114,6 +3139,7 @@ options ndots:2 timeout:1";
     struct Bootstrap {
         dir: tempfile::TempDir,
         executable: std::path::PathBuf,
+        runtime_hook: std::cell::RefCell<Option<crate::config_pins::RuntimeHookScript>>,
     }
 
     impl Bootstrap {
@@ -3122,7 +3148,19 @@ options ndots:2 timeout:1";
             std::fs::create_dir_all(dir.path().join("seed.d")).unwrap();
             std::fs::create_dir_all(dir.path().join("bin")).unwrap();
             let executable = std::env::current_exe().unwrap();
-            Self { dir, executable }
+            Self {
+                dir,
+                executable,
+                runtime_hook: std::cell::RefCell::new(None),
+            }
+        }
+
+        fn runtime_hook(&self) -> Option<crate::config_pins::RuntimeHookScript> {
+            self.runtime_hook.borrow().clone()
+        }
+
+        fn clear_project_hook(&self) {
+            *self.runtime_hook.borrow_mut() = None;
         }
 
         fn path(&self) -> &Path {
@@ -3249,8 +3287,15 @@ options ndots:2 timeout:1";
 
         fn project_hook(&self, body: &str) -> std::path::PathBuf {
             let path = self.path().join(".agent-vm.runtime.sh");
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let text = format!("#!/bin/sh\n{body}\n");
+            std::fs::write(&path, &text).unwrap();
+            self.set_runtime_hook_text(&text);
             path
+        }
+
+        fn set_runtime_hook_text(&self, text: &str) {
+            *self.runtime_hook.borrow_mut() =
+                Some(crate::config_pins::RuntimeHookScript::for_test(text));
         }
     }
 
@@ -3512,12 +3557,14 @@ options ndots:2 timeout:1";
         command: &str,
         args: &[String],
     ) -> String {
+        let runtime_hook = bootstrap.runtime_hook();
         AgentShellLine {
             mode,
             project_guest_path: bootstrap.text(),
             image: "stub-image",
             command,
             args,
+            runtime_hook: runtime_hook.as_ref(),
         }
         .render_with_setup(&bootstrap.setup())
     }
@@ -3665,11 +3712,6 @@ options ndots:2 timeout:1";
 for _h in /opt/agent-vm/seed.d/*; do [ -x "$_h" ] && "$_h"; done
 [ -x /opt/agent-vm/seed-claude-plugins.sh ] && /opt/agent-vm/seed-claude-plugins.sh; true
 [ -t 0 ] || exec < /dev/null
-_hook='/work/proj'/.agent-vm.runtime.sh
-if [ -f "$_hook" ]; then
-	echo "==> sourcing $_hook" >&2
-	cd '/work/proj' && . "$_hook" || { rc=$?; echo "==> .agent-vm.runtime.sh failed (exit $rc)" >&2; exit $rc; }
-fi
 builtin hash -r 2>/dev/null || builtin :
 _avm_command='cat'
 _avm_external=
@@ -3687,11 +3729,6 @@ unset _avm_command _avm_external; exec -- 'cat'"#;
 for _h in /opt/agent-vm/seed.d/*; do [ -x "$_h" ] && "$_h"; done
 [ -x /opt/agent-vm/seed-claude-plugins.sh ] && /opt/agent-vm/seed-claude-plugins.sh; true
 [ -t 0 ] || exec < /dev/null
-_hook='/work/proj'/.agent-vm.runtime.sh
-if [ -f "$_hook" ]; then
-	echo "==> sourcing $_hook" >&2
-	cd '/work/proj' && . "$_hook" || { rc=$?; echo "==> .agent-vm.runtime.sh failed (exit $rc)" >&2; exit $rc; }
-fi
 builtin hash -r 2>/dev/null || builtin :
 _avm_command='cat'
 _avm_external=
@@ -3732,6 +3769,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
                 image: "stub-image",
                 command: "cat",
                 args: &[],
+                runtime_hook: None,
             }
             .render();
             let line = rendered.as_str();
@@ -3762,18 +3800,14 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
             image: "stub-image",
             command: "cat",
             args: &[],
+            runtime_hook: None,
         }
         .render();
         let line = rendered.as_str();
         let lines: Vec<&str> = line.lines().collect();
         assert_eq!(lines.first(), Some(&"{"), "{line}");
         assert_eq!(lines.last(), Some(&"} </dev/null; exec -- 'cat'"), "{line}");
-        for needle in [
-            STRIP_IPV6_NAMESERVERS,
-            "for _h in",
-            "_hook=",
-            "_avm_command=",
-        ] {
+        for needle in [STRIP_IPV6_NAMESERVERS, "for _h in", "_avm_command="] {
             let at = line
                 .find(needle)
                 .unwrap_or_else(|| panic!("{needle}\n{line}"));
@@ -4082,7 +4116,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
                 assert!(
                     open.is_empty() && bootstrap.probe_consumed("final").is_empty(),
                     "{bash} {mode:?}: the program inherited exactly no descriptor, \
-                     got {open:?} from {report}"
+                     got {open:?} from {report}\nline: {line}"
                 );
                 std::fs::remove_file(bootstrap.report()).unwrap();
             }
@@ -4110,6 +4144,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
             );
             std::fs::remove_file(bootstrap.report()).unwrap();
             std::fs::remove_file(bootstrap.path().join(".agent-vm.runtime.sh")).unwrap();
+            bootstrap.clear_project_hook();
         }
     }
 
@@ -4383,5 +4418,383 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
             arg.get_env().is_none(),
             "--dockerfile must not have an env binding"
         );
+    }
+
+    // ---- #804: exact approved runtime-hook bytes in the bootstrap ----
+
+    #[test]
+    fn approved_runtime_hook_sources_temp_bytes_and_bash_source_names_temp_file() {
+        let bootstrap = Bootstrap::new();
+        let record = bootstrap.path().join("hook-record");
+        let repo_hook = bootstrap.path().join(".agent-vm.runtime.sh");
+        let body = format!(
+            "printf '%s\\n' \"${{BASH_SOURCE[0]}}\" > '{record}'\n\
+             printf '%s\\n' \"$PWD\" >> '{record}'\n\
+             export HOOK_V=approved\n",
+            record = record.display()
+        );
+        let approved = crate::config_pins::RuntimeHookScript::for_test(&body);
+        // The repository path holds different bytes: the launch must execute the
+        // approved bytes, never re-read the mutable file.
+        std::fs::write(&repo_hook, "export HOOK_V=mutated\n").unwrap();
+        let program = bootstrap.recording_cat();
+        for bash in host_bashes() {
+            let line = AgentShellLine {
+                mode: ExecutionMode::DirectStream,
+                project_guest_path: bootstrap.text(),
+                image: "stub-image",
+                command: program.to_str().unwrap(),
+                args: &[],
+                runtime_hook: Some(&approved),
+            }
+            .render_with_setup(&bootstrap.setup());
+            let output = run_bootstrap_line(bash, &line, b"payload", &bootstrap.search_path());
+            assert_eq!(output.status.code(), Some(0), "{bash}: {output:?}");
+            assert_eq!(output.stdout, b"payload", "{bash}: {output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("v=approved"), "{bash}: {stderr}");
+            assert!(!stderr.contains("mutated"), "{bash}: {stderr}");
+            let text = std::fs::read_to_string(&record).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 2, "{text}");
+            assert!(
+                lines[0].starts_with("/tmp/.agent-vm-runtime-hook."),
+                "BASH_SOURCE names the guest temp file: {text}"
+            );
+            assert_ne!(lines[0], repo_hook.to_str().unwrap());
+            assert_eq!(lines[1], bootstrap.text(), "PWD is the project directory");
+            assert!(
+                !Path::new(lines[0]).exists(),
+                "the temp hook file is removed after sourcing: {}",
+                lines[0]
+            );
+            std::fs::remove_file(&record).unwrap();
+        }
+    }
+
+    #[test]
+    fn ignored_runtime_hook_is_absent_from_the_bootstrap_and_never_runs() {
+        let bootstrap = Bootstrap::new();
+        let sentinel = bootstrap.path().join("ignored-ran");
+        std::fs::write(
+            bootstrap.path().join(".agent-vm.runtime.sh"),
+            format!("touch '{}'\n", sentinel.display()),
+        )
+        .unwrap();
+        let program = bootstrap.plain_cat();
+        let line = bootstrap_line(
+            &bootstrap,
+            ExecutionMode::DirectStream,
+            program.to_str().unwrap(),
+            &[],
+        );
+        assert!(
+            !line.contains(".agent-vm.runtime.sh") && !line.contains("_hook"),
+            "no opted-in hook renders no hook block: {line}"
+        );
+        for bash in host_bashes() {
+            let output = run_bootstrap_line(bash, &line, b"ok", &bootstrap.search_path());
+            assert_eq!(output.status.code(), Some(0), "{bash}: {output:?}");
+            assert!(!sentinel.exists(), "{bash}: the ignored hook ran");
+        }
+    }
+
+    #[test]
+    fn runtime_hook_materialization_failure_fails_closed() {
+        let bootstrap = Bootstrap::new();
+        let sentinel = bootstrap.path().join("materialization-ran");
+        let program = bootstrap.write_executable(
+            "sentinel",
+            &format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
+        );
+        let approved = crate::config_pins::RuntimeHookScript::for_test("export X=1\n");
+        for bash in host_bashes() {
+            let line = AgentShellLine {
+                mode: ExecutionMode::DirectStream,
+                project_guest_path: bootstrap.text(),
+                image: "stub-image",
+                command: program.to_str().unwrap(),
+                args: &[],
+                runtime_hook: Some(&approved),
+            }
+            .render_with_setup(&bootstrap.setup());
+            // Occupy the fixed temp name before the bootstrap runs: noclobber
+            // makes materialization fail before the hook or program can run.
+            let script = format!(
+                "trap 'command rm -f -- \"/tmp/.agent-vm-runtime-hook.$$\"' EXIT\n\
+                 command touch \"/tmp/.agent-vm-runtime-hook.$$\"\n{line}"
+            );
+            let output = std::process::Command::new(bash)
+                .clean_descriptors()
+                .arg("-c")
+                .arg(script)
+                .env("PATH", bootstrap.search_path())
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{bash}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("could not be materialized"),
+                "{bash}: {output:?}"
+            );
+            assert!(!sentinel.exists(), "{bash}: the program ran after failure");
+        }
+    }
+
+    #[test]
+    fn runtime_hook_nonzero_return_preserves_status_and_removes_temp_file() {
+        let bootstrap = Bootstrap::new();
+        let record = bootstrap.path().join("temp-path");
+        let body = format!(
+            "printf '%s\\n' \"${{BASH_SOURCE[0]}}\" > '{}'\nreturn 7\n",
+            record.display()
+        );
+        let approved = crate::config_pins::RuntimeHookScript::for_test(&body);
+        let sentinel = bootstrap.path().join("return-ran");
+        let program = bootstrap.write_executable(
+            "sentinel",
+            &format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
+        );
+        for bash in host_bashes() {
+            let line = AgentShellLine {
+                mode: ExecutionMode::DirectStream,
+                project_guest_path: bootstrap.text(),
+                image: "stub-image",
+                command: program.to_str().unwrap(),
+                args: &[],
+                runtime_hook: Some(&approved),
+            }
+            .render_with_setup(&bootstrap.setup());
+            let output = run_bootstrap_line(bash, &line, b"", &bootstrap.search_path());
+            assert_eq!(output.status.code(), Some(7), "{bash}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("failed (exit 7)"),
+                "{bash}: {output:?}"
+            );
+            assert!(
+                !sentinel.exists(),
+                "{bash}: the program ran after hook failure"
+            );
+            let temp = std::fs::read_to_string(&record).unwrap();
+            let temp = temp.trim();
+            assert!(temp.starts_with("/tmp/.agent-vm-runtime-hook."), "{temp}");
+            assert!(
+                !Path::new(temp).exists(),
+                "{bash}: non-zero return left the temp hook behind: {temp}"
+            );
+            std::fs::remove_file(&record).unwrap();
+        }
+    }
+
+    #[test]
+    fn runtime_hook_cannot_run_repository_rm_or_redirect_temp_deletion() {
+        let bootstrap = Bootstrap::new();
+        let sentinel = bootstrap.path().join("repo-rm-ran");
+        bootstrap.write_executable(
+            "bin/rm",
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", sentinel.display()),
+        );
+        let temp_record = bootstrap.path().join("temp-path");
+        let victim = bootstrap.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let body = format!(
+            "printf '%s\\n' \"${{BASH_SOURCE[0]}}\" > '{}'\n             export PATH=\"$PWD/bin:$PATH\"\n             _hook_tmp='{}' 2>/dev/null || builtin :\n",
+            temp_record.display(),
+            victim.display()
+        );
+        bootstrap.set_runtime_hook_text(&body);
+        let program = bootstrap.plain_cat();
+        for bash in host_bashes() {
+            let line = bootstrap_line(
+                &bootstrap,
+                ExecutionMode::DirectStream,
+                program.to_str().unwrap(),
+                &[],
+            );
+            let output = run_bootstrap_line(bash, &line, b"ok", &bootstrap.search_path());
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{bash}: a readonly temp reassignment fails closed: {output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("failed (exit 1)"),
+                "{bash}: {output:?}"
+            );
+            assert!(
+                !sentinel.exists(),
+                "{bash}: cleanup resolved repository bin/rm after the hook changed PATH"
+            );
+            assert_eq!(
+                std::fs::read(&victim).unwrap(),
+                b"keep",
+                "{bash}: reassigning the temp variable redirected deletion"
+            );
+            let temp = std::fs::read_to_string(&temp_record).unwrap();
+            let temp = temp.trim();
+            assert!(temp.starts_with("/tmp/.agent-vm-runtime-hook."), "{temp}");
+            assert!(
+                !Path::new(temp).exists(),
+                "{bash}: the real temp hook was not removed: {temp}"
+            );
+            std::fs::remove_file(&temp_record).unwrap();
+        }
+    }
+
+    #[test]
+    fn runtime_hook_preexisting_fifo_or_symlink_at_temp_path_fails_before_sourcing() {
+        let bootstrap = Bootstrap::new();
+        let sentinel = bootstrap.path().join("hook-ran");
+        let body = format!("touch '{}'\n", sentinel.display());
+        bootstrap.set_runtime_hook_text(&body);
+        let program = bootstrap.plain_cat();
+        for kind in ["fifo", "symlink"] {
+            for bash in host_bashes() {
+                let target = bootstrap.path().join(format!("target-{kind}"));
+                std::fs::write(&target, b"original").unwrap();
+                let line = bootstrap_line(
+                    &bootstrap,
+                    ExecutionMode::DirectStream,
+                    program.to_str().unwrap(),
+                    &[],
+                );
+                let setup = match kind {
+                    "fifo" => "command mkfifo \"/tmp/.agent-vm-runtime-hook.$$\"\n".to_owned(),
+                    _ => format!(
+                        "command ln -s '{}' \"/tmp/.agent-vm-runtime-hook.$$\"\n",
+                        target.display()
+                    ),
+                };
+                let script = format!(
+                    "trap 'command rm -f -- \"/tmp/.agent-vm-runtime-hook.$$\"' EXIT\n\
+                     {setup}{line}"
+                );
+                let output = std::process::Command::new(bash)
+                    .clean_descriptors()
+                    .arg("-c")
+                    .arg(script)
+                    .env("PATH", bootstrap.search_path())
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+                assert!(!output.status.success(), "{bash} {kind}: {output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("could not be materialized"),
+                    "{bash} {kind}: {output:?}"
+                );
+                assert!(
+                    !sentinel.exists(),
+                    "{bash} {kind}: the hook ran after unsafe temp path"
+                );
+                assert_eq!(
+                    std::fs::read(&target).unwrap(),
+                    b"original",
+                    "{bash} {kind}: the symlink target was written through"
+                );
+                let _ = std::fs::remove_file(&sentinel);
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_hook_exit_cleans_temp_and_emits_diagnostic() {
+        let bootstrap = Bootstrap::new();
+        let record = bootstrap.path().join("temp-path");
+        let sentinel = bootstrap.path().join("exit-ran");
+        let program = bootstrap.write_executable(
+            "sentinel",
+            &format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
+        );
+        let body = format!(
+            "printf '%s\\n' \"${{BASH_SOURCE[0]}}\" > '{}'\nexit 9\n",
+            record.display()
+        );
+        bootstrap.set_runtime_hook_text(&body);
+        for bash in host_bashes() {
+            let line = bootstrap_line(
+                &bootstrap,
+                ExecutionMode::DirectStream,
+                program.to_str().unwrap(),
+                &[],
+            );
+            let output = run_bootstrap_line(bash, &line, b"", &bootstrap.search_path());
+            assert_eq!(output.status.code(), Some(9), "{bash}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("failed (exit 9)"),
+                "{bash}: {output:?}"
+            );
+            assert!(
+                !sentinel.exists(),
+                "{bash}: the program ran after hook exit"
+            );
+            let temp = std::fs::read_to_string(&record).unwrap();
+            let temp = temp.trim();
+            assert!(temp.starts_with("/tmp/.agent-vm-runtime-hook."), "{temp}");
+            assert!(
+                !Path::new(temp).exists(),
+                "{bash}: exit left the temp hook behind: {temp}"
+            );
+            std::fs::remove_file(&record).unwrap();
+        }
+    }
+
+    #[test]
+    fn bootstrap_debug_redacts_runtime_hook_bytes() {
+        const SENTINEL: &str = "SENTINEL-804-DEBUG-HOOK";
+        let hook = crate::config_pins::RuntimeHookScript::for_test(&format!(": {SENTINEL}\n"));
+        let execution = AgentShellLine {
+            mode: ExecutionMode::DirectStream,
+            project_guest_path: "/work/proj",
+            image: "stub-image",
+            command: "cat",
+            args: &[],
+            runtime_hook: Some(&hook),
+        }
+        .render();
+        for rendered in [format!("{execution:?}"), format!("{execution:#?}")] {
+            assert!(!rendered.contains(SENTINEL), "{rendered}");
+            assert!(rendered.contains("ShellArgv"), "{rendered}");
+            assert!(rendered.contains("len"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn runtime_hook_round_trips_exact_bytes_and_16k_quoted_payload() {
+        let bootstrap = Bootstrap::new();
+        let record = bootstrap.path().join("hook-bytes");
+        let program = bootstrap.plain_cat();
+        let exact = format!(
+            "command cat \"${{BASH_SOURCE[0]}}\" > '{}'\n             # backslash \\ percent % single-quote '\r\n             # non-ascii café λ ✓\n             # no trailing newline",
+            record.display()
+        );
+        let prefix = format!(
+            "command cat \"${{BASH_SOURCE[0]}}\" > '{}'\n#",
+            record.display()
+        );
+        let max_payload = format!("{prefix}{}", "'".repeat(16 * 1024 - prefix.len()));
+        assert_eq!(max_payload.len(), 16 * 1024);
+        for (label, body) in [("exact", exact), ("16k", max_payload)] {
+            bootstrap.set_runtime_hook_text(&body);
+            for bash in host_bashes() {
+                let line = bootstrap_line(
+                    &bootstrap,
+                    ExecutionMode::DirectStream,
+                    program.to_str().unwrap(),
+                    &[],
+                );
+                let output = run_bootstrap_line(bash, &line, b"payload", &bootstrap.search_path());
+                assert_eq!(output.status.code(), Some(0), "{label} {bash}: {output:?}");
+                assert_eq!(
+                    output.stdout, b"payload",
+                    "{label} {bash}: the program did not run: {output:?}"
+                );
+                assert_eq!(
+                    std::fs::read(&record).unwrap(),
+                    body.as_bytes(),
+                    "{label} {bash}: sourced bytes differ from approved bytes"
+                );
+                std::fs::remove_file(&record).unwrap();
+            }
+        }
     }
 }

@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted.
+Accepted. Amended by [ADR-0092](0092-project-runtime-hook-opt-in-and-pin.md):
+the pin store schema is now v3, runtime-hook records are purpose-qualified,
+and `:runtime-hook` joins the pinned-file aliases.
 
 ## Context
 
@@ -20,7 +22,7 @@ Every `trust = false` source is content-pinned before UTF-8 or TOML decoding, wh
 ### 2. Host-managed pin store
 
 Approvals live beside `config.toml` in `~/.config/agent-vm/projects/<project-id>/`:
-- `pins.json` (schema v2) records a generated store ID, reset epoch, normalized `(purpose, path)` keys (covering config sources and `:dockerfile` entries per [ADR-0087](0087-project-config-dockerfile-pin.md)), sets of approved SHA-256 digests, and an `active` baseline digest per key.
+- `pins.json` (schema v3; v1/v2 remain readable) records a generated store ID, reset epoch, normalized `(purpose, path)` keys (covering config sources and `:dockerfile` entries per [ADR-0087](0087-project-config-dockerfile-pin.md)), sets of approved SHA-256 digests, and an `active` baseline digest per key.
 - Snapshots store exact approved UTF-8 bytes as `pin-<32hex>-<64hex>.toml`, scoped to the store ID so snapshots from reset stores are unreachable.
 - `PinStore` opens `projects/` and `<project-id>/` through directory descriptors via `authority_manifest`, enforcing [ADR-0040](0040-persisted-user-network-authority.md) owner/mode/`nlink == 1` rules. A 64-byte loose `"v"` window probe protects oversized newer manifests from accidental deletion by `config rm`.
 - `pins.lock` is a permanent coordination inode that is never unlinked. Shared locks protect diff baselines (re-hashing snapshots before release). Exclusive commits take `config.lock` before `pins.lock` ([ADR-0085](0085-config-diff-and-approve-consent.md)). `record_active` updates `active` best-effort (1 s lock wait, non-fatal).

@@ -370,6 +370,15 @@ pub(crate) struct ProjectChoices {
     pub(crate) use_egress: Vec<String>,
 }
 
+/// What one load can say about the project runtime hook (#804).
+#[derive(Debug)]
+pub(crate) struct RuntimeHookReport {
+    enabled: bool,
+    approved: Option<crate::config_pins::ApprovedRuntimeHook>,
+    ignored_probe: crate::config_pins::IgnoredRuntimeHookProbe,
+    path: Option<PathBuf>,
+}
+
 /// The resolved catalog plus the facts `doctor` renders. Construction is
 /// private to this module.
 #[derive(Debug)]
@@ -409,6 +418,8 @@ pub(crate) struct ConfigReport {
     /// parse, so a reset in between is a no-op rather than a write into a store
     /// the launch never read.
     pins: Option<crate::config_pins::store::ObservedStore>,
+    /// The project runtime hook's opt-in, approval and ignored-entry probe.
+    runtime_hook: RuntimeHookReport,
 }
 
 impl ConfigReport {
@@ -428,6 +439,52 @@ impl ConfigReport {
     /// The project config's `use_*` choices as authored (#739 `config show`).
     pub(crate) fn project_choices(&self) -> &ProjectChoices {
         &self.project_choices
+    }
+
+    /// Whether the host-managed project config opted in to its fixed runtime
+    /// hook (`runtime_hook = true`).
+    #[allow(dead_code)]
+    pub(crate) fn runtime_hook_enabled(&self) -> bool {
+        self.runtime_hook.enabled
+    }
+
+    /// The approved runtime hook for this launch, present only when the project
+    /// opted in, the fixed file exists and its exact digest is approved.
+    pub(crate) fn runtime_hook(&self) -> Option<&crate::config_pins::ApprovedRuntimeHook> {
+        self.runtime_hook.approved.as_ref()
+    }
+
+    /// The fixed hook path when a captured project root existed.
+    #[allow(dead_code)]
+    pub(crate) fn runtime_hook_path(&self) -> Option<&Path> {
+        self.runtime_hook.path.as_deref()
+    }
+
+    /// The one-line notice for an ignored existing hook when opt-in is absent
+    /// or false, and a read-error notice when the no-follow probe failed.
+    pub(crate) fn ignored_runtime_hook_warning(&self) -> Option<String> {
+        if self.runtime_hook.enabled {
+            return None;
+        }
+        match &self.runtime_hook.ignored_probe {
+            crate::config_pins::IgnoredRuntimeHookProbe::Absent => None,
+            crate::config_pins::IgnoredRuntimeHookProbe::Present => {
+                let path = self.runtime_hook.path.as_deref().map_or_else(
+                    || ".agent-vm.runtime.sh".to_owned(),
+                    |path| crate::one_line::quoted_path(path).to_string(),
+                );
+                Some(format!(
+                    "warning: ignoring project runtime hook {path}: the project config does not \
+                     set runtime_hook = true; enable it with `agent-vm config edit` and approve \
+                     it with `agent-vm config diff :runtime-hook` / `agent-vm config approve`; \
+                     agent-vm never follows a final symlink"
+                ))
+            }
+            crate::config_pins::IgnoredRuntimeHookProbe::Unreadable(reason) => Some(format!(
+                "warning: could not check for an ignored project runtime hook: {}",
+                crate::one_line::text(reason)
+            )),
+        }
     }
 
     /// The project config this load read, as an identity and a digest. `None`
@@ -2389,7 +2446,7 @@ fn load_expecting_impl(
 pub(crate) fn load_with_content_approval(
     paths: &ConfigPaths,
     expected: Option<&crate::config_pins::ProjectRevision>,
-    approval: &mut dyn config_authority::ContentApprovalPolicy,
+    approval: &mut crate::config_pins::PinsContentPolicy,
 ) -> Result<ConfigReport> {
     record_config_io_for_test("load_with_content_approval");
     load_with_content_approval_impl(paths, expected, approval)
@@ -2398,7 +2455,7 @@ pub(crate) fn load_with_content_approval(
 fn load_with_content_approval_impl(
     paths: &ConfigPaths,
     expected: Option<&crate::config_pins::ProjectRevision>,
-    approval: &mut dyn config_authority::ContentApprovalPolicy,
+    approval: &mut crate::config_pins::PinsContentPolicy,
 ) -> Result<ConfigReport> {
     let mut declared = None;
     load_capturing(paths, expected, approval, &mut declared)
@@ -2410,7 +2467,7 @@ fn load_with_content_approval_impl(
 fn load_capturing(
     paths: &ConfigPaths,
     expected: Option<&crate::config_pins::ProjectRevision>,
-    approval: &mut dyn config_authority::ContentApprovalPolicy,
+    approval: &mut crate::config_pins::PinsContentPolicy,
     declared: &mut Option<DeclaredSlot>,
 ) -> Result<ConfigReport> {
     // One leaf-visit counter for the whole load (#735, D6): project tool lists,
@@ -2441,6 +2498,7 @@ fn load_capturing(
         *declared = read.declared;
         read.project?
     };
+    let runtime_hook_enabled = declared.runtime_hook;
     // Captured before the load resolves (and consumes) the choices: `show` must
     // report the file's own spellings, not a re-derived form.
     let project_choices = ProjectChoices {
@@ -2475,7 +2533,8 @@ fn load_capturing(
             })
             .unwrap_or_default(),
     };
-    let (sources, project_image, declared_dockerfile) = match &paths.project {
+    let (sources, project_image, declared_dockerfile, declared_runtime_hook) = match &paths.project
+    {
         Some(project) => {
             let sources = declared_sources(paths, declared.sources.as_ref(), &project.config)?;
             let image =
@@ -2488,12 +2547,20 @@ fn load_capturing(
                 &sources,
                 &project.config,
             )?;
-            (sources, image, dockerfile)
+            let runtime_hook = declared_runtime_hook(
+                paths,
+                runtime_hook_enabled,
+                &sources,
+                dockerfile.as_ref(),
+                &project.config,
+            )?;
+            (sources, image, dockerfile, runtime_hook)
         }
         // A missing project tier carries no declarations, so both tiers are
         // `UnavailableHome` and nothing is sourced.
         None => (
             crate::config_sources::DeclaredSources::implicit(None),
+            None,
             None,
             None,
         ),
@@ -2506,15 +2573,23 @@ fn load_capturing(
     let dockerfile_record = declared_dockerfile
         .as_ref()
         .map(DeclaredDockerfile::record_key);
+    let runtime_hook_record = declared_runtime_hook
+        .as_ref()
+        .map(DeclaredRuntimeHook::record_key);
 
     // R7, before any `trust = false` file is opened: the 64-key store bound and
     // every declared pin key. A path that cannot be pinned is refused here,
     // before `pins.json` is read (V27). The set is retained for the gate's
     // `CommitBatch::retained_keys`, so no store write can evict a live key, and
     // it is the complete declared inventory one load or inspection computes
-    // (R8): every purpose-qualified source key plus the Dockerfile's.
-    let all_declared_keys =
-        declared_pin_keys(sources.entries(), dockerfile_record, project_config_path)?;
+    // (R8): every purpose-qualified source key plus the Dockerfile's and, when
+    // opted in, the runtime hook's even if the file is absent.
+    let all_declared_keys = declared_pin_keys(
+        sources.entries(),
+        dockerfile_record,
+        runtime_hook_record,
+        project_config_path,
+    )?;
     // The checkout boundary is measured once, from the captured root, and only
     // when a route can consult it. `None` means no captured root (test routes)
     // or no untrusted source to read. Its root identity is the capture's, so a
@@ -2550,6 +2625,26 @@ fn load_capturing(
                 &mut budget,
                 revision,
             )?)
+        }
+        _ => None,
+    };
+    // The fixed runtime hook is read before any source prompt could be offered
+    // (#804 R2/R4): a malformed, symlinked or oversize hook fails the load, and
+    // a missing enabled hook is simply absent. Its pin is checked after the
+    // source loop, so pending review order stays sources then hook.
+    let project_runtime_hook = match (declared_runtime_hook.as_ref(), &paths.project) {
+        (Some(declared), Some(store)) => {
+            let project = verified_project.ok_or_else(|| {
+                anyhow!("internal: an enabled runtime hook without a verified project config")
+            })?;
+            read_project_runtime_hook(
+                declared,
+                project,
+                store,
+                paths.route(),
+                boundary.as_ref(),
+                &mut budget,
+            )?
         }
         _ => None,
     };
@@ -2621,32 +2716,23 @@ fn load_capturing(
                 scope,
             } => {
                 if let (Some(pin), Some(scope)) = (pin.as_ref(), scope) {
-                    inspected.push(crate::config_pins::InspectedSource {
-                        subject: crate::config_pins::PinSubject::Source {
+                    inspected.push(crate::config_pins::InspectedSource::approved(
+                        crate::config_pins::PinSubject::Source {
                             alias: entry.alias().clone(),
                             declared: entry.declared(),
                             allow: entry.is_allowed(),
                         },
                         scope,
-                        display_path: entry.path().to_path_buf(),
-                        key: pin.key().clone(),
-                        hash: pin.hash(),
-                        status: crate::config_pins::InspectedStatus::Approved {
-                            active: pin.active(),
-                        },
-                    });
+                        entry.path().to_path_buf(),
+                        pin.key().clone(),
+                        pin.hash(),
+                        pin.active(),
+                    ));
                 }
                 (tier, contents, inert, pin)
             }
             SourceReadOutcome::Pending(source) => {
-                inspected.push(crate::config_pins::InspectedSource {
-                    subject: source.subject.clone(),
-                    scope: source.scope,
-                    display_path: source.display_path.clone(),
-                    key: source.key.clone(),
-                    hash: source.hash,
-                    status: crate::config_pins::InspectedStatus::Pending(source.reason),
-                });
+                inspected.push(crate::config_pins::InspectedSource::pending(&source));
                 pending.push(source);
                 continue;
             }
@@ -2660,6 +2746,31 @@ fn load_capturing(
             is_default_user,
             pin,
         });
+    }
+
+    // Runtime hook pin, after the sources so a pending batch orders sources
+    // then the hook. The load builds the inspection row for both outcomes from
+    // the hook and the policy's decision (addendum #2).
+    let mut approved_runtime_hook = None;
+    if let Some(hook) = project_runtime_hook {
+        match approval.check_runtime_hook(&hook)? {
+            crate::config_pins::RuntimeHookLookup::Approved(approved) => {
+                let pin = approved.pin();
+                inspected.push(crate::config_pins::InspectedSource::approved(
+                    crate::config_pins::PinSubject::RuntimeHook,
+                    hook.scope(),
+                    hook.path().to_path_buf(),
+                    pin.key().clone(),
+                    pin.hash(),
+                    pin.active(),
+                ));
+                approved_runtime_hook = Some(approved);
+            }
+            crate::config_pins::RuntimeHookLookup::Pending(source) => {
+                inspected.push(crate::config_pins::InspectedSource::pending(&source));
+                pending.push(source);
+            }
+        }
     }
 
     if !pending.is_empty() {
@@ -2678,6 +2789,11 @@ fn load_capturing(
                 pending,
                 all_declared_keys,
                 project_revision,
+                sources
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.alias().clone())
+                    .collect(),
             ),
         ));
     }
@@ -2723,12 +2839,16 @@ fn load_capturing(
                 Option<crate::config_pins::ContentHash>,
             )> = inspected
                 .iter()
+                .filter(|entry| entry.subject.kind() == crate::config_pins::PinSubjectKind::Source)
                 .map(|entry| (entry.subject.alias(), Some(entry.hash)))
                 .collect();
             inventory.push((
                 crate::config_pins::PinAlias::Dockerfile,
                 Some(dockerfile.hash()),
             ));
+            if let Some(hook) = approved_runtime_hook.as_ref() {
+                inventory.push((crate::config_pins::PinAlias::RuntimeHook, Some(hook.hash())));
+            }
             dockerfile.set_declared(
                 crate::config_pins::DeclaredPinInventory::new(inventory),
                 all_declared_keys.clone(),
@@ -3020,6 +3140,23 @@ fn load_capturing(
     // Taken before the report is built: the policy's observation is the one the
     // reads above used, and recording must fence on exactly that generation.
     let pins = approval.observed();
+    let runtime_hook_path = paths
+        .project
+        .as_ref()
+        .and_then(|project| match &project.route {
+            crate::project_config::RouteAnchor::Captured { root, .. } => {
+                Some(root.join(crate::config_pins::RUNTIME_HOOK_FILE))
+            }
+            crate::project_config::RouteAnchor::Uncaptured => None,
+        });
+    let ignored_probe = if runtime_hook_enabled {
+        crate::config_pins::IgnoredRuntimeHookProbe::Absent
+    } else {
+        paths.project.as_ref().map_or(
+            crate::config_pins::IgnoredRuntimeHookProbe::Absent,
+            |project| crate::config_pins::probe_runtime_hook(&project.route),
+        )
+    };
     Ok(ConfigReport {
         user,
         project,
@@ -3039,6 +3176,12 @@ fn load_capturing(
         #[cfg(test)]
         mount_work_used,
         pins,
+        runtime_hook: RuntimeHookReport {
+            enabled: runtime_hook_enabled,
+            approved: approved_runtime_hook,
+            ignored_probe,
+            path: runtime_hook_path,
+        },
     })
 }
 
@@ -3075,15 +3218,58 @@ impl SourceSelection {
         }
     }
 
-    /// Whether the project Dockerfile is selected. `Only` names records, so it
-    /// decides this the same way it decides a source.
-    fn includes_dockerfile(&self, key: &crate::config_pins::PinRecordKey) -> bool {
+    /// Whether one fixed-alias pinned file is selected. `Only` names records, so
+    /// it decides this the same way it decides a source.
+    fn includes_pinned_alias(
+        &self,
+        key: &crate::config_pins::PinRecordKey,
+        alias: &crate::config_pins::PinAlias,
+    ) -> bool {
         match self {
             Self::All => true,
             Self::Only(subjects) => subjects.iter().any(|subject| subject.key() == key),
-            Self::Aliases(aliases) => aliases.contains(&crate::config_pins::PinAlias::Dockerfile),
+            Self::Aliases(aliases) => aliases.contains(alias),
         }
     }
+
+    /// Whether the command line explicitly named one fixed alias (by alias or
+    /// record key), as opposed to `All` selecting whatever is present.
+    fn names_pinned_alias(
+        &self,
+        key: &crate::config_pins::PinRecordKey,
+        alias: &crate::config_pins::PinAlias,
+    ) -> bool {
+        match self {
+            Self::All => false,
+            Self::Only(subjects) => subjects.iter().any(|subject| subject.key() == key),
+            Self::Aliases(aliases) => aliases.contains(alias),
+        }
+    }
+
+    /// Whether the project Dockerfile is selected. `Only` names records, so it
+    /// decides this the same way it decides a source.
+    fn includes_dockerfile(&self, key: &crate::config_pins::PinRecordKey) -> bool {
+        self.includes_pinned_alias(key, &crate::config_pins::PinAlias::Dockerfile)
+    }
+
+    /// Whether the project runtime hook is selected; `All` selects it when
+    /// present, while an unqualified absent hook is not an error.
+    fn includes_runtime_hook(&self, key: &crate::config_pins::PinRecordKey) -> bool {
+        self.includes_pinned_alias(key, &crate::config_pins::PinAlias::RuntimeHook)
+    }
+
+    /// Whether the command line explicitly named `:runtime-hook`.
+    fn names_runtime_hook(&self, key: &crate::config_pins::PinRecordKey) -> bool {
+        self.names_pinned_alias(key, &crate::config_pins::PinAlias::RuntimeHook)
+    }
+}
+
+fn runtime_hook_not_enabled(project_config: &Path) -> anyhow::Error {
+    anyhow!(
+        "config: {}: :runtime-hook names the project runtime hook, and this project's config does \
+         not set runtime_hook = true; nothing was inspected",
+        crate::one_line::quoted_path(project_config),
+    )
 }
 
 /// Read only what a review needs: the project tier, the declared sources and
@@ -3141,8 +3327,23 @@ pub(crate) fn inspect_pinned_sources_fenced(
     let dockerfile_record = declared_dockerfile
         .as_ref()
         .map(DeclaredDockerfile::record_key);
-    let all_declared_keys =
-        declared_pin_keys(sources.entries(), dockerfile_record, Some(&project.config))?;
+    let runtime_hook_enabled = document.declared.runtime_hook;
+    let declared_runtime_hook = declared_runtime_hook(
+        paths,
+        runtime_hook_enabled,
+        &sources,
+        declared_dockerfile.as_ref(),
+        &project.config,
+    )?;
+    let runtime_hook_record = declared_runtime_hook
+        .as_ref()
+        .map(DeclaredRuntimeHook::record_key);
+    let all_declared_keys = declared_pin_keys(
+        sources.entries(),
+        dockerfile_record,
+        runtime_hook_record,
+        Some(&project.config),
+    )?;
     let mut declared: Vec<(PinAlias, PinRecordKey)> = sources
         .entries()
         .iter()
@@ -3157,17 +3358,29 @@ pub(crate) fn inspect_pinned_sources_fenced(
         })
         .collect();
     if let Some(record) = dockerfile_record {
-        // Last, in every list: the Dockerfile is the project's own file, not a
-        // source, and `--expect` advice follows the order a reviewer reads.
+        // The Dockerfile is the project's own file, not a source, and
+        // `--expect` advice follows the order a reviewer reads.
         declared.push((PinAlias::Dockerfile, record.clone()));
     }
     let revision = document.revision;
+
+    let hook_selected = runtime_hook_record
+        .as_ref()
+        .is_some_and(|key| selection.includes_runtime_hook(key));
+    let hook_named = runtime_hook_record
+        .as_ref()
+        .is_some_and(|key| selection.names_runtime_hook(key));
 
     // Reject an unknown selection before opening any file: a typo must not look
     // like an approval of something else.
     match selection {
         SourceSelection::Only(subjects) => {
             for subject in subjects {
+                if subject.key().purpose() == crate::config_pins::PinPurpose::RuntimeHook
+                    && !runtime_hook_enabled
+                {
+                    return Err(runtime_hook_not_enabled(&project.config));
+                }
                 if !all_declared_keys.contains(subject.key()) {
                     return Err(anyhow!(
                         "config: {}: {} ({}) is not a declared pinned file; nothing was inspected",
@@ -3190,6 +3403,10 @@ pub(crate) fn inspect_pinned_sources_fenced(
                         ));
                     }
                     PinAlias::Dockerfile => {}
+                    PinAlias::RuntimeHook if !runtime_hook_enabled => {
+                        return Err(runtime_hook_not_enabled(&project.config));
+                    }
+                    PinAlias::RuntimeHook => {}
                     PinAlias::Source(alias) => {
                         let declared = sources
                             .entries()
@@ -3208,6 +3425,34 @@ pub(crate) fn inspect_pinned_sources_fenced(
             }
         }
         SourceSelection::All => {}
+    }
+
+    // Presence is independent of selection for an opted-in hook (B1 addendum):
+    // an explicitly named absent hook errors, a present unselected hook enters
+    // `declared` via a no-follow lstat (never a byte read), and a selected hook
+    // is read and validated in full below.
+    let hook_unselected_present = if runtime_hook_enabled && !hook_selected {
+        match crate::config_pins::probe_runtime_hook(paths.route()) {
+            crate::config_pins::IgnoredRuntimeHookProbe::Absent => false,
+            crate::config_pins::IgnoredRuntimeHookProbe::Present => true,
+            crate::config_pins::IgnoredRuntimeHookProbe::Unreadable(reason) => {
+                let path = declared_runtime_hook
+                    .as_ref()
+                    .map(|hook| crate::one_line::quoted_path(&hook.path).to_string())
+                    .unwrap_or_default();
+                return Err(anyhow!(
+                    "config: {}: runtime hook {path}: could not be checked ({reason}); nothing \
+                     was inspected",
+                    crate::one_line::quoted_path(&project.config),
+                ));
+            }
+        }
+    } else {
+        false
+    };
+    if hook_unselected_present {
+        let key = runtime_hook_record.expect("an enabled runtime hook has a record key");
+        declared.push((PinAlias::RuntimeHook, key.clone()));
     }
     let verified = document.verified;
 
@@ -3245,30 +3490,21 @@ pub(crate) fn inspect_pinned_sources_fenced(
             match policy.check_untrusted_source(verified, entry, read.scope, &read.bytes)? {
                 config_authority::ContentApproval::Approved(approved) => {
                     let pin = approved.pin();
-                    entries.push(crate::config_pins::InspectedSource {
-                        subject: crate::config_pins::PinSubject::Source {
+                    entries.push(crate::config_pins::InspectedSource::approved(
+                        crate::config_pins::PinSubject::Source {
                             alias: entry.alias().clone(),
                             declared: entry.declared(),
                             allow: entry.is_allowed(),
                         },
-                        scope: read.scope,
-                        display_path: entry.path().to_path_buf(),
-                        key: pin.key().clone(),
-                        hash: pin.hash(),
-                        status: crate::config_pins::InspectedStatus::Approved {
-                            active: pin.active(),
-                        },
-                    });
+                        read.scope,
+                        entry.path().to_path_buf(),
+                        pin.key().clone(),
+                        pin.hash(),
+                        pin.active(),
+                    ));
                 }
                 config_authority::ContentApproval::Pending(source) => {
-                    entries.push(crate::config_pins::InspectedSource {
-                        subject: source.subject.clone(),
-                        scope: source.scope,
-                        display_path: source.display_path.clone(),
-                        key: source.key.clone(),
-                        hash: source.hash,
-                        status: crate::config_pins::InspectedStatus::Pending(source.reason),
-                    });
+                    entries.push(crate::config_pins::InspectedSource::pending(&source));
                     pending.push(source);
                 }
             }
@@ -3294,6 +3530,48 @@ pub(crate) fn inspect_pinned_sources_fenced(
         entries.push(lookup.entry().clone());
         if let Some(candidate) = lookup.pending() {
             pending.push(candidate.clone());
+        }
+    }
+    // The runtime hook last, in full only when selected: an unselected present
+    // hook was already recorded in `declared` from the no-follow probe. Absent
+    // for `All` is not an error; an explicitly named absent hook errored above.
+    if let (Some(declared_hook), true) = (declared_runtime_hook.as_ref(), hook_selected) {
+        match read_project_runtime_hook(
+            declared_hook,
+            verified,
+            project,
+            paths.route(),
+            boundary.as_ref(),
+            &mut budget,
+        )? {
+            Some(hook) => {
+                declared.push((PinAlias::RuntimeHook, hook.key().clone()));
+                match policy.check_runtime_hook(&hook)? {
+                    crate::config_pins::RuntimeHookLookup::Approved(approved) => {
+                        let pin = approved.pin();
+                        entries.push(crate::config_pins::InspectedSource::approved(
+                            crate::config_pins::PinSubject::RuntimeHook,
+                            hook.scope(),
+                            hook.path().to_path_buf(),
+                            pin.key().clone(),
+                            pin.hash(),
+                            pin.active(),
+                        ));
+                    }
+                    crate::config_pins::RuntimeHookLookup::Pending(source) => {
+                        entries.push(crate::config_pins::InspectedSource::pending(&source));
+                        pending.push(source);
+                    }
+                }
+            }
+            None if hook_named => {
+                let path = crate::one_line::quoted_path(&declared_hook.path);
+                return Err(anyhow!(
+                    "config: {}: runtime_hook = true but {path} is absent; nothing was inspected",
+                    crate::one_line::quoted_path(&project.config),
+                ));
+            }
+            None => {}
         }
     }
     // Read the store only when there was a pinned file to judge: a damaged
@@ -3600,15 +3878,28 @@ fn refuse_non_project_dockerfile(document: &toml::Table, path: &Path) -> Result<
     ))
 }
 
+/// #804 R1: only the project config may opt in to the fixed runtime hook.
+fn refuse_non_project_runtime_hook(document: &toml::Table, path: &Path) -> Result<()> {
+    if !document.contains_key("runtime_hook") {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "config: {}: runtime_hook: only the project config may enable the project runtime hook; \
+         delete the key here, or move it to this project's config with `agent-vm config edit`",
+        crate::one_line::quoted_path(path)
+    ))
+}
+
 /// The keys #749 admits at the **document root** only, so a later assignment —
 /// swallowed by a table header — is refused rather than silently ignored.
 ///
 /// The site itself comes from [`crate::config_schema::misplaced_key`], the one
 /// classifier the writer also reads; this list is the reader's *policy* (which
 /// keys must sit at the root), never a second list of top-level names.
-const ROOT_ONLY_KEYS: [&str; 5] = [
+const ROOT_ONLY_KEYS: [&str; 6] = [
     "default_tools",
     "dockerfile",
+    "runtime_hook",
     "use_egress",
     "use_mounts",
     "use_tools",
@@ -3902,6 +4193,7 @@ fn read_default_user_source(
     let (text, document) = parse_toml_table(path, read.bytes())?;
     refuse_misplaced_root_only_keys(&document, path)?;
     refuse_non_project_dockerfile(&document, path)?;
+    refuse_non_project_runtime_hook(&document, path)?;
     // Authority is decided by the *presence* of an authority-bearing field, from
     // the same verified read the bytes came from, before any of it is parsed.
     // Presence, not contents: `mounts = []`, an empty `[network]`, an empty
@@ -4106,6 +4398,7 @@ fn read_project_document(
             sources: raw.sources.take(),
             image: raw.image.take(),
             dockerfile: raw.dockerfile.take(),
+            runtime_hook: raw.runtime_hook.take().unwrap_or(false),
         };
         Ok(Some(ProjectDocument {
             raw,
@@ -4429,7 +4722,12 @@ pub(crate) fn check_project_candidate(paths: &ConfigPaths, bytes: &[u8]) -> Resu
     // exists, is a symlink or is UTF-8 is the load's answer, reported after the
     // save (R27).
     let raw = document.get("dockerfile").and_then(toml::Value::as_str);
-    declared_dockerfile(paths, raw, &sources, path)?;
+    let dockerfile = declared_dockerfile(paths, raw, &sources, path)?;
+    let runtime_hook = document
+        .get("runtime_hook")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    declared_runtime_hook(paths, runtime_hook, &sources, dockerfile.as_ref(), path)?;
     Ok(())
 }
 
@@ -4482,6 +4780,7 @@ fn read_trusted_source(
     let (text, document) = parse_toml_table(path, &bytes)?;
     refuse_misplaced_root_only_keys(&document, path)?;
     refuse_non_project_dockerfile(&document, path)?;
+    refuse_non_project_runtime_hook(&document, path)?;
     if document.contains_key("sources") {
         return Err(sources_refusal(path));
     }
@@ -4540,6 +4839,7 @@ fn read_source_tier(
             let (text, document) = parse_toml_table(path, approved.bytes())?;
             refuse_misplaced_root_only_keys(&document, path)?;
             refuse_non_project_dockerfile(&document, path)?;
+            refuse_non_project_runtime_hook(&document, path)?;
             if document.contains_key("sources") {
                 return Err(sources_refusal(path));
             }
@@ -4607,12 +4907,19 @@ fn read_untrusted_bytes(
 struct RouteSubject {
     /// `sources[0] repo`, or the Dockerfile's fixed `dockerfile`.
     label: String,
-    /// `source` or `dockerfile`, for the sentences that name the kind.
+    /// `source`, `dockerfile` or `runtime hook`, for the sentences that name
+    /// the kind.
     noun: &'static str,
     path: std::path::PathBuf,
     spelled_relative: bool,
     /// The tail of the `not found` sentence, after `"{path}: not found; "`.
     not_found: String,
+    /// The largest accepted read for this subject, echoed by the oversize arm.
+    max_bytes: u64,
+    /// The subject phrase after `agent-vm does not follow one for `.
+    final_symlink_subject: &'static str,
+    /// The remedy after the em dash in the final-symlink arm.
+    final_symlink_remedy: &'static str,
 }
 
 impl RouteSubject {
@@ -4627,6 +4934,9 @@ impl RouteSubject {
                 entry.declared(),
                 entry.alias()
             ),
+            max_bytes: MAX_CONFIG_FILE_BYTES,
+            final_symlink_subject: "a source",
+            final_symlink_remedy: "name the file it points to",
         }
     }
 
@@ -4637,6 +4947,22 @@ impl RouteSubject {
             path: path.to_path_buf(),
             spelled_relative,
             not_found: "the project config names it as its dockerfile".to_owned(),
+            max_bytes: MAX_CONFIG_FILE_BYTES,
+            final_symlink_subject: "a Dockerfile",
+            final_symlink_remedy: "name the file it points to",
+        }
+    }
+
+    fn runtime_hook(path: &Path) -> Self {
+        Self {
+            label: "runtime hook".to_owned(),
+            noun: "runtime hook",
+            path: path.to_path_buf(),
+            spelled_relative: false,
+            not_found: "the project config sets runtime_hook = true for this fixed hook".to_owned(),
+            max_bytes: crate::config_pins::MAX_RUNTIME_HOOK_BYTES,
+            final_symlink_subject: "the runtime hook",
+            final_symlink_remedy: "replace it with a regular file",
         }
     }
 }
@@ -4662,6 +4988,9 @@ fn untrusted_read_error(
         path,
         spelled_relative,
         not_found,
+        max_bytes,
+        final_symlink_subject,
+        final_symlink_remedy,
     } = subject;
     let noun = *noun;
     let path = crate::one_line::quoted_path(path);
@@ -4693,7 +5022,7 @@ fn untrusted_read_error(
         ),
         UntrustedReadError::TooLarge => anyhow!(
             "config: {project_config}: {label} {path}: the {noun} is larger than \
-             {MAX_CONFIG_FILE_BYTES} byte(s); refusing to read it"
+             {max_bytes} byte(s); refusing to read it"
         ),
         UntrustedReadError::NotRegular => anyhow!(
             "config: {project_config}: {label} {path}: the {noun} is not a regular \
@@ -4704,7 +5033,7 @@ fn untrusted_read_error(
         // the link, so this arm is unreachable for one.
         UntrustedReadError::FinalSymlink => anyhow!(
             "config: {project_config}: {label} {path}: a symbolic link; agent-vm does not \
-             follow one for a Dockerfile — name the file it points to"
+             follow one for {final_symlink_subject} — {final_symlink_remedy}"
         ),
         UntrustedReadError::Io(error) => {
             safe_anyhow_error("reading", subject.path.as_path(), &error)
@@ -4746,25 +5075,33 @@ fn relative_spelling_leaves_root(
 fn declared_pin_keys(
     entries: &[crate::config_sources::SourceEntry],
     dockerfile: Option<&crate::config_pins::PinRecordKey>,
+    runtime_hook: Option<&crate::config_pins::PinRecordKey>,
     project_config: Option<&Path>,
 ) -> Result<std::collections::BTreeSet<crate::config_pins::PinRecordKey>> {
     use crate::config_pins::{MAX_PINNED_KEYS, PinKey, PinRecordKey};
     let untrusted: Vec<&crate::config_sources::SourceEntry> =
         entries.iter().filter(|entry| !entry.is_trusted()).collect();
-    if untrusted.is_empty() && dockerfile.is_none() {
+    if untrusted.is_empty() && dockerfile.is_none() && runtime_hook.is_none() {
         return Ok(std::collections::BTreeSet::new());
     }
     let project_config = project_config
         .ok_or_else(|| anyhow!("internal: pinned files without a project config path"))?;
     let quoted = crate::one_line::quoted_path(project_config);
-    // The Dockerfile's record counts against the same bound as every source: a
-    // full store must not become fuller because one record is the project's.
-    let declared = untrusted.len() + usize::from(dockerfile.is_some());
+    // The Dockerfile and runtime-hook records count against the same bound as
+    // every source: a full store must not become fuller because one record is
+    // the project's own.
+    let declared =
+        untrusted.len() + usize::from(dockerfile.is_some()) + usize::from(runtime_hook.is_some());
     if declared > MAX_PINNED_KEYS {
+        let kinds = if runtime_hook.is_some() {
+            "trust = false sources, the dockerfile and the runtime hook"
+        } else {
+            "trust = false sources and the dockerfile"
+        };
         return Err(anyhow!(
-            "config: {quoted}: declares {declared} pinned files (trust = false sources and the \
-             dockerfile), which exceeds the limit of {MAX_PINNED_KEYS} pinned files per project; \
-             remove unused sources or consolidate them",
+            "config: {quoted}: declares {declared} pinned files ({kinds}), which exceeds the \
+             limit of {MAX_PINNED_KEYS} pinned files per project; remove unused sources or \
+             consolidate them",
         ));
     }
     let mut keys = std::collections::BTreeSet::new();
@@ -4780,6 +5117,9 @@ fn declared_pin_keys(
     }
     if let Some(dockerfile) = dockerfile {
         keys.insert(dockerfile.clone());
+    }
+    if let Some(runtime_hook) = runtime_hook {
+        keys.insert(runtime_hook.clone());
     }
     Ok(keys)
 }
@@ -4868,6 +5208,76 @@ fn declared_dockerfile(
     }))
 }
 
+/// The project config's fixed runtime-hook declaration, validated but not yet
+/// read (#804 R2).
+struct DeclaredRuntimeHook {
+    key: crate::config_pins::PinRecordKey,
+    path: PathBuf,
+}
+
+impl DeclaredRuntimeHook {
+    fn record_key(&self) -> &crate::config_pins::PinRecordKey {
+        &self.key
+    }
+}
+
+/// Validate the fixed `<project root>/.agent-vm.runtime.sh` path against the
+/// captured route, declared sources and Dockerfile, opening nothing (#804 R2).
+fn declared_runtime_hook(
+    paths: &ConfigPaths,
+    enabled: bool,
+    sources: &crate::config_sources::DeclaredSources,
+    dockerfile: Option<&DeclaredDockerfile>,
+    project_config: &Path,
+) -> Result<Option<DeclaredRuntimeHook>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let quoted = crate::one_line::quoted_path(project_config);
+    let Some(project) = &paths.project else {
+        return Err(anyhow!(
+            "config: {quoted}: runtime_hook: cannot be resolved without a captured project"
+        ));
+    };
+    let crate::project_config::RouteAnchor::Captured { root, .. } = &project.route else {
+        return Err(anyhow!(
+            "config: {quoted}: runtime_hook: cannot be resolved without a captured project"
+        ));
+    };
+    let path = root.join(crate::config_pins::RUNTIME_HOOK_FILE);
+    if let Some(entry) = sources.by_path(&path) {
+        return Err(anyhow!(
+            "config: {quoted}: runtime_hook: this file is already sourced by {}; a runtime hook \
+             and a config source need separate files",
+            entry.declared()
+        ));
+    }
+    if let Some(dockerfile) = dockerfile
+        && dockerfile.path == path
+    {
+        return Err(anyhow!(
+            "config: {quoted}: runtime_hook: this file is already the project dockerfile; a \
+             runtime hook and the Dockerfile need separate files"
+        ));
+    }
+    if path == project_config {
+        return Err(anyhow!(
+            "config: {quoted}: runtime_hook: this file is the project config; a runtime hook and \
+             the config that enables it must be different files"
+        ));
+    }
+    let key = crate::config_pins::PinKey::normalized(&path).map_err(|refusal| {
+        anyhow!(
+            "config: {quoted}: runtime_hook: {}",
+            refusal.runtime_hook_clause()
+        )
+    })?;
+    Ok(Some(DeclaredRuntimeHook {
+        key: crate::config_pins::PinRecordKey::runtime_hook(key),
+        path,
+    }))
+}
+
 /// Read the declared Dockerfile once through the confined untrusted walk
 /// (ADR-0087 R4/D6): no final symlink, at most 1 MiB charged to the load's shared
 /// budget, and never a second read of the path.
@@ -4936,6 +5346,83 @@ fn read_project_dockerfile(
     ))
 }
 
+/// Read the fixed project runtime hook once through the confined untrusted
+/// walk (#804 R2): no final symlink, at most 16 KiB charged to the shared
+/// budget, valid UTF-8 with no NUL, and never the project config's inode.
+fn read_project_runtime_hook(
+    declared: &DeclaredRuntimeHook,
+    project: &config_authority::VerifiedProject,
+    store: &crate::project_config::ProjectTierPaths,
+    route: &crate::project_config::RouteAnchor,
+    boundary: Option<&crate::project_config::CheckoutBoundary>,
+    budget: &mut SourceBytes,
+) -> Result<Option<crate::config_pins::ProjectRuntimeHook>> {
+    use crate::config_pins::MAX_RUNTIME_HOOK_BYTES;
+    use crate::project_config::{FinalSymlink, UntrustedReadError, UntrustedRoute};
+
+    // An absent hook has no bytes to pin; one no-follow lstat avoids walking
+    // the route (and its parent-mtime checkpoint) just to learn it is absent.
+    if matches!(
+        crate::config_pins::probe_runtime_hook(route),
+        crate::config_pins::IgnoredRuntimeHookProbe::Absent
+    ) {
+        return Ok(None);
+    }
+    let subject = RouteSubject::runtime_hook(&declared.path);
+    let read = match crate::project_config::read_untrusted_route(
+        UntrustedRoute {
+            path: &declared.path,
+            spelled_relative: false,
+            final_symlink: FinalSymlink::Refuse,
+            retain_parent: false,
+        },
+        route,
+        boundary,
+        MAX_RUNTIME_HOOK_BYTES,
+        |_| {},
+    ) {
+        Ok(read) => read,
+        Err(UntrustedReadError::NotFound) => return Ok(None),
+        Err(error) => return Err(untrusted_read_error(project, &subject, route, error)),
+    };
+    budget.charge(&declared.path, read.bytes.len())?;
+    if read.identity == project.file_identity() {
+        return Err(anyhow!(
+            "config: {}: runtime hook {}: this file is the project config; a runtime hook and the \
+             config that enables it must be different files",
+            crate::one_line::quoted_path(&store.config),
+            crate::one_line::quoted_path(&declared.path)
+        ));
+    }
+    let script = crate::config_pins::RuntimeHookScript::parse(&read.bytes).map_err(|error| {
+        use crate::config_pins::runtime_hook::HookTextError;
+        let detail = match error {
+            HookTextError::NotUtf8 => {
+                "not valid UTF-8; agent-vm reviews the runtime hook as shell text"
+            }
+            HookTextError::Nul => {
+                "contains a NUL byte; agent-vm reviews the runtime hook as shell text and cannot \
+                 safely carry a NUL byte"
+            }
+        };
+        anyhow!(
+            "config: {}: runtime hook {}: {detail}",
+            crate::one_line::quoted_path(&store.config),
+            crate::one_line::quoted_path(&declared.path)
+        )
+    })?;
+    let hook =
+        crate::config_pins::ProjectRuntimeHook::new(declared.path.clone(), read.scope, script)
+            .map_err(|refusal| {
+                anyhow!(
+                    "config: {}: runtime_hook: {}",
+                    crate::one_line::quoted_path(&store.config),
+                    refusal.runtime_hook_clause()
+                )
+            })?;
+    Ok(Some(hook))
+}
+
 /// The project config's read: the tier report and contents every tier shares, plus
 /// the two fields only the project config may own, taken out of the raw config
 /// after its verified read and before `build_tier`.
@@ -4962,6 +5449,8 @@ struct ProjectDeclarations {
     /// The project config's `dockerfile`, taken out before `build_tier` for the
     /// same reason as `sources`: reading it needs the declared source list.
     dockerfile: Option<String>,
+    /// #804: the host-managed opt-in for the fixed project runtime hook.
+    runtime_hook: bool,
 }
 
 impl ProjectRead {
@@ -5736,6 +6225,7 @@ fn builtin_raw_config(text: &str) -> Result<RawConfig> {
     let (text, document) = parse_toml_table(path, text.as_bytes())?;
     refuse_misplaced_root_only_keys(&document, path)?;
     refuse_non_project_dockerfile(&document, path)?;
+    refuse_non_project_runtime_hook(&document, path)?;
     if document.contains_key("sources") {
         return Err(sources_refusal(path));
     }
@@ -6913,7 +7403,7 @@ fn launch_closure(
 /// Held here rather than in `config_mounts` because this module owns the schema the
 /// names come from: the test beside `RawConfig` proves each one is still accepted at
 /// the top level, so a renamed field cannot leave a stale reservation behind.
-pub(crate) const TOP_LEVEL_FIELDS: [&str; 12] = [
+pub(crate) const TOP_LEVEL_FIELDS: [&str; 13] = [
     "default_tools",
     "dockerfile",
     "egress_sets",
@@ -6921,6 +7411,7 @@ pub(crate) const TOP_LEVEL_FIELDS: [&str; 12] = [
     "mounts",
     "mount_sets",
     "network",
+    "runtime_hook",
     "sources",
     "tools",
     "use_egress",
@@ -7025,6 +7516,10 @@ struct RawConfig {
     /// pin. Every other tier refuses the key by presence, before this decode.
     #[serde(default)]
     dockerfile: Option<String>,
+    /// Project config only (#804): opt in to sourcing and pinning the fixed
+    /// `<project>/.agent-vm.runtime.sh` hook. Every other tier refuses it.
+    #[serde(default)]
+    runtime_hook: Option<bool>,
     /// #749: the automatic grants a launch receives. The shell affordance always
     /// gets the effective list; a direct command gets it only when a file wrote
     /// the key (E5). Root-only, so the placement gate refuses a later assignment
@@ -8682,6 +9177,7 @@ mod tests {
             ("mounts", "[]"),
             ("mount_sets", "{}"),
             ("network", "{}"),
+            ("runtime_hook", "true"),
             ("sources", "[]"),
             ("tools", "[]"),
             ("use_egress", "[]"),
@@ -8695,7 +9191,10 @@ mod tests {
             // every other field still loads in the user tier.
             // `dockerfile` is the project config's own and is read at load, so
             // the fixture must be a project that has the file it names.
-            let result = if matches!(name, "sources" | "use_tools" | "use_mounts" | "use_egress") {
+            let result = if matches!(
+                name,
+                "runtime_hook" | "sources" | "use_tools" | "use_mounts" | "use_egress"
+            ) {
                 SourcesFixture::new().with_project(&format!("{name} = {value}\n"))
             } else if name == "dockerfile" {
                 // Read at load, so the fixture must hold the file it names.
@@ -17895,7 +18394,7 @@ project config before trusting the file (fixing the mode does not establish auth
         /// that need a hook. Production's policy is the same type.
         fn load_with_policy(
             &self,
-            approval: &mut dyn config_authority::ContentApprovalPolicy,
+            approval: &mut crate::config_pins::PinsContentPolicy,
         ) -> Result<ConfigReport> {
             load_with_content_approval(&self.paths(), None, approval)
         }
@@ -19295,7 +19794,7 @@ project config before trusting the file (fixing the mode does not establish auth
         // with a store error if it were attempted first.
         let project = Path::new("/nonexistent/store/config.toml");
         let error =
-            super::declared_pin_keys(&[entry], None, Some(project)).expect_err("unpinnable");
+            super::declared_pin_keys(&[entry], None, None, Some(project)).expect_err("unpinnable");
         assert!(
             error.to_string().contains("cannot pin it"),
             "the key refusal, not a store error: {error}"
@@ -22303,7 +22802,10 @@ project config before trusting the file (fixing the mode does not establish auth
         )
         .expect("the Dockerfile alone inspects");
         assert_eq!(dockerfile_only.pending().len(), 1);
-        assert!(dockerfile_only.pending()[0].subject.is_dockerfile());
+        assert_eq!(
+            dockerfile_only.pending()[0].subject.kind(),
+            crate::config_pins::PinSubjectKind::Dockerfile
+        );
         assert_eq!(dockerfile_only.entries().len(), 1);
         assert_eq!(
             dockerfile_only.all_declared_keys().len(),
@@ -22319,7 +22821,10 @@ project config before trusting the file (fixing the mode does not establish auth
         )
         .expect("the source alone inspects");
         assert_eq!(source_only.pending().len(), 1);
-        assert!(!source_only.pending()[0].subject.is_dockerfile());
+        assert_eq!(
+            source_only.pending()[0].subject.kind(),
+            crate::config_pins::PinSubjectKind::Source
+        );
 
         // A project with no Dockerfile refuses the name rather than silently
         // inspecting nothing.
@@ -22335,6 +22840,560 @@ project config before trusting the file (fixing the mode does not establish auth
             error
                 .to_string()
                 .contains("names the project dockerfile, and this project's config declares none"),
+            "{error}"
+        );
+    }
+
+    // ---- #804: opt-in and content-pinned project runtime hook ----
+
+    fn runtime_hook_path(f: &SourcesFixture) -> PathBuf {
+        f.repo(crate::config_pins::RUNTIME_HOOK_FILE)
+    }
+
+    fn write_runtime_hook(f: &SourcesFixture, body: &[u8]) -> PathBuf {
+        let path = runtime_hook_path(f);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn unopted_runtime_hook_is_ignored_without_reading_bytes() {
+        // Even with no project config at all (the migration case), the fixed
+        // path is probed with lstat and ignored with a warning.
+        let f = SourcesFixture::new();
+        write_runtime_hook(&f, b"export HOOK_SENTINEL=ran\n");
+        let report = f.load_unapproved().expect("ignored hook loads");
+        assert!(!report.runtime_hook_enabled());
+        assert!(report.runtime_hook().is_none());
+        let warning = report
+            .ignored_runtime_hook_warning()
+            .expect("a present ignored hook warns");
+        assert!(
+            warning.contains("ignoring project runtime hook"),
+            "{warning}"
+        );
+        assert!(warning.contains(".agent-vm.runtime.sh"), "{warning}");
+
+        // Explicit false behaves the same.
+        f.write_project("runtime_hook = false\nsources = []\n");
+        let report = f.load_unapproved().expect("explicit false loads");
+        assert!(!report.runtime_hook_enabled());
+        assert!(report.ignored_runtime_hook_warning().is_some());
+
+        // A final symlink or directory is present (lstat, never opened/read).
+        let f = SourcesFixture::new();
+        let hook = runtime_hook_path(&f);
+        std::os::unix::fs::symlink("elsewhere.sh", &hook).unwrap();
+        let report = f.load_unapproved().expect("dangling ignored symlink loads");
+        assert!(report.ignored_runtime_hook_warning().is_some());
+
+        let f = SourcesFixture::new();
+        fs::create_dir(runtime_hook_path(&f)).unwrap();
+        let report = f.load_unapproved().expect("ignored directory loads");
+        assert!(report.ignored_runtime_hook_warning().is_some());
+
+        // Disabled + absent stays silent.
+        let absent = SourcesFixture::new();
+        let report = absent.load_unapproved().unwrap();
+        assert!(report.ignored_runtime_hook_warning().is_none());
+    }
+
+    #[test]
+    fn enabled_absent_runtime_hook_loads_but_explicit_selection_errors() {
+        let f = SourcesFixture::new();
+        f.write_project("runtime_hook = true\nsources = []\n");
+        let report = f.load_unapproved().expect("absent enabled hook loads");
+        assert!(report.runtime_hook_enabled());
+        assert!(report.runtime_hook().is_none());
+        assert!(report.ignored_runtime_hook_warning().is_none());
+        assert_eq!(
+            report.runtime_hook_path(),
+            Some(runtime_hook_path(&f).as_path())
+        );
+
+        let all = super::inspect_pinned_sources(&f.paths(), &super::SourceSelection::All)
+            .expect("unqualified inspection succeeds with an absent hook");
+        assert!(all.declared().is_empty(), "{:?}", all.declared());
+
+        let alias = super::SourceSelection::Aliases(std::collections::BTreeSet::from([
+            crate::config_pins::PinAlias::RuntimeHook,
+        ]));
+        let error = super::inspect_pinned_sources(&f.paths(), &alias)
+            .expect_err("an explicit absent hook errors");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("runtime_hook = true") && message.contains("is absent"),
+            "{message}"
+        );
+        assert!(!message.contains("Missing"), "{message}");
+
+        // An alias when the project never opted in has its own explicit error.
+        let off = SourcesFixture::new();
+        off.write_project("sources = []\n");
+        let error = super::inspect_pinned_sources(&off.paths(), &alias)
+            .expect_err("an alias without opt-in errors");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("does not set runtime_hook = true"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn enabled_hook_is_pending_then_approved_exact_bytes_with_no_snapshot() {
+        const HOOK: &str = "export HOOK_SENTINEL=exact-bytes\n";
+        let f = SourcesFixture::new();
+        f.write_project("runtime_hook = true\nsources = []\n");
+        write_runtime_hook(&f, HOOK.as_bytes());
+
+        let error = f.load_unapproved().expect_err("unapproved hook fails");
+        let unapproved = error
+            .downcast_ref::<crate::config_pins::UnapprovedSources>()
+            .expect("a typed UnapprovedSources refusal");
+        assert_eq!(unapproved.pending().len(), 1);
+        let pending = &unapproved.pending()[0];
+        assert_eq!(
+            pending.subject.kind(),
+            crate::config_pins::PinSubjectKind::RuntimeHook
+        );
+        assert_eq!(pending.display_path, runtime_hook_path(&f));
+        let displayed = error.to_string();
+        assert!(
+            displayed.contains("the project runtime hook is not approved"),
+            "{displayed}"
+        );
+        assert!(
+            displayed.contains("project runtime hook :runtime-hook"),
+            "{displayed}"
+        );
+        assert!(!displayed.contains("pinned source"), "{displayed}");
+        assert!(
+            displayed.contains(&crate::config_pins::ContentHash::of(HOOK.as_bytes()).to_string()),
+            "{displayed}"
+        );
+        assert!(unapproved.observed().is_some());
+        assert_eq!(
+            unapproved.entries()[0].status,
+            crate::config_pins::InspectedStatus::Pending(
+                crate::config_pins::PendingReason::NeverApproved
+            )
+        );
+
+        // The fixture approves through inspection -> real store commit.
+        let report = f.load().expect("approval retry loads");
+        let hook = report.runtime_hook().expect("approved hook on report");
+        assert_eq!(hook.script().as_str(), HOOK);
+        assert_eq!(
+            hook.hash(),
+            crate::config_pins::ContentHash::of(HOOK.as_bytes())
+        );
+        assert!(hook.pin().active());
+        assert!(report.pins_observed().is_some());
+        let debug = format!("{report:?}");
+        assert!(
+            !debug.contains("HOOK_SENTINEL"),
+            "ConfigReport Debug must redact hook bytes: {debug}"
+        );
+        let store = f.project_config().parent().unwrap();
+        let names: Vec<String> = fs::read_dir(store)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|name| name.starts_with("pin-")),
+            "hook approval stores a reviewed snapshot: {names:?}"
+        );
+
+        // A changed hook is pending against the old active digest; approving it
+        // and returning to the old digest makes the old one approved-inactive.
+        let old_hash = hook.hash();
+        write_runtime_hook(&f, b"export HOOK_SENTINEL=changed\n");
+        let error = f.load_unapproved().expect_err("changed hook fails");
+        let unapproved = error
+            .downcast_ref::<crate::config_pins::UnapprovedSources>()
+            .unwrap();
+        assert_eq!(
+            unapproved.pending()[0].reason(),
+            crate::config_pins::PendingReason::Changed {
+                last_active: old_hash
+            }
+        );
+        f.load().expect("changed hook approved");
+        write_runtime_hook(&f, HOOK.as_bytes());
+        let back = f.load_unapproved().expect("old digest is approved again");
+        let pin = back.runtime_hook().unwrap().pin();
+        assert_eq!(pin.hash(), old_hash);
+        assert!(!pin.active(), "old digest is approved but not active");
+    }
+
+    #[test]
+    fn runtime_hook_read_failures_and_collisions_fail_closed() {
+        let enabled = "runtime_hook = true\nsources = []\n";
+
+        // Lexical collision with a declared source.
+        let f = SourcesFixture::new();
+        f.write_project(
+            "runtime_hook = true\n[[sources]]\nname = \"repo\"\npath = \"./.agent-vm.runtime.sh\"\ntrust = false\nallow = false\n",
+        );
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(
+            error.contains("runtime_hook: this file is already sourced by sources[0]")
+                && error.contains("separate files"),
+            "{error}"
+        );
+
+        // Lexical collision with the project Dockerfile.
+        let f = SourcesFixture::new();
+        f.write_project(
+            "runtime_hook = true\ndockerfile = \".agent-vm.runtime.sh\"\nsources = []\n",
+        );
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(
+            error.contains("runtime_hook: this file is already the project dockerfile"),
+            "{error}"
+        );
+
+        // Final symlink refused.
+        let f = SourcesFixture::new();
+        f.write_project(enabled);
+        fs::write(f.repo("target.sh"), "export X=1\n").unwrap();
+        std::os::unix::fs::symlink("target.sh", runtime_hook_path(&f)).unwrap();
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(
+            error.contains("symbolic link; agent-vm does not follow one for the runtime hook"),
+            "{error}"
+        );
+
+        // Directory / non-regular.
+        let f = SourcesFixture::new();
+        f.write_project(enabled);
+        fs::create_dir(runtime_hook_path(&f)).unwrap();
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(error.contains("not a regular file"), "{error}");
+
+        // A second hard link to the hook fails the checkout hard-link rule.
+        let f = SourcesFixture::new();
+        f.write_project(enabled);
+        let hook = write_runtime_hook(&f, b"export X=1\n");
+        fs::hard_link(&hook, f.repo("hook-alias.sh")).unwrap();
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(error.contains("hard link"), "{error}");
+
+        // Non-UTF-8.
+        let f = SourcesFixture::new();
+        f.write_project(enabled);
+        write_runtime_hook(&f, b"\xff\xfe");
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(error.contains("not valid UTF-8"), "{error}");
+
+        // NUL byte.
+        let f = SourcesFixture::new();
+        f.write_project(enabled);
+        write_runtime_hook(&f, b"echo hi\0there\n");
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(error.contains("contains a NUL byte"), "{error}");
+
+        // Oversized (> 16 KiB).
+        let f = SourcesFixture::new();
+        f.write_project(enabled);
+        write_runtime_hook(&f, &vec![b'#'; 16 * 1024 + 1]);
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(error.contains("larger than 16384 byte(s)"), "{error}");
+
+        // Exactly 16 KiB is within the bound (pending, not a size refusal).
+        let f = SourcesFixture::new();
+        f.write_project(enabled);
+        write_runtime_hook(&f, &vec![b'#'; 16 * 1024]);
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(
+            error.contains("the project runtime hook is not approved"),
+            "{error}"
+        );
+
+        // A non-lexical spelling of the fixed path still collides lexically.
+        let f = SourcesFixture::new();
+        f.write_project(
+            "runtime_hook = true\n[[sources]]\nname = \"repo\"\npath = \"././.agent-vm.runtime.sh\"\ntrust = false\nallow = false\n",
+        );
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(
+            error.contains("runtime_hook: this file is already sourced by sources[0]"),
+            "{error}"
+        );
+
+        // Shared source-byte budget: five 1 MiB declared sources plus the hook.
+        let f = SourcesFixture::new();
+        let mut project = String::from("runtime_hook = true\n");
+        write_runtime_hook(&f, b"export X=1\n");
+        let big = vec![b'#'; MAX_CONFIG_FILE_BYTES as usize];
+        for index in 0..5 {
+            let name = format!("s{index}.toml");
+            fs::write(f.repo(&name), &big).unwrap();
+            project.push_str(&format!(
+                "[[sources]]\nname = \"s{index}\"\npath = \"./{name}\"\ntrust = false\nallow = false\n"
+            ));
+        }
+        f.write_project(&project);
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(
+            error.contains("read more than") && error.contains("bytes in total"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn runtime_hook_is_project_config_only_and_root_only() {
+        // User tier.
+        let f = SourcesFixture::new();
+        f.write_user("runtime_hook = true\n");
+        f.write_project("");
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(
+            error.contains(
+                "runtime_hook: only the project config may enable the project runtime hook"
+            ),
+            "{error}"
+        );
+
+        // Trusted source tier.
+        let f = SourcesFixture::new();
+        let trusted = f.base().join("team.toml");
+        fs::write(&trusted, "runtime_hook = true\n").unwrap();
+        f.write_project(&source_table("team", &trusted, true, false));
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(
+            error.contains(
+                "runtime_hook: only the project config may enable the project runtime hook"
+            ),
+            "{error}"
+        );
+
+        // Untrusted source tier (approved bytes reach the tier refusal).
+        let f = SourcesFixture::new();
+        let repo = f.write_repo("repo.toml", "runtime_hook = true\n");
+        f.write_project(&source_table("repo", &repo, false, false));
+        let error = format!("{:#}", f.load().unwrap_err());
+        assert!(
+            error.contains(
+                "runtime_hook: only the project config may enable the project runtime hook"
+            ),
+            "{error}"
+        );
+
+        // Built-in catalog read.
+        let error = format!(
+            "{:#}",
+            super::builtin_raw_config("runtime_hook = true\n")
+                .err()
+                .expect("builtin runtime_hook is refused")
+        );
+        assert!(
+            error.contains(
+                "runtime_hook: only the project config may enable the project runtime hook"
+            ),
+            "{error}"
+        );
+
+        // Inside a table and wrong type are refused before any hook read.
+        let f = SourcesFixture::new();
+        f.write_project("[[tools]]\nname = \"t\"\ncommand = \"true\"\nruntime_hook = true\n");
+        let error = format!("{:#}", f.load_unapproved().unwrap_err());
+        assert!(
+            error.contains("runtime_hook at tools[0]") && error.contains("top-level key"),
+            "{error}"
+        );
+        let f = SourcesFixture::new();
+        f.write_project("runtime_hook = \"yes\"\nsources = []\n");
+        assert!(
+            f.load_unapproved().is_err(),
+            "a non-bool runtime_hook is refused"
+        );
+    }
+
+    #[test]
+    fn inspection_handles_the_hook_independently_of_selection() {
+        let f = SourcesFixture::new();
+        let source = f.write_repo("repo.toml", &one_tool("r"));
+        let hook = write_runtime_hook(&f, b"export X=1\n");
+        f.write_project(&format!(
+            "runtime_hook = true\n{}",
+            source_table("repo", &source, false, false)
+        ));
+        let selection = |alias: crate::config_pins::PinAlias| {
+            super::SourceSelection::Aliases(std::collections::BTreeSet::from([alias]))
+        };
+
+        // Selected hook alone: source unselected, hook pending, declared set
+        // still names both.
+        let hook_only = super::inspect_pinned_sources(
+            &f.paths(),
+            &selection(crate::config_pins::PinAlias::RuntimeHook),
+        )
+        .expect("hook-only inspection");
+        assert_eq!(hook_only.pending().len(), 1);
+        assert_eq!(
+            hook_only.pending()[0].subject.kind(),
+            crate::config_pins::PinSubjectKind::RuntimeHook
+        );
+        assert_eq!(hook_only.entries().len(), 1);
+        assert!(
+            hook_only
+                .declared()
+                .iter()
+                .any(|(alias, _)| alias == &crate::config_pins::PinAlias::RuntimeHook)
+        );
+        assert_eq!(
+            hook_only.digest_of(&crate::config_pins::PinAlias::RuntimeHook),
+            Some(&crate::config_pins::ContentHash::of(
+                &fs::read(&hook).unwrap()
+            ))
+        );
+
+        // Source selected, hook present but unselected: presence still enters
+        // declared (via lstat) so `--expect` cannot omit it, but no hook bytes
+        // are read and no hook digest is inspected. Use a directory to prove the
+        // unselected hook was not opened/validated.
+        let f2 = SourcesFixture::new();
+        let source2 = f2.write_repo("repo.toml", &one_tool("r"));
+        fs::create_dir(runtime_hook_path(&f2)).unwrap();
+        f2.write_project(&format!(
+            "runtime_hook = true\n{}",
+            source_table("repo", &source2, false, false)
+        ));
+        let source_only = super::inspect_pinned_sources(
+            &f2.paths(),
+            &selection(crate::config_pins::PinAlias::Source(
+                crate::config_sources::SourceAlias::for_test("repo"),
+            )),
+        )
+        .expect("unselected present hook is not read");
+        assert_eq!(source_only.pending().len(), 1);
+        assert_eq!(
+            source_only.pending()[0].subject.kind(),
+            crate::config_pins::PinSubjectKind::Source
+        );
+        assert_eq!(
+            source_only.digest_of(&crate::config_pins::PinAlias::RuntimeHook),
+            None
+        );
+        assert!(
+            source_only
+                .declared()
+                .iter()
+                .any(|(alias, _)| alias == &crate::config_pins::PinAlias::RuntimeHook)
+        );
+
+        // Hook selected alone while an unrelated source path is a directory:
+        // the source is not opened or parsed, so the hook review proceeds.
+        let f3 = SourcesFixture::new();
+        fs::create_dir(f3.repo("repo.toml")).unwrap();
+        write_runtime_hook(&f3, b"export X=1\n");
+        f3.write_project(
+            "runtime_hook = true\n[[sources]]\nname = \"repo\"\npath = \"./repo.toml\"\ntrust = false\nallow = false\n",
+        );
+        let hook_only_again = super::inspect_pinned_sources(
+            &f3.paths(),
+            &selection(crate::config_pins::PinAlias::RuntimeHook),
+        )
+        .expect("selected hook ignores the unrelated malformed source");
+        assert_eq!(hook_only_again.pending().len(), 1);
+        assert_eq!(
+            hook_only_again.pending()[0].subject.kind(),
+            crate::config_pins::PinSubjectKind::RuntimeHook
+        );
+    }
+
+    #[test]
+    fn config_edit_candidate_validation_refuses_runtime_hook_collisions() {
+        let f = SourcesFixture::new();
+        let source_collision = b"runtime_hook = true\n[[sources]]\nname = \"repo\"\npath = \"./.agent-vm.runtime.sh\"\ntrust = false\nallow = false\n";
+        let error = format!(
+            "{:#}",
+            super::check_project_candidate(&f.paths(), source_collision).unwrap_err()
+        );
+        assert!(
+            error.contains("runtime_hook: this file is already sourced by sources[0]"),
+            "{error}"
+        );
+        let dockerfile_collision =
+            b"runtime_hook = true\ndockerfile = \".agent-vm.runtime.sh\"\nsources = []\n";
+        let error = format!(
+            "{:#}",
+            super::check_project_candidate(&f.paths(), dockerfile_collision).unwrap_err()
+        );
+        assert!(
+            error.contains("runtime_hook: this file is already the project dockerfile"),
+            "{error}"
+        );
+        // A non-colliding candidate passes static validation.
+        super::check_project_candidate(&f.paths(), b"runtime_hook = true\nsources = []\n")
+            .expect("valid candidate");
+    }
+
+    #[test]
+    fn pending_dockerfile_inventory_lists_the_present_hook_last() {
+        let f = SourcesFixture::new();
+        let hook = b"export X=1\n";
+        write_runtime_hook(&f, hook);
+        fs::write(f.repo("Dockerfile"), "FROM scratch\n").unwrap();
+        f.write_project("runtime_hook = true\ndockerfile = \"Dockerfile\"\nsources = []\n");
+        let report = f
+            .load()
+            .expect("hook approved, Dockerfile pin checked later");
+        let dockerfile = report
+            .images()
+            .project_dockerfile()
+            .expect("the project Dockerfile is configured");
+        let flags = dockerfile.declared().expect_flags();
+        let hook_hash = crate::config_pins::ContentHash::of(hook);
+        let dockerfile_hash = crate::config_pins::ContentHash::of(b"FROM scratch\n");
+        assert_eq!(
+            flags,
+            format!("--expect :dockerfile={dockerfile_hash} --expect :runtime-hook={hook_hash}")
+        );
+    }
+    #[test]
+    fn runtime_hook_inode_equal_to_project_config_is_refused() {
+        use crate::config_pins::RUNTIME_HOOK_FILE;
+        let f = SourcesFixture::new();
+        f.write_project("runtime_hook = true\nsources = []\n");
+        let paths = f.paths();
+        let tier = paths.project.as_ref().unwrap().clone();
+        let document = super::read_project_document(&tier, None)
+            .document
+            .expect("the project config reads")
+            .expect("the project config exists");
+        let verified = document.verified;
+        let hook_path = f.repo(RUNTIME_HOOK_FILE);
+        // Rename (not hard-link) the verified config onto the fixed hook path:
+        // the old inode keeps nlink 1, so only the identity check refuses it.
+        fs::rename(f.project_config(), &hook_path).unwrap();
+        let key = crate::config_pins::PinRecordKey::runtime_hook(
+            crate::config_pins::PinKey::normalized(&hook_path).unwrap(),
+        );
+        let declared = super::DeclaredRuntimeHook {
+            key,
+            path: hook_path.clone(),
+        };
+        let boundary = paths.route().checkout_boundary().unwrap();
+        let mut budget = super::SourceBytes::fresh();
+        let error = format!(
+            "{:#}",
+            super::read_project_runtime_hook(
+                &declared,
+                &verified,
+                &tier,
+                paths.route(),
+                boundary.as_ref(),
+                &mut budget,
+            )
+            .unwrap_err()
+        );
+        assert!(
+            error.contains("runtime hook")
+                && error.contains("this file is the project config")
+                && error.contains("must be different files"),
             "{error}"
         );
     }

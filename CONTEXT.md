@@ -122,13 +122,19 @@ _Avoid_: "include", "import".
 
 ### Source pin store
 
-The content-approval store (`pins.json`, `pins.lock`, and snapshots) inside a project config store recording approved SHA-256 digests for `trust = false` config sources and project **Dockerfile pins**. Distinct from the OCI **image pin** store.
+The content-approval store (`pins.json`, `pins.lock`, and snapshots, schema v3) inside a project config store recording approved SHA-256 digests for `trust = false` config sources, project **Dockerfile pins**, and **runtime hook** pins. Runtime-hook records follow the same snapshot-retention model as other pins. Distinct from the OCI **image pin** store.
 
 ### Dockerfile pin
 
 Content approval of the exact bytes of a project config's `dockerfile`, stored in the source pin store under alias `:dockerfile`. Does not cover build context or `FROM` images.
 
 _Avoid_: "image approval" (which applies to OCI digests).
+
+### Runtime hook
+
+The fixed `<project>/.agent-vm.runtime.sh` project hook, inert unless the host-managed project config sets root `runtime_hook = true`. Its exact bytes require content approval in the source pin store under alias `:runtime-hook` (`PinPurpose::RuntimeHook`); records retain the reviewed snapshot, and the guest executes the approved bytes from a private temp file rather than the mutable repository path.
+
+_Avoid_: calling it a "source" or treating its approval as covering sibling repository files.
 
 ### Tool reference scope
 

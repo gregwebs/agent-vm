@@ -281,3 +281,56 @@ fn an_approved_inert_source_with_malformed_values_loads_and_renders_its_pin() {
         "{stdout}"
     );
 }
+
+/// #804 AC1/AC2 at the real binary boundary: an un-opted-in hook is inert and
+/// the launch path emits one ignore warning; an opted-in unapproved hook fails
+/// before the runtime is ever asked to launch.
+#[test]
+fn ignored_runtime_hook_warns_once_and_unapproved_hook_refuses_before_the_runtime() {
+    let h = Harness::new();
+    h.write_project("sources = []\n[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n");
+    let hook = h.project_root.join(".agent-vm.runtime.sh");
+    write(&hook, "export HOOK_V=ignored\n");
+    let out = h.run(&["--image", "127.0.0.1:1/x:1", "lint"]);
+    let stderr = stderr_of(&out);
+    assert_eq!(
+        stderr.matches("ignoring project runtime hook").count(),
+        1,
+        "one launch ignore warning: {stderr}"
+    );
+    assert!(!stderr.contains("not approved"), "{stderr}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("HOOK_V=ignored"),
+        "the ignored hook text never reaches output"
+    );
+
+    let h = Harness::new();
+    h.write_project(
+        "runtime_hook = true\nsources = []\n[[tools]]\nname = \"lint\"\ncommand = \"/bin/true\"\n",
+    );
+    let hook = h.project_root.join(".agent-vm.runtime.sh");
+    write(&hook, "export HOOK_V=unapproved\n");
+    let out = h.run(&["lint"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("the project runtime hook is not approved"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("project runtime hook :runtime-hook"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&source_pins::sha256_hex(b"export HOOK_V=unapproved\n")),
+        "{stderr}"
+    );
+    let log = h.fake_msb.with_file_name("msb-invocations.log");
+    let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        invocations
+            .lines()
+            .all(|line| line == "--version" || line.is_empty()),
+        "an unapproved hook must not reach a runtime launch: {invocations}"
+    );
+}

@@ -19,8 +19,8 @@ All `agent-vm config` subcommands run offline without `msb` or a VM, and work ev
 | Command | Purpose |
 |---|---|
 | `agent-vm config show` | Print the effective configuration, sources, image, mounts, and egress |
-| `agent-vm config diff [SOURCE...]` | Print unapproved changes in pinned sources or `:dockerfile` (exit `0` unchanged, `1` changed, `2` error) |
-| `agent-vm config approve` | Interactively review and approve pending sources or `:dockerfile` |
+| `agent-vm config diff [SOURCE...]` | Print unapproved changes in pinned sources, `:dockerfile`, or `:runtime-hook` (exit `0` unchanged, `1` changed, `2` error) |
+| `agent-vm config approve` | Interactively review and approve pending sources, `:dockerfile`, or `:runtime-hook` |
 | `agent-vm config approve --expect SOURCE=sha256:HEX ...` | Non-interactively approve exact digests printed by `config diff` (every declared pinned file must be named once) |
 | `agent-vm config edit` | Edit this project's `config.toml` in `$VISUAL`, `$EDITOR`, or `vi`, validate, save, and review pending pins |
 | `agent-vm config rm` | Delete this project's `config.toml` and revoke its content pins (leaves image approvals, `allowances.json`, and `github-repos.json` intact) |
@@ -71,6 +71,16 @@ allow = false
 2. Run `agent-vm config edit` in the project directory and add a `[[sources]]` entry with `name = "repo"`, `path = "./config/agent-vm.toml"`, `trust = false`, `allow = false`.
 3. Approve the review prompt (or run `agent-vm config approve`).
 4. Run `agent-vm doctor` to confirm the verbs are available.
+
+## Project runtime hook (`runtime_hook`)
+
+The fixed repository file `<project>/.agent-vm.runtime.sh` is ignored unless the host-managed project config opts in with a root `runtime_hook = true` (default `false`). User configs, trusted/untrusted sources, built-in defaults, and inside-table placements refuse the key. Adding `runtime_hook` to the top-level fields also reserves it as a mount/egress set name.
+
+- **Fixed path and read rules.** The hook is read through the confined untrusted route walker with the final symlink refused, bounded to 16 KiB (charged to the shared source-byte budget), valid UTF-8, no NUL byte, and never the same inode as the project config. When enabled, a lexical collision with any declared `[[sources]]` path or the project `dockerfile` is a config error.
+- **Content pin `:runtime-hook`.** The exact bytes are approved per project in the source pin store under the purpose-qualified `:runtime-hook` alias; approvals never share with a same-path `[[sources]]` entry or `:dockerfile`. Review/approve uses the same UX as other pins: `agent-vm config diff :runtime-hook`, `agent-vm config approve`, `--expect :runtime-hook=sha256:HEX`, and the interactive foreground launch gate. `--expect` must name every present declared pinned file, including `:runtime-hook` when enabled and present. An enabled-but-absent file is not pinned or declared; naming `:runtime-hook` explicitly reports that the enabled file is absent.
+- **Reviewed snapshots.** Like sources and the Dockerfile, runtime-hook approvals store the exact approved bytes in a pin snapshot for review, and changed hooks review against that baseline. Review prints the exact hook text on the terminal; do not put secrets in `.agent-vm.runtime.sh`.
+- **Guest execution.** Approved bytes travel to the guest bootstrap and are written to a private `/tmp/.agent-vm-runtime-hook.<pid>` file (`umask 077`, noclobber, pre-existing/non-regular/unowned temp path refused before sourcing), sourced from the project directory, and removed afterward through a pre-captured `rm` path with an `EXIT` trap covering hook `exit`/early shell exit (bash 5 keeps pre-#804 `set -e`-in-`cd && .` behavior). Exports, `cd`, and `PATH` persist; a non-zero hook status aborts with `.agent-vm.runtime.sh failed (exit $RC)`. Because the repository path is never sourced, `BASH_SOURCE[0]` and source-line diagnostics name the temp file, and sibling repository files are not pinned. With opt-in absent/false, the bootstrap contains no hook block and the hook never runs.
+- **Pin store schema v3.** New writes are schema v3; v1/v2 manifests remain readable (v2 cannot contain `runtime_hook` records). Older binaries report v3 as a newer store and refuse to read, replace, or remove it. `config rm` resets all pin records, including runtime-hook approvals and their snapshots.
 
 ## Verb resolution, merge order, and file-local references
 

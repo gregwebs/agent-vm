@@ -260,6 +260,7 @@ async fn prepare_with_user_network(
                 args,
                 project: &env.project,
                 stdin_is_terminal: false,
+                runtime_hook: None,
             },
             &mut notices,
         )

@@ -371,7 +371,7 @@ fn rm_refuses_an_oversized_pin_manifest_that_names_a_newer_version() {
     // `"v"` is not the leading key, so only the pin store's 64-byte window probe
     // finds it: this is the manifest the strict probe would call damage and the
     // removal would then delete (#863 C9, B14).
-    let mut manifest = String::from("{\"x\":0,\"v\":3,");
+    let mut manifest = String::from("{\"x\":0,\"v\":4,");
     manifest.push_str(&" ".repeat(MAX_PIN_STORE_BYTES + 1 - manifest.len()));
     let pins = h.store_dir().join("pins.json");
     write(&pins, manifest.as_bytes());
@@ -384,7 +384,7 @@ fn rm_refuses_an_oversized_pin_manifest_that_names_a_newer_version() {
     let stderr = stderr_of(&out);
     assert_ne!(out.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("written by a newer agent-vm (version 3)"),
+        stderr.contains("written by a newer agent-vm (version 4)"),
         "{stderr}"
     );
     assert!(stderr.contains("nothing was removed"), "{stderr}");
@@ -3125,4 +3125,223 @@ fn a_config_edit_usage_error_exits_two_and_touches_nothing() {
         "and no scratch directory is created"
     );
     assert!(!h.project_config().exists());
+}
+
+// ---- #804: runtime hook opt-in and exact-byte approval on the CLI ----
+
+#[test]
+fn runtime_hook_cli_diff_approve_and_explicit_absent_errors() {
+    let h = Harness::new();
+    let hook = h.project_root.join(".agent-vm.runtime.sh");
+    let body = b"export HOOK_V=cli\n";
+    write(&hook, body);
+    let digest = source_pins::sha256_hex(body);
+
+    // Naming the alias without opt-in has its own explicit error.
+    h.write_project(b"sources = []\n");
+    let out = h.run(&["config", "diff", ":runtime-hook"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("does not set runtime_hook = true"),
+        "{}",
+        stderr_of(&out)
+    );
+
+    let approve_off = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!(":runtime-hook=sha256:{}", "0".repeat(64)),
+    ]);
+    assert_eq!(
+        approve_off.status.code(),
+        Some(1),
+        "{}",
+        stderr_of(&approve_off)
+    );
+    assert!(
+        stderr_of(&approve_off).contains("does not set runtime_hook = true"),
+        "{}",
+        stderr_of(&approve_off)
+    );
+
+    // Opt in: diff shows the exact hook text and its declared alias.
+    h.write_project(b"runtime_hook = true\nsources = []\n");
+    let out = h.run(&["config", "diff", ":runtime-hook"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let stdout = stdout_of(&out);
+    assert!(
+        stdout.contains("==> declared: project runtime hook :runtime-hook, scope checkout\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("+export HOOK_V=cli\n"), "{stdout}");
+    assert!(
+        stderr_of(&out).contains(":runtime-hook"),
+        "{}",
+        stderr_of(&out)
+    );
+
+    // A wrong digest refuses with the generic pinned-file mismatch wording.
+    let wrong = "0".repeat(64);
+    let out = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!(":runtime-hook=sha256:{wrong}"),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains(":runtime-hook") && stderr_of(&out).contains("on disk, not"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(source_pins::manifest_bytes(&h.store_dir()).is_none());
+
+    // Exact approval records a v3 runtime_hook record and a reviewed snapshot.
+    let out = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!(":runtime-hook=sha256:{digest}"),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("==> approved :runtime-hook"),
+        "{}",
+        stderr_of(&out)
+    );
+    let manifest =
+        String::from_utf8(source_pins::manifest_bytes(&h.store_dir()).expect("manifest")).unwrap();
+    assert!(manifest.starts_with(r#"{"v":3,"#), "{manifest}");
+    assert!(
+        manifest.contains(r#""purpose":"runtime_hook""#),
+        "{manifest}"
+    );
+    assert!(manifest.contains(&digest), "{manifest}");
+    assert!(
+        source_pins::entries(&h.store_dir())
+            .iter()
+            .any(|entry| entry.starts_with("pin-")),
+        "a runtime hook approval stores a reviewed snapshot: {:?}",
+        source_pins::entries(&h.store_dir())
+    );
+    let clean = h.run(&["config", "diff", ":runtime-hook"]);
+    assert_eq!(clean.status.code(), Some(0), "{}", stderr_of(&clean));
+    assert!(clean.stdout.is_empty(), "{}", stdout_of(&clean));
+
+    // Enabled but absent: unqualified diff succeeds, naming it errors clearly.
+    let absent = Harness::new();
+    absent.write_project(b"runtime_hook = true\nsources = []\n");
+    let all = absent.run(&["config", "diff"]);
+    assert_eq!(all.status.code(), Some(0), "{}", stderr_of(&all));
+    let out = absent.run(&["config", "diff", ":runtime-hook"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("runtime_hook = true") && stderr_of(&out).contains("is absent"),
+        "{}",
+        stderr_of(&out)
+    );
+    let approve_absent = absent.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!(":runtime-hook=sha256:{}", "0".repeat(64)),
+    ]);
+    assert_ne!(approve_absent.status.code(), Some(0));
+    assert!(
+        stderr_of(&approve_absent).contains("is absent"),
+        "{}",
+        stderr_of(&approve_absent)
+    );
+}
+
+#[test]
+fn runtime_hook_expect_requires_the_present_hook_and_every_source() {
+    let h = Harness::new();
+    let source = h.project_root.join("repo.toml");
+    write(&source, b"# repo\n");
+    let hook = h.project_root.join(".agent-vm.runtime.sh");
+    let hook_body = b"export HOOK_V=batch\n";
+    write(&hook, hook_body);
+    h.write_project(
+        b"runtime_hook = true\n\
+          [[sources]]\nname = \"repo\"\npath = \"./repo.toml\"\n",
+    );
+    let repo_digest = source_pins::sha256_hex(b"# repo\n");
+    let hook_digest = source_pins::sha256_hex(hook_body);
+
+    let partial = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!("repo=sha256:{repo_digest}"),
+    ]);
+    assert_eq!(partial.status.code(), Some(1), "{}", stderr_of(&partial));
+    assert!(
+        stderr_of(&partial).contains(":runtime-hook")
+            && stderr_of(&partial).contains("not named by --expect"),
+        "{}",
+        stderr_of(&partial)
+    );
+    assert!(source_pins::manifest_bytes(&h.store_dir()).is_none());
+
+    let complete = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!("repo=sha256:{repo_digest}"),
+        "--expect",
+        &format!(":runtime-hook=sha256:{hook_digest}"),
+    ]);
+    assert_eq!(complete.status.code(), Some(0), "{}", stderr_of(&complete));
+    let clean = h.run(&["config", "diff"]);
+    assert_eq!(clean.status.code(), Some(0), "{}", stderr_of(&clean));
+}
+
+#[test]
+fn runtime_hook_config_approve_activates_an_already_approved_inactive_hook() {
+    let h = Harness::new();
+    let hook = h.project_root.join(".agent-vm.runtime.sh");
+    h.write_project(b"runtime_hook = true\nsources = []\n");
+    let one = b"export HOOK_V=one\n";
+    let two = b"export HOOK_V=two\n";
+    let one_digest = source_pins::sha256_hex(one);
+    let two_digest = source_pins::sha256_hex(two);
+
+    write(&hook, one);
+    let out = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!(":runtime-hook=sha256:{one_digest}"),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+
+    write(&hook, two);
+    let out = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!(":runtime-hook=sha256:{two_digest}"),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+
+    // Rewinding to the old approved digest leaves it approved but inactive;
+    // approving it again activates it on the source rule.
+    write(&hook, one);
+    let out = h.run(&[
+        "config",
+        "approve",
+        "--expect",
+        &format!(":runtime-hook=sha256:{one_digest}"),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let manifest =
+        String::from_utf8(source_pins::manifest_bytes(&h.store_dir()).expect("manifest")).unwrap();
+    assert!(manifest.contains(&one_digest), "{manifest}");
+    assert!(manifest.contains(&two_digest), "{manifest}");
+    assert!(
+        manifest.contains(&format!(r#""active":"{one_digest}""#)),
+        "the rewound hook digest is active again: {manifest}"
+    );
 }

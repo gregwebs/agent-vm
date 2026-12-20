@@ -1236,4 +1236,101 @@ mod tests {
             Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { .. })
         ));
     }
+    fn hook_world() -> World {
+        let world = World::new();
+        world.write_user_config("[[tools]]\nname = \"other\"\ncommand = \"true\"\n");
+        world.write_project_config(
+            "runtime_hook = true\n\
+             [[tools]]\nname = \"lint\"\ncommand = \"true\"\n",
+        );
+        std::fs::write(
+            world.checkout.join(".agent-vm.runtime.sh"),
+            "export HOOK_V=approved\n",
+        )
+        .unwrap();
+        world
+    }
+
+    #[test]
+    fn pending_runtime_hook_prompts_for_bare_and_qualified_verbs_once() {
+        for tokens in [vec!["agent-vm", "lint"], vec!["agent-vm", "home:other"]] {
+            let world = hook_world();
+            let _env = env_guard(&world.home);
+            let counters = Counters::new();
+            let terminal = launch_terminal(&counters, &[Answer::Approve]);
+            let resolved =
+                assert_resolved(resolve_real(&world, &tokens, &counters, Some(terminal)).unwrap());
+            assert_eq!(counters.loads.get(), 2, "{tokens:?}: initial + reload");
+            assert_eq!(counters.detects.get(), 1, "{tokens:?}");
+            assert_eq!(counters.reads.get(), 1, "{tokens:?}");
+            let Dispatch::AsyncRuntime(AsyncRuntimeDispatch::Launch { report, .. }) =
+                resolved.dispatch()
+            else {
+                panic!("{tokens:?} must dispatch as a launch");
+            };
+            let hook = report
+                .runtime_hook()
+                .expect("the approved hook is on the report");
+            assert_eq!(hook.script().as_str(), "export HOOK_V=approved\n");
+            assert!(hook.pin().active());
+            assert!(crate::pins_cmd::ActiveUpdates::of(report).is_none());
+            let store = world.project_config_path().parent().unwrap().to_path_buf();
+            let names: Vec<String> = std::fs::read_dir(store)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names.iter().any(|name| name.starts_with("pin-")),
+                "{tokens:?}: approval stores a reviewed snapshot: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_runtime_hook_decline_eof_and_no_terminal_fail_closed() {
+        for tokens in [vec!["agent-vm", "lint"], vec!["agent-vm", "home:other"]] {
+            for (case, terminal) in [
+                ("decline", Some(vec![Answer::Decline])),
+                ("eof", Some(Vec::new())),
+                ("no-terminal", None),
+            ] {
+                let world = hook_world();
+                let _env = env_guard(&world.home);
+                let counters = Counters::new();
+                let terminal = terminal.map(|answers| ScriptedTerminal {
+                    counters: Rc::clone(&counters),
+                    answers: Rc::new(RefCell::new(answers.into_iter().collect())),
+                    enabled: true,
+                });
+                let error = expect_err(resolve_real(&world, &tokens, &counters, terminal));
+                let text = format!("{error:#}");
+                match case {
+                    "decline" => assert!(
+                        text.contains("the pinned source change was not approved"),
+                        "{tokens:?} {case}: {text}"
+                    ),
+                    "eof" => assert!(
+                        text.contains("no answer was read (end of input)"),
+                        "{tokens:?} {case}: {text}"
+                    ),
+                    _ => assert!(
+                        text.contains("project runtime hook :runtime-hook"),
+                        "{tokens:?} {case}: {text}"
+                    ),
+                }
+                assert_eq!(counters.loads.get(), 1, "{tokens:?} {case}");
+                assert_eq!(counters.detects.get(), 1, "{tokens:?} {case}");
+                assert_eq!(
+                    counters.reads.get(),
+                    usize::from(case != "no-terminal"),
+                    "{tokens:?} {case}"
+                );
+                let store = world.project_config_path().parent().unwrap().to_path_buf();
+                assert!(
+                    !store.join(crate::config_pins::PINS_FILE).exists(),
+                    "{tokens:?} {case}: no pin manifest is created"
+                );
+            }
+        }
+    }
 }

@@ -19,7 +19,7 @@ Run `agent-vm help run` for runner help (`agent-vm run --help` tries to execute 
 
 ## What applies
 
-- **Retained:** Image selection, project working directory, guest user (`--root` or host UID), mounts, persistent `$HOME`/state, default-deny egress, GitHub policy, image capabilities, and `.agent-vm.runtime.sh` (which runs before `PATH` lookup).
+- **Retained:** Image selection, project working directory, guest user (`--root` or host UID), mounts, persistent `$HOME`/state, default-deny egress, GitHub policy, image capabilities, and — only when the project config opts in (`runtime_hook = true`) and its exact bytes are approved — the `.agent-vm.runtime.sh` hook (sourced from a private guest temp file before `PATH` lookup).
 - **Not inherited:** No catalog tool entry is selected (not even `shell`), so no tool `args`, `env`, `credentials`, `network_requests`, or `persist` links apply unless explicitly authored in `default_tools`.
 
 ## Exit statuses
@@ -56,6 +56,6 @@ agent-vm -T run build.sh > out.log
 printf hello | agent-vm run cat
 ```
 
-- **Exclusive stdin:** In streaming mode, guest setup and `.agent-vm.runtime.sh` receive `/dev/null` so the program owns host stdin and EOF exclusively.
+- **Exclusive stdin:** In streaming mode, guest setup and an approved `.agent-vm.runtime.sh` receive `/dev/null` so the program owns host stdin and EOF exclusively. The hook is sourced from a guest temp file, so `BASH_SOURCE[0]` names `/tmp/.agent-vm-runtime-hook.<pid>`.
 - **No detach mode:** `Ctrl-]` passes through to the guest as normal input; the session ends when the guest exits.
 - **Strict output:** Unwritable stdout/stderr returns status `125` rather than reporting false success.

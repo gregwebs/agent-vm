@@ -768,3 +768,41 @@ fn a_refusal_never_carries_any_part_of_the_diff() {
     assert_eq!(error.cap, Cap::LineChars);
     assert!(render(&empty_state(), &over).is_err());
 }
+
+// ---- #804: a runtime hook review names the hook and its capability gap ----
+
+#[test]
+fn a_runtime_hook_review_names_its_subject_and_capability_warning() {
+    let mut pending = PendingSource::for_tests(key(), b"export HOOK_V=1\n".to_vec());
+    pending.subject = PinSubject::RuntimeHook;
+    pending.key = crate::config_pins::PinRecordKey::runtime_hook(key());
+    let state = empty_state();
+    let review = PendingReview::of(&pending, &state);
+    let transcript = render_review(std::slice::from_ref(&review)).expect("within every cap");
+    assert!(
+        transcript.starts_with("==> runtime hook /w/app/conf/agent-vm.toml: never approved\n"),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains("==> declared: project runtime hook :runtime-hook, scope checkout\n"),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains(
+            "==> approving lets every launch in this project source these exact hook bytes"
+        ),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains("the approved bytes are stored in the pin snapshot"),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains("BASH_SOURCE and source diagnostics name the temporary file"),
+        "{transcript}"
+    );
+    assert!(
+        !transcript.contains("approving lets every launch in this project build and boot"),
+        "{transcript}"
+    );
+}

@@ -71,8 +71,8 @@ Running bare `agent-vm` prints help and exits.
 | `access unignore <DEST> [--session ID] [--project\|--session-only]` | Remove a session ignore mark and/or project ignore record |
 | `access revoke <DEST> [--project] [--session-only] [--session ID]` | Revoke an allowance |
 | `config show` | Print effective configuration for this project (offline) |
-| `config diff [SOURCE...]` | Show unapproved changes in pinned sources or `:dockerfile` (offline) |
-| `config approve [--expect SOURCE=sha256:HEX]` | Review and approve pinned sources or `:dockerfile` |
+| `config diff [SOURCE...]` | Show unapproved changes in pinned sources, `:dockerfile`, or `:runtime-hook` (offline) |
+| `config approve [--expect SOURCE=sha256:HEX]` | Review and approve pinned sources, `:dockerfile`, or `:runtime-hook` |
 | `config edit` | Edit this project's config in `$VISUAL`, `$EDITOR`, or `vi` |
 | `config rm` | Remove this project's config and revoke its content pins |
 | `config repos [show \| approve [--expect OWNER/REPO] \| decline --expect OWNER/REPO \| revoke [OWNER/REPO]... [--all]]` | Inspect, approve, decline, or revoke host GitHub repository decisions |
@@ -203,6 +203,7 @@ Top-level keys must appear before the first `[table]` or `[[array]]` header.
 |---|---|---|---|
 | `image` | any | string | Boot OCI image reference. In project config, `ALIAS:image` selects a source's `image` |
 | `dockerfile` | project only | string | Path to a Dockerfile to build and boot instead of pulling an OCI image. Cannot combine with `image` |
+| `runtime_hook` | project only | bool | Opt in to sourcing and content-pinning the fixed `<project>/.agent-vm.runtime.sh` hook. Defaults to `false`; other tiers refuse the key |
 | `default_tools` | any | array of strings | Tools provisioned automatically by bare `shell` (and by direct commands when explicitly authored) |
 | `use_tools` | project only | array of strings | Disambiguates which source answers a bare `default_tools` name (for example `repo:pi`) |
 | `use_mounts` | project only | array of strings | Disambiguates which source answers a bare `set:NAME` mount reference |
@@ -273,6 +274,7 @@ corp = ["10.20.0.0/16", "registry.corp.example", "tcp://10.20.0.5:8443"]
 ```toml
 image = "ghcr.io/gregwebs/agent-vm-standard:v0.1.3"
 # dockerfile = "docker/Dockerfile"   # project config only; mutually exclusive with `image`
+# runtime_hook = true                 # project config only; opt in to `.agent-vm.runtime.sh`
 default_tools = ["mytool"]
 # mounts = ["~/reference:ro", "set:agent"]
 
@@ -517,7 +519,7 @@ Boolean switches parse ASCII case-insensitive values listed in their row. Variab
 
 ## Project hook, clipboard, and extras
 
-- **Project hook (`.agent-vm.runtime.sh`):** If executable in the project root, `agent-vm` sources it inside the guest before running the tool or direct command. A non-zero exit aborts the launch.
+- **Project hook (`.agent-vm.runtime.sh`):** Ignored by default (a launch prints a one-line warning when it exists). Opt in with root `runtime_hook = true` in the host-managed project config, then review and approve exact bytes with `agent-vm config diff :runtime-hook` / `agent-vm config approve` (or `--expect :runtime-hook=sha256:HEX`). See [Project runtime hook](docs/operations/configuration.md#project-runtime-hook-runtime_hook) for pinning, guest execution, and `BASH_SOURCE` details.
 - **Clipboard:** `agent-vm clipboard put [VALUE]` and `agent-vm clipboard get` read/write `<state>/clipboard.txt` (mounted at `/agent-vm-state/clipboard.txt`). Pass `-s` or `--sys` to sync with the host clipboard.
 - **Token usage (`bin/agent-vm-ccusage`):** Unions host `~/.claude` history with all per-project sandbox session directories and forwards arguments to `npx -y ccusage@latest`.
 - **Chrome DevTools MCP:** Automatically configured when the boot image provides Chromium and the Chrome DevTools marker/wrapper. Set `AGENT_VM_NO_CHROME_MCP=1` to disable.
