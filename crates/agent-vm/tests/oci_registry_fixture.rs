@@ -24,6 +24,14 @@ use oci_registry::Server;
 const BLOB_PATH: &str = "/v2/fixture/blobs/sha256:aaaa";
 const BLOB_DIGEST: &str = "sha256:aaaa";
 
+/// Client-side waits must outlast the fixture's longest server-side wait
+/// (`FIRST_LINE_TIMEOUT`) and tolerate host scheduling stalls. Nextest runs
+/// each test in its own process, so starting many test processes at once can
+/// deschedule a thread for seconds; a shorter client timeout turns that stall
+/// into a spurious failure instead of the fixture's real behaviour.
+const CLIENT_TIMEOUT: Duration =
+    Duration::from_secs(oci_registry::FIRST_LINE_TIMEOUT.as_secs() * 2);
+
 fn patterned(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index % 251) as u8).collect()
 }
@@ -78,9 +86,7 @@ fn request(raw: &str, server: &Server) -> RawResponse {
     let started = std::time::Instant::now();
     let mut stream = TcpStream::connect(&server.host).expect("connect fixture registry");
     let local = stream.local_addr().ok();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(CLIENT_TIMEOUT)).unwrap();
     let connected = started.elapsed();
     stream.write_all(raw.as_bytes()).unwrap();
     let written = started.elapsed();
@@ -136,9 +142,7 @@ fn get(server: &Server, path: &str, range: Option<&str>) -> RawResponse {
 /// released and read by the caller.
 fn open_get(host: &str, path: &str, range: Option<&str>) -> TcpStream {
     let mut stream = TcpStream::connect(host).expect("connect fixture registry");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(CLIENT_TIMEOUT)).unwrap();
     let mut raw = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n");
     if let Some(range) = range {
         raw.push_str(&format!("Range: {range}\r\n"));
@@ -253,7 +257,7 @@ fn range_against_stalling_path_still_signals_and_releases() {
     let host = server.host.clone();
     let mut stream = open_get(&host, BLOB_PATH, Some("bytes=1024-"));
     ready
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(CLIENT_TIMEOUT)
         .expect("handshake for a partial (206) request");
     // A stall holds the connection open mid-body: the head and the first half
     // of the body are readable, but the next byte is not, so a short read must
@@ -277,9 +281,7 @@ fn range_against_stalling_path_still_signals_and_releases() {
         "stall must hold the connection open, got {held:?}"
     );
     // Restore the timeout so the post-release drain cannot hang.
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(CLIENT_TIMEOUT)).unwrap();
     server.release_blob();
     stream.read_to_end(&mut bytes).unwrap();
     let response = split_response(&bytes);
@@ -305,14 +307,12 @@ fn restall_after_release_serves_the_next_request() {
     let host = server.host.clone();
     let ready = server.stall_blob(BLOB_PATH);
     let mut first = open_get(&host, BLOB_PATH, None);
-    ready
-        .recv_timeout(Duration::from_secs(10))
-        .expect("first handshake");
+    ready.recv_timeout(CLIENT_TIMEOUT).expect("first handshake");
     server.release_blob();
     let ready = server.stall_blob(BLOB_PATH);
     let mut second = open_get(&host, BLOB_PATH, None);
     ready
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(CLIENT_TIMEOUT)
         .expect("handshake after release-then-re-arm");
     server.release_blob();
     let mut drain = Vec::new();
@@ -420,6 +420,31 @@ fn write_executable_is_executable_and_leaves_no_temporary() {
     assert_eq!(output.stdout, b"fixture-shim\n");
 }
 
+/// A client can connect and then wait longer than the idle bound before
+/// sending its request line. Under nextest's process-per-test model, starting
+/// many test processes at once can stall a thread for seconds after the
+/// kernel's handshake completed. Giving the first request line only the idle
+/// bound closed the accepted socket before the request arrived, which surfaced
+/// as an empty response, a reset, or a missing handshake. Headers and later
+/// reads stay on the idle bound, so this proves only the first line gets the
+/// longer grace period.
+#[test]
+fn first_request_line_may_arrive_after_the_idle_timeout() {
+    let blob = patterned(2048);
+    let server = server_with_blob(&blob);
+    let mut stream = TcpStream::connect(&server.host).expect("connect fixture registry");
+    stream.set_read_timeout(Some(CLIENT_TIMEOUT)).unwrap();
+    std::thread::sleep(oci_registry::IDLE_TIMEOUT + Duration::from_secs(1));
+    let raw = format!("GET {BLOB_PATH} HTTP/1.1\r\nHost: {}\r\n\r\n", server.host);
+    stream.write_all(raw.as_bytes()).unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).unwrap();
+    let response = split_response(&bytes);
+    assert_eq!(response.status(), "HTTP/1.1 200 OK");
+    assert_eq!(response.body.as_slice(), blob.as_slice());
+    assert_eq!(server.take_errors(), Vec::<String>::new());
+}
+
 /// Teardown accounting: a connection handler is joined by the accept worker
 /// before `Drop` reads the recorded-error oracle. Without the join, `Drop`
 /// returns while a handler is still parked in its 10s stream read, so a late
@@ -434,9 +459,7 @@ fn drop_joins_an_inflight_connection_handler_before_reading_errors() {
     let server = server_with_blob(&blob);
     let host = server.host.clone();
     let mut parked = TcpStream::connect(&host).expect("connect the fixture");
-    parked
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    parked.set_read_timeout(Some(CLIENT_TIMEOUT)).unwrap();
     parked
         .write_all(b"GET /v2/fixture/blobs/sha256:aaaa HTTP/1.1\r\nHost: fixture\r\n")
         .unwrap();
@@ -455,7 +478,7 @@ fn drop_joins_an_inflight_connection_handler_before_reading_errors() {
         "Drop returned after {elapsed:?}: it did not join the parked handler"
     );
     assert!(
-        elapsed < Duration::from_secs(30),
+        elapsed < CLIENT_TIMEOUT,
         "Drop exceeded the bounded stream timeouts: {elapsed:?}"
     );
 }
