@@ -5,8 +5,9 @@ Research date: 2026-09-23. Research only; no credential stores, actual user conf
 ## Subsequent design decision
 
 The completed interview is recorded in the
-[credential shielding specification](../specs/credential-shielding.md), which
-supersedes recommendations and the original design brief below. In particular,
+[credentials documentation](../operations/credentials.md) and
+[ADR-0025](../adr/0025-yaml-credential-shielding.md), which
+supersede recommendations and the original design brief below. In particular,
 block-level Docker v2 credential reuse is accepted, query injection is dropped,
 `required` defaults to false, keychain lookup is implicit by service name, and
 `source: env` selects the host variable named by `apiKey.name`. The earlier

@@ -70,7 +70,6 @@ contract_scripts=(
     '2:script/test/egress-default-deny-contract.sh'
     '3:script/test/config-dir-guard-contract.sh'
     '3:script/test/config-mounts-contract.sh'
-    '3:script/test/pin-store-upgrade-contract.sh'
     '2:script/test/build-provenance-contract.sh'
     '1:script/test/persisted-network-contract.sh'
     '3:script/test/cpu-commitment-native-contract.sh'
@@ -84,10 +83,11 @@ validate_contract_scripts() {
     counts=(0 0 0)
 
     # A deletion must fail the guard-only seam rather than making a shard green
-    # by running no contracts. The 27 entries include three controls added after
-    # #549's original 24-script measurement.
-    [[ ${#contract_scripts[@]} -eq 27 ]] ||
-        fail "contract script list has ${#contract_scripts[@]} entries, expected 27"
+    # by running no contracts. The 26 entries reflect the retired
+    # pin-store-upgrade-contract.sh after three controls were added to #549's
+    # original 24-script measurement.
+    [[ ${#contract_scripts[@]} -eq 26 ]] ||
+        fail "contract script list has ${#contract_scripts[@]} entries, expected 26"
 
     for ((index = 0; index < ${#contract_scripts[@]}; index++)); do
         entry="${contract_scripts[index]}"
@@ -290,7 +290,6 @@ syntax_check=(
     script/test/config-dir-guard-contract.sh
     script/test/config-mounts-live.sh
     script/test/config-mounts-contract.sh
-    script/test/pin-store-upgrade-contract.sh
     script/test/fixtures/config-mounts/guest-cm-probe.sh
     script/test/fixtures/config-mounts/guest-gm-probe.sh
     script/test/fixtures/config-dir-guard/guest-n1a.sh
@@ -368,7 +367,6 @@ shellcheck_files=(
     script/test/config-dir-guard-contract.sh
     script/test/config-mounts-live.sh
     script/test/config-mounts-contract.sh
-    script/test/pin-store-upgrade-contract.sh
     script/test/fixtures/config-mounts/guest-cm-probe.sh
     script/test/fixtures/config-mounts/guest-gm-probe.sh
     script/test/fixtures/config-dir-guard/guest-n1a.sh

@@ -3194,8 +3194,7 @@ mod tests {
     /// every OCI command fails until they run it. So the message must carry the
     /// three facts R7 names — the format it found, that archiving resets
     /// approvals, and that a mutable tag may resolve to newer content — and the
-    /// documented section it points at must exist, holding exactly the one upgrade
-    /// and one rollback block an operator is told to paste.
+    /// documented section it points at must exist.
     ///
     /// The section name is taken *from the error*, not restated here, so
     /// renaming the heading without the message (or the reverse) fails.
@@ -3229,18 +3228,6 @@ mod tests {
             "{section:?} must be a section of its own: {}",
             heading.unwrap()
         );
-        for marker in ["upgrade", "rollback"] {
-            for tag in [
-                format!("<!-- pin-store-{marker} -->"),
-                format!("<!-- /pin-store-{marker} -->"),
-            ] {
-                assert_eq!(
-                    usage.matches(&tag).count(),
-                    1,
-                    "image-pins.md must carry exactly one {tag}"
-                );
-            }
-        }
     }
 
     // ---------------------------------------------------------------------

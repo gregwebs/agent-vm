@@ -4,8 +4,7 @@
 //! namespace, the inventory and the ordering invariants; this module owns what
 //! the user types, what they see, and — the part that needs the most care —
 //! what is *refused* so a mistaken value is never stored and never reaches this
-//! process's own output (`docs/specs/credential-shielding.md` §"Secret-value
-//! CLI", AC 10).
+//! process's own output (see `docs/operations/credentials.md` and ADR-0024).
 //!
 //! # Two refusal layers, because declared arguments are not enough
 //!

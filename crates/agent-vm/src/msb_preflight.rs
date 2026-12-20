@@ -57,8 +57,7 @@
 //! contention) instead of the opaque sea-orm "Migration file ... is
 //! missing" error this module exists to preempt for the **ahead** case —
 //! so this preflight is the first named stop on the boot path, not the
-//! only one. See `docs/adr/0008-migrate-0.5.7-state-to-v0.6.15.md` for the
-//! full four-state matrix and which layer owns each.
+//! only one.
 
 use std::path::{Path, PathBuf};
 
