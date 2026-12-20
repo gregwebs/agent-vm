@@ -350,6 +350,7 @@ fn wait_for(stop: &AtomicBool, duration: Duration) {
 #[derive(Default)]
 pub struct PeerLog {
     errors: Mutex<Vec<String>>,
+    state: Mutex<&'static str>,
     connections: AtomicUsize,
     datagrams: AtomicUsize,
     empty_datagrams: AtomicUsize,
@@ -362,6 +363,10 @@ impl PeerLog {
             .lock()
             .expect("the peer log")
             .push(message.into());
+    }
+
+    fn state(&self, state: &'static str) {
+        *self.state.lock().expect("the peer log") = state;
     }
 
     pub fn connections(&self) -> usize {
@@ -378,6 +383,18 @@ impl PeerLog {
 
     fn errors(&self) -> Vec<String> {
         self.errors.lock().expect("the peer log").clone()
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "state={} connections={} datagrams={} empty_datagrams={} peers={:?} errors={:?}",
+            *self.state.lock().expect("the peer log"),
+            self.connections(),
+            self.datagrams.load(Ordering::SeqCst),
+            self.empty_datagrams(),
+            self.peers(),
+            self.errors()
+        )
     }
 }
 
@@ -417,15 +434,20 @@ impl TcpPeer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         sink.connections.fetch_add(1, Ordering::SeqCst);
+                        sink.state("accepted");
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(CONNECTION_BOUND));
                         let _ = stream.set_write_timeout(Some(CONNECTION_BOUND));
                         worker(&mut stream, &flag, &sink);
+                        sink.state("handler returned");
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    Err(error) => {
+                        sink.error(format!("tcp accept: {error}"));
+                        break;
+                    }
                 }
             }
         });
@@ -437,17 +459,28 @@ impl TcpPeer {
         })
     }
 
-    /// Stop the peer and report anything its handler refused.
-    pub fn finish(mut self) -> Result<Arc<PeerLog>, String> {
+    fn shutdown(&mut self) -> Result<(), String> {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             join_bounded(handle, JOIN_BOUND)?;
         }
+        Ok(())
+    }
+
+    /// Stop the peer and report anything its handler refused.
+    pub fn finish(mut self) -> Result<Arc<PeerLog>, String> {
+        self.shutdown()?;
         let errors = self.log.errors();
         if !errors.is_empty() {
-            return Err(errors.join("; "));
+            return Err(format!("{}; {}", errors.join("; "), self.log.summary()));
         }
-        Ok(self.log)
+        Ok(Arc::clone(&self.log))
+    }
+}
+
+impl Drop for TcpPeer {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
     }
 }
 
@@ -514,16 +547,51 @@ impl UdpPeer {
         Arc::clone(&self.log)
     }
 
-    pub fn finish(mut self) -> Result<Arc<PeerLog>, String> {
+    fn shutdown(&mut self) -> Result<(), String> {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             join_bounded(handle, JOIN_BOUND)?;
         }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<Arc<PeerLog>, String> {
+        self.shutdown()?;
         let errors = self.log.errors();
         if !errors.is_empty() {
-            return Err(errors.join("; "));
+            return Err(format!("{}; {}", errors.join("; "), self.log.summary()));
         }
-        Ok(self.log)
+        Ok(Arc::clone(&self.log))
+    }
+}
+
+impl Drop for UdpPeer {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+fn finish_tcp_probe(
+    peer: TcpPeer,
+    probe: Result<Output, String>,
+) -> Result<(Output, Arc<PeerLog>), String> {
+    match (probe, peer.finish()) {
+        (Ok(output), Ok(log)) => Ok((output, log)),
+        (Err(error), Ok(log)) => Err(format!("{error}; peer {}", log.summary())),
+        (Ok(_), Err(error)) => Err(format!("peer {error}")),
+        (Err(probe), Err(peer)) => Err(format!("{probe}; peer {peer}")),
+    }
+}
+
+fn finish_udp_probe(
+    peer: UdpPeer,
+    probe: Result<Output, String>,
+) -> Result<(Output, Arc<PeerLog>), String> {
+    match (probe, peer.finish()) {
+        (Ok(output), Ok(log)) => Ok((output, log)),
+        (Err(error), Ok(log)) => Err(format!("{error}; peer {}", log.summary())),
+        (Ok(_), Err(error)) => Err(format!("peer {error}")),
+        (Err(probe), Err(peer)) => Err(format!("{probe}; peer {peer}")),
     }
 }
 
@@ -611,12 +679,14 @@ pub fn http_fragmentation_exact_body_and_single_connection() -> Result<(), Strin
             trickle(conn, &response);
         })?;
         let port = peer.port;
-        let result = probe(
-            &format!("http_get 127.0.0.1 {port} wire"),
-            "",
-            &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+        let (result, log) = finish_tcp_probe(
+            peer,
+            probe(
+                &format!("http_get 127.0.0.1 {port} wire"),
+                "",
+                &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+            ),
         )?;
-        let log = peer.finish()?;
         let detail = format!("body {body:?}: {}", result.text());
         let expected = if status == 0 {
             "HTTP_OK wire"
@@ -644,12 +714,14 @@ pub fn http_public_keep_open_and_invalid_lines() -> Result<(), String> {
             wait_for(stop, Duration::from_secs(6));
         })?;
         let port = peer.port;
-        let result = probe(
-            &format!("http_public 127.0.0.1 {port}"),
-            "",
-            &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+        let (result, log) = finish_tcp_probe(
+            peer,
+            probe(
+                &format!("http_public 127.0.0.1 {port}"),
+                "",
+                &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+            ),
         )?;
-        let log = peer.finish()?;
         let detail = format!("line {line:?}: {}", result.text());
         assert_eq!(result.status, status, "{detail}");
         assert!(
@@ -679,8 +751,10 @@ pub fn udp_one_socket_wrong_ack_no_ack_and_usage() -> Result<(), String> {
             }
         })?;
         let port = peer.port;
-        let result = probe(&format!("udp_send 127.0.0.1 {port} wire"), "", &[])?;
-        let log = peer.finish()?;
+        let (result, log) = finish_udp_probe(
+            peer,
+            probe(&format!("udp_send 127.0.0.1 {port} wire"), "", &[]),
+        )?;
         let detail = format!("reply {reply:?}: {}", result.text());
         assert_eq!(result.status, status, "{detail}");
         assert_eq!(log.peers().len(), 1, "{detail}");
@@ -755,12 +829,14 @@ pub fn dns_fragmented_keep_open_nx_ok_and_invalid_frames() -> Result<(), String>
             }
         })?;
         let port = peer.port.to_string();
-        let result = probe(
-            "dns_status 127.0.0.1 example.com tcp",
-            "",
-            &[("EGRESS_PROBE_DNS_PORT", &port)],
+        let (result, _) = finish_tcp_probe(
+            peer,
+            probe(
+                "dns_status 127.0.0.1 example.com tcp",
+                "",
+                &[("EGRESS_PROBE_DNS_PORT", &port)],
+            ),
         )?;
-        peer.finish()?;
         let detail = format!("mode {mode}: {}", result.text());
         assert_eq!(result.status, status, "{detail}");
         assert!(
@@ -837,8 +913,10 @@ pub fn total_deadlines_withheld_prefix_body_connect_and_write() -> Result<(), St
             "dns_status 127.0.0.1 example.com tcp".to_owned()
         };
         let port = peer.port.to_string();
-        let result = probe(&command, setup, &[("EGRESS_PROBE_DNS_PORT", &port)])?;
-        peer.finish()?;
+        let (result, _) = finish_tcp_probe(
+            peer,
+            probe(&command, setup, &[("EGRESS_PROBE_DNS_PORT", &port)]),
+        )?;
         let detail = format!("kind {kind}: {}", result.text());
         assert_eq!(result.status, 1, "{detail}");
         assert!(
@@ -898,15 +976,17 @@ pub fn dns_query_encoding_and_udp_short_datagram() -> Result<(), String> {
             "peer did not ignore the zero-length datagram"
         );
         let port = port.to_string();
-        let result = probe(
-            "dns_status 127.0.0.1 example.com udp",
-            "",
-            &[
-                ("EGRESS_PROBE_DNS_PORT", &port),
-                ("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE),
-            ],
+        let (result, log) = finish_udp_probe(
+            peer,
+            probe(
+                "dns_status 127.0.0.1 example.com udp",
+                "",
+                &[
+                    ("EGRESS_PROBE_DNS_PORT", &port),
+                    ("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE),
+                ],
+            ),
         )?;
-        let log = peer.finish()?;
         let detail = format!("short {short}: {}", result.text());
         assert_eq!(result.status, if short { 1 } else { 0 }, "{detail}");
         assert_eq!(log.peers().len(), 1, "{detail}");
@@ -1855,14 +1935,14 @@ pub fn self_test(only: &[String]) -> Result<(), String> {
         if !selected(name) {
             continue;
         }
-        control()?;
+        control().map_err(|error| format!("control {name}: {error}"))?;
         println!("ok: {name}");
     }
     for (name, control) in PA2_CONTROLS {
         if !selected(name) {
             continue;
         }
-        control()?;
+        control().map_err(|error| format!("control {name}: {error}"))?;
         println!("ok: {name}");
     }
     Ok(())
@@ -1937,6 +2017,18 @@ mod tests {
     /// #914: a peer must never be the reason a loaded host fails a case. If it
     /// gives up while the driver's connection is queued, the listener drops and
     /// the case waits out the harness's kill instead of reading the wire.
+    #[test]
+    fn consecutive_tcp_controls_release_their_listeners() {
+        for _ in 0..2 {
+            let port;
+            {
+                let peer = TcpPeer::start(|_, _, _| {}).expect("the idle peer");
+                port = peer.port;
+            }
+            TcpListener::bind(("127.0.0.1", port)).expect("a dropped peer releases its listener");
+        }
+    }
+
     #[test]
     fn every_peer_outlives_the_probes_own_bound() {
         assert!(
