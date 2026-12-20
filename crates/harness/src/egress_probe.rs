@@ -140,9 +140,12 @@ fn probe_within(
     let output = run_bounded(&script, env, bound)?;
     if output.timed_out {
         // A killed case has no framing to judge: the row would otherwise read the
-        // kill (status 137) as the wrong wire.
+        // kill (status 137) as the wrong wire. The child's status and streams,
+        // plus the peer summary attached by the test, name what stalled.
         return Err(format!(
-            "the probe did not finish inside its {bound:?} bound: {expression}"
+            "the probe did not finish inside its {bound:?} bound: {expression}; \
+             child status={} elapsed={:?} stdout={:?} stderr={:?}",
+            output.status, output.elapsed, output.stdout, output.stderr
         ));
     }
     Ok(output)
@@ -347,7 +350,6 @@ fn wait_for(stop: &AtomicBool, duration: Duration) {
 
 // --- Peers ------------------------------------------------------------------
 
-#[derive(Default)]
 pub struct PeerLog {
     errors: Mutex<Vec<String>>,
     state: Mutex<&'static str>,
@@ -355,6 +357,19 @@ pub struct PeerLog {
     datagrams: AtomicUsize,
     empty_datagrams: AtomicUsize,
     peers: Mutex<Vec<SocketAddr>>,
+}
+
+impl Default for PeerLog {
+    fn default() -> Self {
+        Self {
+            errors: Mutex::new(Vec::new()),
+            state: Mutex::new("listening"),
+            connections: AtomicUsize::new(0),
+            datagrams: AtomicUsize::new(0),
+            empty_datagrams: AtomicUsize::new(0),
+            peers: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl PeerLog {
@@ -385,7 +400,7 @@ impl PeerLog {
         self.errors.lock().expect("the peer log").clone()
     }
 
-    fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         format!(
             "state={} connections={} datagrams={} empty_datagrams={} peers={:?} errors={:?}",
             *self.state.lock().expect("the peer log"),
@@ -459,6 +474,19 @@ impl TcpPeer {
         })
     }
 
+    /// An HTTP peer consumes the complete request head before its handler runs,
+    /// so every control closes with a FIN instead of a reset left by unread
+    /// request bytes (#898).
+    pub fn start_http<H>(handler: H) -> Result<Self, String>
+    where
+        H: Fn(&mut TcpStream, &AtomicBool, &PeerLog) + Send + Sync + 'static,
+    {
+        Self::start(move |conn, stop, log| {
+            let _ = read_http_request(conn);
+            handler(conn, stop, log);
+        })
+    }
+
     fn shutdown(&mut self) -> Result<(), String> {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
@@ -524,7 +552,9 @@ impl UdpPeer {
                         sink.datagrams.fetch_add(1, Ordering::SeqCst);
                         sink.peers.lock().expect("the peer log").push(peer);
                         let data = buffer[..read].to_vec();
+                        sink.state("datagram");
                         worker(&socket, &data, peer, &flag, &sink);
+                        sink.state("handler returned");
                     }
                     Err(error)
                         if matches!(
@@ -592,6 +622,30 @@ fn finish_udp_probe(
         (Err(error), Ok(log)) => Err(format!("{error}; peer {}", log.summary())),
         (Ok(_), Err(error)) => Err(format!("peer {error}")),
         (Err(probe), Err(peer)) => Err(format!("{probe}; peer {peer}")),
+    }
+}
+
+/// Read an HTTP request head completely before answering: closing with request
+/// bytes still unread makes the kernel send a reset instead of a FIN, which
+/// leaves the probe's body read waiting instead of seeing EOF (#898).
+fn read_http_request(stream: &mut impl Read) -> Result<Vec<u8>, String> {
+    const MAX: usize = 64 * 1024;
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Ok(request);
+        }
+        if request.len() >= MAX {
+            return Err("HTTP request head exceeds bound".to_owned());
+        }
+        let read = stream
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            return Err(format!("request EOF after {} bytes", request.len()));
+        }
+        request.extend_from_slice(&buffer[..read]);
     }
 }
 
@@ -670,9 +724,7 @@ pub fn http_fragmentation_exact_body_and_single_connection() -> Result<(), Strin
             body.len()
         };
         let sent = body.clone();
-        let peer = TcpPeer::start(move |conn, _stop, _log| {
-            let mut request = [0u8; 4096];
-            let _ = conn.read(&mut request);
+        let peer = TcpPeer::start_http(move |conn, _stop, _log| {
             let mut response =
                 format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").into_bytes();
             response.extend_from_slice(&sent);
@@ -707,9 +759,7 @@ pub fn http_public_keep_open_and_invalid_lines() -> Result<(), String> {
         (b"garbage\r\n".to_vec(), 1),
     ] {
         let sent = line.clone();
-        let peer = TcpPeer::start(move |conn, stop, _log| {
-            let mut request = [0u8; 4096];
-            let _ = conn.read(&mut request);
+        let peer = TcpPeer::start_http(move |conn, stop, _log| {
             trickle(conn, &sent);
             wait_for(stop, Duration::from_secs(6));
         })?;
@@ -889,8 +939,7 @@ pub fn total_deadlines_withheld_prefix_body_connect_and_write() -> Result<(), St
                     _ => {}
                 }
             } else {
-                let mut request = [0u8; 4096];
-                let _ = conn.read(&mut request);
+                let _ = read_http_request(conn);
             }
             wait_for(stop, Duration::from_secs(7));
         })?;
@@ -2042,24 +2091,24 @@ mod tests {
     /// performed -- not by anything the fixture printed.
     #[test]
     fn a_stalled_case_is_a_bound_from_the_harness_kill() {
-        let peer = TcpPeer::start(|conn, stop, _log| {
-            let mut request = [0u8; 1024];
-            let _ = conn.read(&mut request);
+        let peer = TcpPeer::start_http(|_conn, stop, _log| {
             wait_for(stop, Duration::from_secs(5));
         })
         .expect("the withheld-response peer");
         let port = peer.port;
         let expression = format!("http_get 127.0.0.1 {port} wire");
         let bound = Duration::from_millis(300);
-        let error = match probe_within(&expression, "", &[], bound) {
+        let error = match finish_tcp_probe(peer, probe_within(&expression, "", &[], bound)) {
             Ok(_) => panic!("a case the harness killed is not a verdict"),
             Err(error) => error,
         };
-        let _ = peer.finish();
         assert!(
             error.contains("did not finish inside its 300ms bound"),
             "{error}"
         );
+        assert!(error.contains("peer state="), "{error}");
+        assert!(error.contains("connections="), "{error}");
+        assert!(error.contains("child status=137"), "{error}");
     }
 
     /// The forging control: the fixture under test can print anything on stderr, so
@@ -2067,9 +2116,7 @@ mod tests {
     /// marker and then completes is still a normal, judged case.
     #[test]
     fn a_marker_printed_by_the_fixture_classifies_nothing() {
-        let peer = TcpPeer::start(|conn, _stop, _log| {
-            let mut request = [0u8; 4096];
-            let _ = conn.read(&mut request);
+        let peer = TcpPeer::start_http(|conn, _stop, _log| {
             trickle(
                 conn,
                 b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nreceipt wire",
@@ -2083,20 +2130,63 @@ mod tests {
         // The trickle is the point, so the fixture's own clock must not end it: a
         // loaded host would expire the shipped 5 s deadline mid-frame and grade a
         // stall as `HTTP_FAIL wire`, which is the fault this test is about.
-        let result = probe_within(
-            &format!("http_get 127.0.0.1 {port} wire"),
-            setup,
-            &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
-            // Generous only so a starved host cannot turn the trickle into the
-            // bound: the fixture's clock is out of the picture above, and the
-            // assertion below says the harness did not kill this case.
-            Duration::from_secs(30),
+        let (result, _) = finish_tcp_probe(
+            peer,
+            probe_within(
+                &format!("http_get 127.0.0.1 {port} wire"),
+                setup,
+                &[("EGRESS_PROBE_CASE_DEADLINE", WIRE_CASE_DEADLINE)],
+                // Generous only so a starved host cannot turn the trickle into the
+                // bound: the fixture's clock is out of the picture above, and the
+                // assertion below says the harness did not kill this case.
+                Duration::from_secs(30),
+            ),
         )
         .expect("a completed case is a verdict, whatever the fixture printed");
-        let _ = peer.finish();
         assert_eq!(result.status, 0, "{}", result.text());
         assert_eq!(result.stdout.trim(), "HTTP_OK wire", "{}", result.text());
         assert!(!result.timed_out, "the harness did not kill this case");
+    }
+
+    struct Chunks {
+        chunks: Vec<&'static [u8]>,
+        next: usize,
+    }
+
+    impl Read for Chunks {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let Some(chunk) = self.chunks.get(self.next) else {
+                return Ok(0);
+            };
+            self.next += 1;
+            let count = chunk.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&chunk[..count]);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn read_http_request_consumes_every_request_chunk() {
+        let mut request = Chunks {
+            chunks: vec![
+                b"GET /r/wire HTTP/1.0\r\n",
+                b"Host: 127.0.0.1\r\n",
+                b"Connection: close\r\n\r",
+                b"\n",
+            ],
+            next: 0,
+        };
+        assert_eq!(
+            read_http_request(&mut request).expect("a complete request head"),
+            b"GET /r/wire HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(request.next, 4, "the peer consumes the complete head");
+
+        let mut truncated = Chunks {
+            chunks: vec![b"GET / HTTP/1.0\r\n"],
+            next: 0,
+        };
+        assert!(read_http_request(&mut truncated).is_err());
     }
 
     #[test]
