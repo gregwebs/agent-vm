@@ -132,6 +132,36 @@ fn spawn_secret_set(home: &Path, name: &str, record: &Path) -> io::Result<Pty> {
     spawn_under_pty(home, &mut command, Some(record))
 }
 
+fn set_interrupt_signals(command: &mut Command, disposition: libc::sighandler_t) {
+    unsafe {
+        command.pre_exec(move || {
+            for signal in [libc::SIGINT, libc::SIGQUIT] {
+                if libc::signal(signal, disposition) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+fn spawn_secret_set_for_external_signal(
+    home: &Path,
+    name: &str,
+    record: &Path,
+    inherits_ignored_interrupt_signals: bool,
+) -> io::Result<Pty> {
+    let mut command = Command::new(agent_vm_bin());
+    command.args(["secret", "set", name]);
+    if inherits_ignored_interrupt_signals {
+        set_interrupt_signals(&mut command, libc::SIG_IGN);
+    }
+    // A non-interactive shell ignores these signals for a background job. The
+    // assertion requires their default action, so reset them in the child.
+    set_interrupt_signals(&mut command, libc::SIG_DFL);
+    spawn_under_pty(home, &mut command, Some(record))
+}
+
 fn spawn_stand_in(home: &Path, script: &str) -> io::Result<Pty> {
     let mut command = Command::new("sh");
     command.args(["-c", script]);
@@ -300,8 +330,13 @@ fn external_termination_signals_restore_the_terminal() {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
         let home = tempfile::tempdir().unwrap();
         let record = home.path().join("record");
-        let mut pty = spawn_secret_set(home.path(), &unique_name("signal"), &record)
-            .expect("spawn under a pty");
+        let mut pty = spawn_secret_set_for_external_signal(
+            home.path(),
+            &unique_name("signal"),
+            &record,
+            false,
+        )
+        .expect("spawn under a pty");
         // The baseline was captured before the child could make the terminal raw
         // (review finding R6).
         let before = pty.baseline_flags();
@@ -311,12 +346,40 @@ fn external_termination_signals_restore_the_terminal() {
         assert_eq!(
             status.signal(),
             Some(signal),
-            "expected termination by the delivered signal (status {status:?})"
+            "expected termination by the delivered signal"
         );
         let after = pty.terminal_flags();
+        assert_eq!(before, after, "signal {signal} left the terminal raw");
+    }
+}
+
+/// A background gate makes its children inherit ignored SIGINT and SIGQUIT.
+/// The external-signal fixture must reset both after any inherited disposition.
+#[test]
+fn external_signal_fixture_resets_inherited_sig_ign() {
+    for signal in [libc::SIGINT, libc::SIGQUIT] {
+        let home = tempfile::tempdir().unwrap();
+        let record = home.path().join("record");
+        let mut pty = spawn_secret_set_for_external_signal(
+            home.path(),
+            &unique_name("inherited-ign"),
+            &record,
+            true,
+        )
+        .expect("spawn under a pty");
+        let before = pty.baseline_flags();
+        let (status, _output) = pty
+            .drive(&Action::Signal(signal), Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("signal {signal}: {error}"));
         assert_eq!(
-            before, after,
-            "signal {signal} left the terminal raw (lflag {before} -> {after})"
+            status.signal(),
+            Some(signal),
+            "expected termination by the delivered signal"
+        );
+        assert_eq!(
+            before,
+            pty.terminal_flags(),
+            "signal {signal} left the terminal raw"
         );
     }
 }
