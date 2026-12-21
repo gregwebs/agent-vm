@@ -332,7 +332,13 @@ impl Pty {
         prompt: &[u8],
         stdio: PtyStdio,
     ) -> io::Result<Self> {
-        Self::spawn_inner(command, prompt, stdio, false)
+        Self::spawn_inner(
+            command,
+            prompt,
+            stdio,
+            false,
+            Geometry { rows: 24, cols: 80 },
+        )
     }
 
     /// [`spawn_with_stdio`](Self::spawn_with_stdio) with the child made a
@@ -348,7 +354,23 @@ impl Pty {
         prompt: &[u8],
         stdio: PtyStdio,
     ) -> io::Result<Self> {
-        Self::spawn_inner(command, prompt, stdio, true)
+        Self::spawn_controlling_with_geometry(
+            command,
+            prompt,
+            stdio,
+            Geometry { rows: 24, cols: 80 },
+        )
+    }
+
+    /// [`spawn_controlling`](Self::spawn_controlling) with the slave geometry
+    /// set before exec instead of the fixed 24x80.
+    pub fn spawn_controlling_with_geometry(
+        command: &mut Command,
+        prompt: &[u8],
+        stdio: PtyStdio,
+        geometry: Geometry,
+    ) -> io::Result<Self> {
+        Self::spawn_inner(command, prompt, stdio, true, geometry)
     }
 
     fn spawn_inner(
@@ -356,10 +378,11 @@ impl Pty {
         prompt: &[u8],
         stdio: PtyStdio,
         controlling_terminal: bool,
+        geometry: Geometry,
     ) -> io::Result<Self> {
         let (master, slave) = open_pty()?;
         let baseline_flags = terminal_user_flags(slave);
-        set_winsize(slave, Geometry { rows: 24, cols: 80 })?;
+        set_winsize(slave, geometry)?;
         let dup = |fd: RawFd| unsafe { libc::dup(fd) };
         let output = |kind: &PtyOutput, slave: RawFd| -> io::Result<Stdio> {
             Ok(match kind {
@@ -407,7 +430,7 @@ impl Pty {
             status: None,
             baseline_flags,
             prompt: prompt.to_vec(),
-            winsize: Geometry { rows: 24, cols: 80 },
+            winsize: geometry,
             received: Vec::new(),
             consumed: 0,
         })

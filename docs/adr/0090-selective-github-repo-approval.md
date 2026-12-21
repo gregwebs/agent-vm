@@ -6,7 +6,8 @@ Accepted. Amends [ADR-0086](0086-host-managed-github-repo-allowlist.md) decision
 
 History: #981 replaced the row walk and summary confirmation because
 unmarked-by-default plus an explicit Done row made the second confirmation
-redundant.
+redundant. #982 replaced the interim pending-rows-plus-Done height guard with
+a scrolling terminal-height viewport.
 
 ## Context
 
@@ -31,25 +32,28 @@ closed.
 3. **Interactive selector.** The shared prompt (launch and
    `config repos approve`) renders pending repositories and a final
    `Done — confirm and finish` row inline under the header, redrawing in place
-   with ANSI cursor-up/erase-line sequences. Up/Down move a cursor clamped at
-   the first repository and Done; Tab, Space, or Enter on a repository row
-   toggles its mark; `a`/`A` marks all and `n`/`N` clears all. Enter on Done
-   finishes immediately: marked repositories are approved, unmarked
-   repositories are declined, and the summary prints for the record with no
-   `[y/N]` confirmation. Esc, Ctrl-C, Ctrl-D/EOF, and read errors abort;
-   unsupported keys and sequences are ignored; bracketed paste is enabled in
-   raw mode and, when the terminal supports it, its bytes cannot mark or
-   finish. Enter on Done is refused when input was queued before the key read
-   or remains queued after it. Every row is width-safe (`cols - 1`), untrusted
-   provenance is ASCII-escaped and clipped, and a terminal that is too narrow
-   or short (or whose width/height is unknown) for a row's fixed prefix, the
-   Done row, or the pending-rows-plus-Done-row-plus-cursor-line height fails
-   closed before raw mode (the height check is an interim guard until #982 adds
-   viewport scrolling). Terminal geometry is re-checked before every
-   key/redraw; any width change after the first frame aborts the selector
-   without redrawing, and a height that no longer fits fails closed. Abort,
-   EOF, read error, terminal-size refusal, or cap exceedance writes nothing and
-   launches nothing.
+   with ANSI cursor-up/erase-line sequences. Long lists scroll in a
+   terminal-height viewport that keeps the cursor and Done visible (#982); an
+   unknown row count (`rows == 0`) falls back to the full list. Up/Down move a
+   cursor clamped at the first repository and Done; Tab, Space, or Enter on a
+   repository row toggles its mark; `a`/`A` marks all and `n`/`N` clears all.
+   Enter on Done finishes immediately: marked repositories are approved,
+   unmarked repositories are declined, and the summary prints for the record
+   with no `[y/N]` confirmation. Esc, Ctrl-C, Ctrl-D/EOF, and read errors
+   abort; unsupported keys and sequences are ignored; bracketed paste is
+   enabled in raw mode and, when the terminal supports it, its bytes cannot
+   mark or finish. Enter on Done is refused when input was queued before the
+   key read or remains queued after it. Every row is width-safe (`cols - 1`),
+   untrusted provenance is ASCII-escaped and clipped. A terminal that is too
+   narrow or whose width is unknown for a row's fixed prefix or the Done row,
+   or that has only one row, fails closed before raw mode; a failing size query
+   or unknown width stays fail-closed rather than using the row-count fallback.
+   Terminal geometry is re-checked before every key/redraw; any width change
+   after the first frame aborts the selector without redrawing, and height-only
+   changes are adopted on the next redraw, except a change to one row, which
+   fails closed before the key is handled. Abort, EOF, read error,
+   terminal-size refusal, or cap exceedance writes nothing and launches
+   nothing.
 4. **Non-interactive symmetry.** `agent-vm config repos decline --expect
    OWNER/REPO...` records declines without a terminal.
 5. **Lifecycle.** `config repos approve --expect X` overrides a decline and

@@ -8,11 +8,13 @@
 //!
 //! Pending repositories and a final `Done — confirm and finish` row render
 //! inline under the header and redraw in place with ANSI cursor-up and
-//! erase-line sequences. Every row is clipped to `cols - 1` columns; a terminal
-//! too narrow for a row's fixed prefix or the Done row fails closed before raw
-//! mode, and a terminal too short for the pending rows plus Done row plus the
-//! trailing cursor line fails closed as an interim guard until #982 adds
-//! viewport scrolling. Provenance is ASCII-escaped through
+//! erase-line sequences. Long lists scroll in a terminal-height viewport that
+//! keeps the cursor and Done visible (#982); an unknown row count (`rows == 0`)
+//! falls back to the full list. A one-row terminal fails closed before raw mode
+//! at startup, and a later change to one row fails closed before the key is
+//! handled. Every row is clipped to `cols - 1` columns; a terminal too narrow for a
+//! row's fixed prefix or the Done row fails closed before raw mode. Provenance
+//! is ASCII-escaped through
 //! [`crate::config::escape_str`] and only fixed ANSI sequences and validated
 //! ASCII slugs reach the frame. Any width change after the first frame aborts
 //! the selector instead of redrawing on a reflowing terminal. Marked
@@ -39,7 +41,7 @@ use vstd::prelude::*;
 
 use super::RepoSlug;
 use super::parse::DetectedRepo;
-use crate::config_pins::prompt::{ApprovalTerminal, TerminalSize};
+use crate::config_pins::prompt::ApprovalTerminal;
 use crate::one_line;
 use crate::terminal_keys::Key;
 
@@ -80,15 +82,17 @@ pub(crate) enum Outcome {
         needed: usize,
         columns: Option<u16>,
     },
-    /// Interim guard until #982 adds viewport scrolling: the pending rows plus
-    /// the Done row plus the trailing cursor line do not fit the terminal
-    /// height.
+    /// A one-row terminal cannot show one body row plus the trailing cursor
+    /// line. It fails closed before raw mode at startup, or before the key is
+    /// handled when the height later changes to one row.
     TerminalTooShort {
         needed_rows: usize,
         rows: u16,
     },
     /// The terminal width changed after the first frame was drawn. The selector
-    /// fails closed rather than redrawing on a reflowing terminal.
+    /// fails closed rather than redrawing on a reflowing terminal; height-only
+    /// changes reflow the viewport on the next redraw, except a change to one
+    /// row, which fails closed before the key is handled.
     TerminalResized {
         was: u16,
         now: u16,
@@ -286,6 +290,78 @@ pub(crate) fn fit_provenance(widths: RowWidths) -> (fit: FitResult)
     }
 }
 
+/// Inputs to [`viewport_start`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ViewportFacts {
+    pub(crate) total: usize,
+    pub(crate) capacity: usize,
+    pub(crate) cursor: usize,
+    /// Previous window start; may be stale after growth or fallback.
+    pub(crate) start: usize,
+}
+
+/// ADR-0018 kernel: window capacity that fits the available body rows.
+pub(crate) fn viewport_capacity(total: usize, available_rows: usize) -> (capacity: usize)
+    requires total >= 1, available_rows >= 1,
+    ensures
+        capacity >= 1,
+        capacity <= total,
+        capacity <= available_rows,
+        capacity as int == (if (total as int) < (available_rows as int) {
+            total as int
+        } else {
+            available_rows as int
+        }),
+{
+    if total < available_rows { total } else { available_rows }
+}
+
+/// ADR-0018 kernel: minimal-scroll window start keeping the cursor visible.
+///
+/// Clamps a stale start to `total - capacity` before applying the three-arm
+/// rule, so height growth, shrink, and fallback transitions stay in bounds.
+pub(crate) fn viewport_start(facts: ViewportFacts) -> (next: usize)
+    requires
+        facts.total >= 1,
+        facts.capacity >= 1,
+        facts.capacity <= facts.total,
+        facts.cursor < facts.total,
+    ensures
+        next <= facts.total - facts.capacity,
+        next <= facts.cursor,
+        (facts.cursor as int) < (next as int) + (facts.capacity as int),
+        next as int == (if (facts.cursor as int) < (if facts.start <= facts.total - facts.capacity {
+            facts.start as int
+        } else {
+            (facts.total - facts.capacity) as int
+        }) {
+            facts.cursor as int
+        } else if (facts.cursor as int) >= (if facts.start <= facts.total - facts.capacity {
+            facts.start as int
+        } else {
+            (facts.total - facts.capacity) as int
+        }) + (facts.capacity as int) {
+            facts.cursor as int + 1 - (facts.capacity as int)
+        } else {
+            if facts.start <= facts.total - facts.capacity {
+                facts.start as int
+            } else {
+                (facts.total - facts.capacity) as int
+            }
+        }),
+        (facts.capacity == facts.total) ==> (next == 0),
+{
+    let max_start = facts.total - facts.capacity;
+    let start = if facts.start <= max_start { facts.start } else { max_start };
+    if facts.cursor < start {
+        facts.cursor
+    } else if facts.cursor - start >= facts.capacity {
+        facts.cursor - (facts.capacity - 1)
+    } else {
+        start
+    }
+}
+
 } // verus!
 
 struct Selector {
@@ -377,14 +453,23 @@ pub(crate) fn run(
 
     terminal.verify_foreground()?;
     let size = terminal.terminal_size()?;
-    let columns = match validate_size(pending, size) {
-        Ok(()) => size.cols,
+    if let Err(outcome) = validate_columns(pending, size.cols) {
+        return Ok(outcome);
+    }
+    let columns = size.cols;
+    let capacity = match viewport_capacity_for(pending.len(), size.rows) {
+        Ok(capacity) => capacity,
         Err(outcome) => return Ok(outcome),
     };
 
     writeln!(render, "{HINT}")?;
     let mut selector = Selector::new(pending.len());
-    render_selector(render, pending, &selector, columns, true)?;
+    let initial = Viewport {
+        start: 0,
+        len: capacity,
+    };
+    render_selector(render, pending, &selector, columns, initial, None)?;
+    let mut frame = FrameState { on_screen: initial };
 
     crate::config_gate::checkpoint(crate::config_gate::Stage::QuestionRendered)
         .map_err(io::Error::other)?;
@@ -395,7 +480,14 @@ pub(crate) fn run(
     crate::config_gate::checkpoint(crate::config_gate::Stage::InputDiscarded)
         .map_err(io::Error::other)?;
     terminal.enter_raw_mode()?;
-    let walked = walk(&mut selector, pending, terminal, render, columns);
+    let walked = walk(
+        &mut selector,
+        pending,
+        terminal,
+        render,
+        columns,
+        &mut frame,
+    );
     let restored = terminal.leave_raw_mode();
     let walked = match (walked, restored) {
         (Err(error), Ok(())) => return Err(error),
@@ -460,22 +552,29 @@ fn required_columns(pending: &[DetectedRepo]) -> usize {
     widest + 1
 }
 
-fn validate_size(pending: &[DetectedRepo], size: TerminalSize) -> Result<(), Outcome> {
+fn validate_columns(pending: &[DetectedRepo], columns: u16) -> Result<(), Outcome> {
     let needed = required_columns(pending);
-    if usize::from(size.cols) < needed {
+    if usize::from(columns) < needed {
         return Err(Outcome::TerminalTooNarrow {
             needed,
-            columns: (size.cols > 0).then_some(size.cols),
-        });
-    }
-    let needed_rows = pending.len() + 2;
-    if needed_rows > usize::from(size.rows) {
-        return Err(Outcome::TerminalTooShort {
-            needed_rows,
-            rows: size.rows,
+            columns: (columns > 0).then_some(columns),
         });
     }
     Ok(())
+}
+
+fn viewport_capacity_for(pending_len: usize, rows: u16) -> Result<usize, Outcome> {
+    let total = pending_len + 1;
+    match rows {
+        // An unknown row count (`rows == 0`) cannot size a viewport, so render
+        // the full list; width remains the fail-closed authority.
+        0 => Ok(total),
+        1 => Err(Outcome::TerminalTooShort {
+            needed_rows: 2,
+            rows: 1,
+        }),
+        rows => Ok(viewport_capacity(total, usize::from(rows) - 1)),
+    }
 }
 
 fn repo_row(repo: &DetectedRepo, marked: bool, active: bool, columns: u16) -> String {
@@ -503,33 +602,51 @@ fn repo_row(repo: &DetectedRepo, marked: bool, active: bool, columns: u16) -> St
     row
 }
 
+#[derive(Clone, Copy)]
+struct Viewport {
+    start: usize,
+    len: usize,
+}
+
+struct FrameState {
+    /// Viewport on screen for the current frame; the next redraw moves up by
+    /// its `len` and clamps from its `start`.
+    on_screen: Viewport,
+}
+
 fn render_selector(
     render: &mut dyn Write,
     pending: &[DetectedRepo],
     selector: &Selector,
     columns: u16,
-    first: bool,
+    viewport: Viewport,
+    previous_rows: Option<usize>,
 ) -> io::Result<()> {
-    let line_count = pending.len() + 1;
+    let total = pending.len() + 1;
+    debug_assert!(viewport.len >= 1 && viewport.start + viewport.len <= total);
     let mut frame = String::new();
-    if !first {
-        let _ = write!(frame, "\x1b[{line_count}A");
+    if let Some(previous_rows) = previous_rows {
+        let _ = write!(frame, "\x1b[{previous_rows}A");
     }
-    for (index, repo) in pending.iter().enumerate() {
-        let row = repo_row(
-            repo,
-            selector.marks[index],
-            selector.cursor == index,
-            columns,
-        );
-        let _ = write!(frame, "\r{ERASE_LINE}{row}\n");
+    for index in viewport.start..viewport.start + viewport.len {
+        if index < pending.len() {
+            let row = repo_row(
+                &pending[index],
+                selector.marks[index],
+                selector.cursor == index,
+                columns,
+            );
+            let _ = write!(frame, "\r{ERASE_LINE}{row}\n");
+        } else {
+            let done_marker = if selector.cursor == index { "> " } else { "  " };
+            let _ = write!(frame, "\r{ERASE_LINE}{done_marker}{DONE_LABEL}\n");
+        }
     }
-    let done_marker = if selector.cursor == pending.len() {
-        "> "
-    } else {
-        "  "
-    };
-    let _ = write!(frame, "\r{ERASE_LINE}{done_marker}{DONE_LABEL}\n");
+    if let Some(previous_rows) = previous_rows
+        && viewport.len < previous_rows
+    {
+        frame.push_str("\x1b[J");
+    }
     render.write_all(frame.as_bytes())?;
     render.flush()
 }
@@ -540,6 +657,7 @@ fn walk(
     terminal: &mut dyn ApprovalTerminal,
     render: &mut dyn Write,
     locked_columns: u16,
+    frame: &mut FrameState,
 ) -> io::Result<Walked> {
     loop {
         // Record whether input was already queued before this key read starts.
@@ -548,7 +666,8 @@ fn walk(
         let input_pending_before = terminal.input_pending()?;
         let key = terminal.read_key()?;
         // Re-measure before acting on every key: a width change must fail
-        // closed before any redraw or store write, and height is re-validated.
+        // closed before any redraw or store write; height updates the viewport,
+        // but a one-row height refuses before the key is handled.
         let size = terminal.terminal_size()?;
         if size.cols != locked_columns {
             return Ok(Walked::Refused(Outcome::TerminalResized {
@@ -556,9 +675,10 @@ fn walk(
                 now: size.cols,
             }));
         }
-        if let Err(outcome) = validate_size(pending, size) {
-            return Ok(Walked::Refused(outcome));
-        }
+        let capacity = match viewport_capacity_for(pending.len(), size.rows) {
+            Ok(capacity) => capacity,
+            Err(outcome) => return Ok(Walked::Refused(outcome)),
+        };
         let input_was_idle = if key == Key::Enter && selector.cursor == selector.marks.len() {
             let input_pending_after = terminal.input_pending()?;
             !input_pending_before && !input_pending_after
@@ -567,7 +687,27 @@ fn walk(
         };
         match selector.handle(key, input_was_idle) {
             Step::Ignore => {}
-            Step::Continue => render_selector(render, pending, selector, locked_columns, false)?,
+            Step::Continue => {
+                let start = viewport_start(ViewportFacts {
+                    total: pending.len() + 1,
+                    capacity,
+                    cursor: selector.cursor,
+                    start: frame.on_screen.start,
+                });
+                let next = Viewport {
+                    start,
+                    len: capacity,
+                };
+                render_selector(
+                    render,
+                    pending,
+                    selector,
+                    locked_columns,
+                    next,
+                    Some(frame.on_screen.len),
+                )?;
+                frame.on_screen = next;
+            }
             Step::Finish => return Ok(Walked::Finished),
             Step::Abort => return Ok(Walked::Aborted),
         }

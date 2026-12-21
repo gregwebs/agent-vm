@@ -20,6 +20,7 @@ mod pty;
 
 use pty::{Geometry, Pty, PtyOutput, PtyStdio};
 use support::run_with_timeout;
+use support::screen::BoundedScreen;
 
 const CONFIG_MARKER: &str = "[debug] sandbox config JSON: ";
 const BOOT_BANNER: &str = "==> Boot image: ";
@@ -306,6 +307,53 @@ fn wait_selector_prompt(pty: &mut Pty) -> String {
     let _ = pty.wait_for_text(SELECTOR_DONE, INTERACTION);
     let _ = pty.wait_for_text(PASTE_ENABLE, INTERACTION);
     pty.transcript()
+}
+
+/// Wait for the hint, raw-mode entry, and paste enable without requiring the
+/// Done row: a short terminal's initial window may not include Done.
+fn wait_selector_prompt_without_done(pty: &mut Pty) -> String {
+    let _ = pty.wait_for_text(SELECTOR_PROMPT, INTERACTION);
+    let start = std::time::Instant::now();
+    while pty.terminal_flags() == pty.baseline_flags() {
+        if start.elapsed() > INTERACTION {
+            panic!(
+                "the selector never entered raw mode after printing the prompt: {}",
+                pty.transcript()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = pty.wait_for_text(PASTE_ENABLE, INTERACTION);
+    pty.transcript()
+}
+
+fn spawn_selector_wrapper(h: &Harness, geometry: Geometry) -> Pty {
+    let mut cmd = h.base_command("sh");
+    cmd.env("SELECTOR_CHILD_BIN", env!("CARGO_BIN_EXE_agent-vm"))
+        .env("SELECTOR_CHILD_IMAGE", &h.image)
+        .args([
+            "-c",
+            "\"$SELECTOR_CHILD_BIN\" --image \"$SELECTOR_CHILD_IMAGE\" shell; \
+             echo SELECTOR_CHILD_DONE; read _dummy; echo WRAPPER_READ:[$_dummy]",
+        ]);
+    Pty::spawn_controlling_with_geometry(
+        &mut cmd,
+        SELECTOR_PROMPT.as_bytes(),
+        selector_stdio(),
+        geometry,
+    )
+    .expect("spawn pty")
+}
+
+fn finish_wrapper(pty: &mut Pty) -> (std::process::ExitStatus, String) {
+    pty.write_all(b"\n");
+    let mut output = Vec::new();
+    let status = pty
+        .wait_for_exit(&mut output, INTERACTION)
+        .expect("wrapper exits after terminal restoration");
+    let mut all = pty.transcript();
+    all.push_str(&String::from_utf8_lossy(&output));
+    (status, all)
 }
 
 fn finish_selector(pty: &mut Pty, keys: &[u8]) -> (std::process::ExitStatus, String) {
@@ -651,6 +699,11 @@ fn screen_lines(output: &str, cols: usize) -> Vec<String> {
             let params: String = chars[i + 2..j].iter().collect();
             match (params.as_str(), chars[j]) {
                 ("2", 'K') => rows[row].fill(' '),
+                ("", 'J') => {
+                    for line in &mut rows[row..] {
+                        line.fill(' ');
+                    }
+                }
                 ("?2004", 'h') | ("?2004", 'l') => {}
                 (digits, 'A') => {
                     row = row.saturating_sub(digits.parse().expect("cursor-up count"));
@@ -688,6 +741,75 @@ fn screen_lines(output: &str, cols: usize) -> Vec<String> {
         .map(|row| row.into_iter().collect::<String>().trim_end().to_owned())
         .filter(|line| !line.is_empty())
         .collect()
+}
+
+/// Selector frame output only: from the first erased row through the last
+/// char before the selector disables bracketed paste and prints its summary.
+fn selector_frame_transcript(text: &str) -> &str {
+    let end = text.find(PASTE_DISABLE).unwrap_or(text.len());
+    let prefix = &text[..end];
+    let start = prefix
+        .find("\r\x1b[2K")
+        .or_else(|| prefix.find("\x1b[2K"))
+        .unwrap_or(0);
+    &prefix[start..]
+}
+
+/// Split selector frames at cursor-up redraw markers.
+fn selector_frame_segments(transcript: &str) -> Vec<&str> {
+    let bytes = transcript.as_bytes();
+    let mut starts = vec![0_usize];
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && j < bytes.len() && bytes[j] == b'A' {
+                if i > 0 {
+                    starts.push(i);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut segments = Vec::new();
+    for pair in starts.windows(2) {
+        segments.push(&transcript[pair[0]..pair[1]]);
+    }
+    segments.push(&transcript[*starts.last().unwrap()..]);
+    segments
+}
+
+fn leading_cursor_up(segment: &str) -> Option<usize> {
+    let bytes = segment.as_bytes();
+    if !bytes.starts_with(b"\x1b[") {
+        return None;
+    }
+    let mut j = 2;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j > 2 && bytes.get(j) == Some(&b'A') {
+        segment[2..j].parse().ok()
+    } else {
+        None
+    }
+}
+
+fn assert_window(lines: &[String], start: usize, count: usize) {
+    assert_eq!(lines.len(), count, "{lines:?}");
+    for (offset, line) in lines.iter().take(count - 1).enumerate() {
+        assert!(
+            line.contains(&format!("org/r{}", start + offset)),
+            "row {offset} expected org/r{}: {line:?}",
+            start + offset
+        );
+    }
+    assert_eq!(lines[count - 1], "> Done — confirm and finish");
 }
 
 fn block_rows(text: &str) -> Vec<String> {
@@ -1197,9 +1319,9 @@ fn interactive_pty_resize_refuses_any_width_change_without_redraw_or_store() {
 }
 
 #[test]
-fn interactive_pty_interim_height_check_refuses_without_raw_mode_or_store() {
+fn interactive_pty_short_terminal_scrolls_to_done() {
     let h = Harness::new();
-    let remotes: Vec<(String, String)> = (0..23)
+    let remotes: Vec<(String, String)> = (0..10)
         .map(|index| (format!("r{index}"), format!("org/r{index}")))
         .collect();
     let remote_refs: Vec<(&str, &str)> = remotes
@@ -1208,26 +1330,187 @@ fn interactive_pty_interim_height_check_refuses_without_raw_mode_or_store() {
         .collect();
     write_git_remotes(&h.project_root, &remote_refs);
 
-    let mut cmd = h.base_cmd();
-    cmd.args(["--image", &h.image, "shell"]);
-    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
-        .expect("spawn pty");
-    let mut output = Vec::new();
-    let status = pty
-        .wait_for_exit(&mut output, INTERACTION)
-        .expect("height refusal exits");
-    assert!(!status.success(), "height refusal must fail closed");
-    let text = String::from_utf8_lossy(&output);
-    assert!(text.contains("terminal height 24 is too short"), "{text}");
-    assert!(text.contains("needs at least 25 rows"), "{text}");
-    assert!(text.contains("config repos approve --expect"), "{text}");
-    assert!(text.contains("config repos decline --expect"), "{text}");
-    assert!(text.contains("--no-git"), "{text}");
-    assert!(!text.contains("Selector:"), "{text}");
-    assert!(!text.contains("\x1b[2K"), "{text}");
-    assert!(!text.contains(PASTE_ENABLE), "{text}");
-    assert!(!h.github_repos_json().exists());
-    assert!(!h.github_repos_lock().exists());
+    let mut pty = spawn_selector_wrapper(&h, Geometry { rows: 6, cols: 80 });
+    let initial = wait_selector_prompt_without_done(&mut pty);
+    assert!(!initial.contains(SELECTOR_DONE), "{initial}");
+    for index in 0..5 {
+        assert!(initial.contains(&format!("org/r{index}")), "{initial}");
+    }
+    assert!(!initial.contains("org/r5"), "{initial}");
+
+    // Mark r0 before it scrolls off, move to Done, then finish with a separate
+    // final Enter. The wrapper keeps the session leader alive so terminal
+    // attributes stay observable after agent-vm exits.
+    let mut keys = vec![b' '];
+    for _ in 0..10 {
+        keys.extend_from_slice(b"\x1b[B");
+    }
+    pty.write_all(&keys);
+    let _ = pty.wait_for_text(SELECTOR_DONE, INTERACTION);
+    let _ = pty.read_available(Duration::from_millis(120), None);
+    pty.write_all(b"\r");
+    let text = pty.wait_for_text("SELECTOR_CHILD_DONE", INTERACTION);
+    assert!(
+        text.contains("==> approved GitHub repository org/r0"),
+        "{text}"
+    );
+    assert!(text.contains("decline (9):"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+    assert_eq!(
+        pty.terminal_flags(),
+        pty.baseline_flags(),
+        "the selector must restore terminal attributes"
+    );
+    let (status, all) = finish_wrapper(&mut pty);
+    assert!(status.success(), "{all}");
+
+    let segments = selector_frame_segments(selector_frame_transcript(&text));
+    assert_eq!(segments.len(), 12, "initial + mark + 10 Downs");
+    let mut previous_rows = None;
+    for (index, segment) in segments.iter().enumerate() {
+        let rows = segment.matches("\x1b[2K").count();
+        assert!(rows > 0 && rows <= 5, "frame {index}: {rows} rows");
+        if let Some(previous) = previous_rows {
+            assert_eq!(
+                leading_cursor_up(segment),
+                Some(previous),
+                "frame {index}: cursor-up must equal previous frame rows"
+            );
+        }
+        previous_rows = Some(rows);
+    }
+    let mut screen = BoundedScreen::new(6, 80);
+    let mut snapshots = Vec::new();
+    for segment in &segments {
+        screen.feed(segment);
+        snapshots.push(screen.lines());
+    }
+    let initial_window = &snapshots[0];
+    assert_eq!(initial_window.len(), 5, "{initial_window:?}");
+    for index in 0..5 {
+        assert!(
+            initial_window[index].contains(&format!("org/r{index}")),
+            "{initial_window:?}"
+        );
+    }
+    assert!(
+        initial_window[0].starts_with("> [ ] org/r0"),
+        "{initial_window:?}"
+    );
+    assert!(
+        !initial_window
+            .iter()
+            .any(|line| line.contains(SELECTOR_DONE)),
+        "{initial_window:?}"
+    );
+    assert_window(snapshots.last().unwrap(), 6, 5);
+
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    let repos = manifest["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 10);
+    for index in 0..10 {
+        let slug = format!("org/r{index}");
+        let repo = repos
+            .iter()
+            .find(|repo| repo["slug"].as_str() == Some(slug.as_str()))
+            .unwrap_or_else(|| panic!("missing {slug}"));
+        let decision = if index == 0 { "approved" } else { "declined" };
+        assert_eq!(repo["decision"], decision, "{slug}");
+    }
+}
+
+#[test]
+fn interactive_pty_height_resize_reflows_viewport_without_refusal() {
+    let h = Harness::new();
+    let remotes: Vec<(String, String)> = (0..10)
+        .map(|index| (format!("r{index}"), format!("org/r{index}")))
+        .collect();
+    let remote_refs: Vec<(&str, &str)> = remotes
+        .iter()
+        .map(|(name, slug)| (name.as_str(), slug.as_str()))
+        .collect();
+    write_git_remotes(&h.project_root, &remote_refs);
+
+    let mut pty = spawn_selector_wrapper(&h, Geometry { rows: 6, cols: 80 });
+    let initial = wait_selector_prompt_without_done(&mut pty);
+    assert!(!initial.contains(SELECTOR_DONE), "{initial}");
+
+    pty.write_all(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B");
+    let _ = pty.wait_for_text(SELECTOR_DONE, INTERACTION);
+    pty.resize(Geometry { rows: 4, cols: 80 })
+        .expect("resize pty height");
+    pty.write_all(b"\x1b[B");
+    let _ = pty.wait_for_text("\x1b[J", INTERACTION);
+    pty.write_all(b"\r");
+    let text = pty.wait_for_text("SELECTOR_CHILD_DONE", INTERACTION);
+    assert!(!text.contains("terminal width changed"), "{text}");
+    assert!(!text.contains("too short"), "{text}");
+    assert!(!text.contains("too narrow"), "{text}");
+    assert!(text.contains("decline (10):"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+    assert_eq!(
+        pty.terminal_flags(),
+        pty.baseline_flags(),
+        "height resize must not leave raw mode active"
+    );
+    let (status, all) = finish_wrapper(&mut pty);
+    assert!(status.success(), "{all}");
+
+    let segments = selector_frame_segments(selector_frame_transcript(&text));
+    assert_eq!(segments.len(), 12, "initial + 10 Downs + sized redraw");
+    let mut previous_rows = None;
+    for (index, segment) in segments.iter().enumerate() {
+        let rows = segment.matches("\x1b[2K").count();
+        if index + 1 == segments.len() {
+            assert_eq!(rows, 3, "post-resize frame must have 3 body rows");
+        } else {
+            assert_eq!(rows, 5, "pre-resize frame must have 5 body rows");
+        }
+        if let Some(previous) = previous_rows {
+            assert_eq!(
+                leading_cursor_up(segment),
+                Some(previous),
+                "frame {index}: cursor-up must equal previous frame rows"
+            );
+        }
+        previous_rows = Some(rows);
+    }
+    let mut screen = BoundedScreen::new(6, 80);
+    let mut snapshots = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if index + 1 == segments.len() {
+            screen.resize(4, 80);
+        }
+        screen.feed(segment);
+        snapshots.push(screen.lines());
+    }
+    assert_eq!(snapshots[0].len(), 5, "{:?}", snapshots[0]);
+    for index in 0..5 {
+        assert!(
+            snapshots[0][index].contains(&format!("org/r{index}")),
+            "{:?}",
+            snapshots[0]
+        );
+    }
+    assert_window(&snapshots[10], 6, 5);
+    assert_window(&snapshots[11], 8, 3);
+    assert_eq!(
+        snapshots[11]
+            .iter()
+            .filter(|line| line.starts_with("> "))
+            .count(),
+        1
+    );
+
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    let repos = manifest["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 10);
+    assert!(
+        repos.iter().all(|repo| repo["decision"] == "declined"),
+        "{manifest}"
+    );
 }
 
 #[test]

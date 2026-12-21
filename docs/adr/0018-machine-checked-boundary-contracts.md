@@ -74,7 +74,7 @@ share the pinned Rust toolchain in `rust-toolchain.toml`.
 - **Terminal prompts and key decoding:** `terminal_keys` (bounded
   escape/CSI/SS3/paste decoder: exact arrows, abort-byte precedence, sequence
   bound, paste suppression) and `github_repos::prompt` (selector cursor/mark
-  step and provenance width-fit decision).
+  step, viewport capacity/start, and provenance width-fit decision).
 
 ### The trusted boundary
 
