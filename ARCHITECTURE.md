@@ -62,7 +62,7 @@ crates/agent-vm/src/
 
 vendor/microsandbox/         # Git submodule: vendored runtime, SDK, and libkrunfw build
 vendor/agent-vm-images/      # Contributor-only submodule pin for standard image sources
-bin/agent-vm-ccusage         # Host-side token usage aggregator across host and sandbox Claude dirs
+bin/agent-vm-ccusage         # Host-side token usage aggregator across host and sandbox Claude projects dirs
 ```
 
 ## Launch pipeline

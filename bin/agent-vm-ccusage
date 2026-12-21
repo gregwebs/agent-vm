@@ -4,6 +4,14 @@
 # so `ccusage` reports tokens/cost across host AND sandbox sessions in
 # one summary.
 #
+# ccusage is pinned to one exact release and must already be installed
+# locally; this wrapper refuses missing or mismatched versions instead of
+# downloading package code at run time.
+#
+# Only Claude projects/ directories are passed in CLAUDE_CONFIG_DIR. That
+# narrows the config view (defense in depth), not a sandbox: ccusage still
+# runs as the invoking user with filesystem and network access.
+#
 # Mirrors the original Bash agent-vm's `bin/ccusage` 1:1 but resolves
 # the state root from the same precedence *and rules* the Rust launcher
 # uses (crates/agent-vm/src/host_paths.rs, ADR-0050): $HOME must be
@@ -11,6 +19,12 @@
 # relative XDG_STATE_HOME is ignored with a note naming the root used.
 
 set -euo pipefail
+
+# ccusage is pinned to one exact release and must already be installed locally;
+# an auto-downloading npx invocation would fetch and execute whatever the
+# registry serves on every run. Upgrade this pin deliberately; the version
+# check below does not verify the installed bytes.
+ccusage_version="20.1.4"
 
 # One-line, printable rendering of a value this script did not choose, so a
 # newline or ESC byte in the environment cannot forge a second diagnostic line
@@ -38,6 +52,10 @@ case "$HOME" in
   *) die "HOME $(render "$HOME") is not an absolute path" ;;
 esac
 
+case "$HOME" in
+  *,*) die "HOME $(render "$HOME") contains a comma, which CLAUDE_CONFIG_DIR cannot escape; use a HOME path without commas" ;;
+esac
+
 if [ -n "${AGENT_VM_STATE_DIR+set}" ]; then
   case "$AGENT_VM_STATE_DIR" in
     /*) state_root="$AGENT_VM_STATE_DIR" ;;
@@ -60,22 +78,52 @@ fi
 
 # Each per-project state dir has the Claude session history under
 # <hash>/claude (which is symlinked into the guest as ~/.claude).
+# ccusage accepts a config directory containing projects/ or the projects/
+# directory itself. Pass only projects/ paths so ~/.claude (which holds
+# ~/.claude/.credentials.json) is not an entry in CLAUDE_CONFIG_DIR; this is
+# defense in depth, not isolation.
 # Use NUL-delimited find→read so paths containing legal characters
 # like `,` (which CLAUDE_CONFIG_DIR uses as a separator) aren't
 # mis-split (review finding #15).
-paths="$HOME/.claude,$HOME/.config/claude"
+paths="$HOME/.claude/projects,$HOME/.config/claude/projects"
 if [ -d "$state_root" ]; then
   while IFS= read -r -d '' dir; do
+    projects="$dir/projects"
     # Refuse to add a path that contains a comma — CLAUDE_CONFIG_DIR
     # has no escape mechanism and silently mis-tokenizes; better to
     # skip than to merge directories the user didn't ask for. The path is
     # measured, so it is rendered rather than interpolated raw.
-    case "$dir" in
-      *,*) printf 'agent-vm-ccusage: skipping %s (contains a comma, which CLAUDE_CONFIG_DIR cannot escape)\n' "$(render "$dir")" >&2;;
-      *)   paths="$paths,$dir";;
+    case "$projects" in
+      *,*) printf 'agent-vm-ccusage: skipping %s (contains a comma, which CLAUDE_CONFIG_DIR cannot escape)\n' "$(render "$projects")" >&2;;
+      *)   paths="$paths,$projects";;
     esac
   done < <(find "$state_root" -maxdepth 2 -type d -name claude -print0 2>/dev/null)
 fi
 
+# Export before the version probe too, so no ccusage invocation inherits a
+# broader CLAUDE_CONFIG_DIR from the caller's environment.
 export CLAUDE_CONFIG_DIR="$paths"
-exec npx -y ccusage@latest "$@"
+
+install_hint="npm install -g ccusage@$ccusage_version"
+if ! command -v ccusage >/dev/null 2>&1; then
+  die "ccusage is not installed; install it with: $install_hint"
+fi
+# The version check is line-oriented: command substitution strips trailing
+# newlines, so `ccusage 20.1.4` with trailing newlines matches. NUL bytes are
+# rejected rather than stripped: map each NUL to 0x01 through `tr` so it
+# survives command substitution as a malformed value.
+if ! reported_version="$(ccusage --version 2>/dev/null | LC_ALL=C tr '\000' '\001')"; then
+  die "ccusage --version failed; install a working copy with: $install_hint"
+fi
+case "$reported_version" in
+  *$'\001'*)
+    die "installed ccusage does not report 'ccusage $ccusage_version' (version output contained NUL bytes); install it with: $install_hint"
+    ;;
+esac
+if [ "$reported_version" != "ccusage $ccusage_version" ]; then
+  die "installed ccusage does not report 'ccusage $ccusage_version'; install it with: $install_hint"
+fi
+
+# Arguments are forwarded verbatim: ccusage's default/daily reports aggregate
+# every detected coding-agent CLI, while `claude` selects Claude only.
+exec ccusage "$@"
