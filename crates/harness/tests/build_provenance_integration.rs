@@ -554,20 +554,28 @@ fn b15_unrepresentable_paths_fall_back_without_unsafe_cargo_directives() {
                 "b15-{}-{label}",
                 if source { "source" } else { "target" }
             ));
+            // A distinct prefix prevents concurrent test processes from sharing
+            // the deliberately unusual source and target paths.
+            let fixture_name = odd
+                .root
+                .file_name()
+                .expect("fixture name")
+                .to_string_lossy()
+                .into_owned();
             if source {
-                let root = odd.root.parent().expect("fixture parent").join(odd_name);
+                let root = odd
+                    .root
+                    .parent()
+                    .expect("fixture parent")
+                    .join(format!("{fixture_name}-source-{odd_name}"));
                 odd.relocate(root);
             }
             odd.commit("c");
-            let target = odd
-                .root
-                .parent()
-                .expect("fixture parent")
-                .join(format!(
-                    "b15-output-{}-{label}",
-                    if source { "source" } else { "target" }
-                ))
-                .join(if source { "target" } else { odd_name });
+            let target_root = odd.root.parent().expect("fixture parent").join(format!(
+                "b15-output-{fixture_name}-{}-{label}",
+                if source { "source" } else { "target" }
+            ));
+            let target = target_root.join(if source { "target" } else { odd_name });
             odd.build_at(&target, &[], true);
             let paths = odd.fingerprint_paths(&target);
             assert_safe_watch_paths(
@@ -588,6 +596,7 @@ fn b15_unrepresentable_paths_fall_back_without_unsafe_cargo_directives() {
                 "B15 independent odd {label} {} identity",
                 if source { "source" } else { "target" }
             );
+            fs::remove_dir_all(&target_root).expect("remove b15 external target");
             odd.pass();
         }
     }

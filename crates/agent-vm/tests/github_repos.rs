@@ -1,7 +1,7 @@
 //! Boot-free integration and PTY harness for host-managed GitHub repository
 //! allow-list authority and pure-Rust git metadata scanning (#801).
 
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -1682,15 +1682,13 @@ fn linked_worktree_end_to_end_approval_and_no_git_spawn() {
     std::fs::create_dir(&decoy_bin).unwrap();
     let git_log = h.home_root.join("git-decoy.log");
     let git_decoy = decoy_bin.join("git");
-    std::fs::write(
+    support::write_executable(
         &git_decoy,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 99\n",
             git_log.to_str().unwrap()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&git_decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let run_in_wt = |args: &[&str]| -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-vm"));

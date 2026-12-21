@@ -68,7 +68,7 @@ impl Harness {
         // Two opt-in hooks, inert unless a test sets them: a marker proving the
         // build ran at all, and a cwd rename standing in for a user renaming
         // their project while `docker buildx build` runs.
-        fs::write(
+        fake_msb::write_executable(
             &docker,
             "#!/bin/sh\n\
              if [ \"$1\" = buildx ] && [ \"$2\" = build ]; then\n\
@@ -79,9 +79,7 @@ impl Harness {
              fi\n\
              echo 'fake docker: unexpected subcommand' >&2\n\
              exit 97\n",
-        )
-        .unwrap();
-        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         Self {
             root,
             home,

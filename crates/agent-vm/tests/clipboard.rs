@@ -101,7 +101,7 @@ impl ClipboardFixture {
 }
 
 fn write_script(path: &Path, body: &str, mode: u32) {
-    fs::write(path, body).expect("write test script");
+    support::write_executable(path, body);
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod test script");
 }
 

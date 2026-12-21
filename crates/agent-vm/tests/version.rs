@@ -10,7 +10,6 @@
 mod support;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -23,15 +22,13 @@ fn decoy_bin(dir: &Path, marker: &Path) -> std::path::PathBuf {
     fs::create_dir(&bin).unwrap();
     for tool in ["git", "msb", "docker"] {
         let path = bin.join(tool);
-        fs::write(
+        support::write_executable(
             &path,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' {tool} >> '{}'\nexit 97\n",
                 marker.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
     bin
 }

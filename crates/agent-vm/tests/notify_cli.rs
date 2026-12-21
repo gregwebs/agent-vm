@@ -13,6 +13,9 @@
 //! compiled out and these tests **fail loudly** rather than skip — the same rule
 //! `tests/secret_pty.rs` states, and CI never runs the release test profile.
 
+#[path = "support/fixture_executable.rs"]
+mod fixture_executable;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -63,16 +66,14 @@ impl Host {
         fs::create_dir_all(&project).unwrap();
         let project = project.canonicalize().unwrap();
         let open = root.path().join("open-stub");
-        fs::write(
+        fixture_executable::write_executable(
             &open,
             concat!(
                 "#!/bin/sh\n",
                 "printf '%s\\n' \"$@\" > \"$OPEN_ARGS\"\n",
                 "exit \"${OPEN_STATUS:-0}\"\n",
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let open_log = root.path().join("open-args");
         Self {
             root,

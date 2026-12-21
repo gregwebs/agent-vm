@@ -392,15 +392,13 @@ fn validate_calibration_log(actual: &[u8], expected: &[u8]) -> Result<(), String
 
 /// A decoy that logs its exact argv and then fails like an absent runtime.
 fn write_decoy(path: &Path, trap_log: &Path) {
-    fs::write(
+    support::write_executable(
         path,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> '{}'\nexit 1\n",
             trap_log.display()
         ),
-    )
-    .expect("write decoy");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod decoy");
+    );
 }
 
 /// Absence is the expected outcome when no child ran. Any other read error is
@@ -884,10 +882,9 @@ fn calibration_rejects_an_executed_decoy_that_could_not_log() {
 fn non_retryable_launch_errors_are_reported_immediately() {
     let root = support::project_tempdir();
     let missing_interpreter = root.path().join("missing-interpreter");
-    fs::write(&missing_interpreter, "#!/nonexistent/interpreter\n").unwrap();
-    fs::set_permissions(&missing_interpreter, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable(&missing_interpreter, "#!/nonexistent/interpreter\n");
     let not_executable = root.path().join("not-executable");
-    fs::write(&not_executable, "#!/bin/sh\nexit 1\n").unwrap();
+    support::write_executable(&not_executable, "#!/bin/sh\nexit 1\n");
     fs::set_permissions(&not_executable, fs::Permissions::from_mode(0o644)).unwrap();
 
     for (path, errno) in [
