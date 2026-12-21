@@ -212,6 +212,58 @@ fn intercept_hook_api_github_uses_offline_blocking_transport_with_zero_load_and_
 }
 
 #[test]
+fn intercept_hook_rejects_oversized_upstream_response_with_502() {
+    // Mirrors MAX_UPSTREAM_RESPONSE_BYTES in crates/agent-vm/src/intercept_hook.rs.
+    const MAX_UPSTREAM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+    let h = Harness::new();
+    h.write_user_config("not valid [[[");
+    let state_dir = h.home.join("hook-state/project");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let secrets = h.home.join("hook-state/project.secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::write(secrets.join("gh"), "  REAL-TOKEN-806\n").unwrap();
+    let response = h.home.join("stub-response.http");
+    let mut stub = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        MAX_UPSTREAM_RESPONSE_BYTES + 1
+    )
+    .into_bytes();
+    stub.resize(stub.len() + MAX_UPSTREAM_RESPONSE_BYTES + 1, b'x');
+    std::fs::write(&response, &stub).unwrap();
+    let state_str = state_dir.to_string_lossy().into_owned();
+    let response_str = response.to_string_lossy().into_owned();
+    let mut cmd = h.command(&[
+        "_intercept-hook",
+        "--state-dir",
+        &state_str,
+        "--allowed-repo",
+        "o/r",
+    ]);
+    cmd.env("MSB_INTERCEPT_SNI", "api.github.com")
+        .env("AGENT_VM_TEST_HOOK_RESPONSE", &response_str);
+    let request = "GET /repos/o/r HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token msb-gh-placeholder-v2\r\n\r\n";
+    let out = support::run_with_input(cmd, Some(request), TIMEOUT);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("HTTP/1.1 502"), "{stdout}");
+    assert!(
+        !stdout.contains("HTTP/1.1 200"),
+        "the oversized upstream response must not be forwarded: {stdout}"
+    );
+    assert!(
+        stdout.len() < MAX_UPSTREAM_RESPONSE_BYTES,
+        "the oversized body must not reach stdout: {} bytes",
+        stdout.len()
+    );
+    h.assert_no_load_or_runtime("_intercept-hook oversized response");
+}
+
+#[test]
 fn intercept_hook_unsupported_socks_proxy_is_a_normal_hook_failure() {
     let h = Harness::new();
     h.write_user_config("not valid [[[");
