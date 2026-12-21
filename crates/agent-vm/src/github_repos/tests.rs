@@ -28,6 +28,11 @@ use crate::one_line;
 use crate::project::ProjectDir;
 use crate::terminal_keys::Key;
 
+#[path = "../../tests/support/screen.rs"]
+mod screen;
+
+use screen::BoundedScreen;
+
 fn slug(s: &str) -> RepoSlug {
     RepoSlug::parse(s).unwrap_or_else(|e| panic!("valid slug {s:?}: {e}"))
 }
@@ -2467,21 +2472,16 @@ fn selector_unknown_or_narrow_width_refuses_before_hint_frame_or_raw_mode() {
 }
 
 #[test]
-fn selector_height_refusal_is_fail_closed_before_hint_frame_or_raw_mode() {
+fn selector_single_row_height_refuses_before_hint_frame_or_raw_mode() {
     let (_proj_dir, project) = temp_project();
-    let pending: Vec<DetectedRepo> = (0..23)
-        .map(|index| DetectedRepo {
-            slug: slug(&format!("org/r{index}")),
-            provenance: "remote".to_owned(),
-        })
-        .collect();
+    let pending = numbered_repos(23);
     let mut out = Vec::new();
-    let mut term = FakeTerminal::keys(&[Key::Eof]);
+    let mut term = FakeTerminal::keys(&[Key::Eof]).with_rows(1);
     assert_eq!(
         prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
         prompt::Outcome::TerminalTooShort {
-            needed_rows: 25,
-            rows: 24,
+            needed_rows: 2,
+            rows: 1,
         }
     );
     let rendered = String::from_utf8_lossy(&out);
@@ -2491,6 +2491,69 @@ fn selector_height_refusal_is_fail_closed_before_hint_frame_or_raw_mode() {
     assert!(!rendered.contains("\x1b[2K"), "{rendered}");
     assert_eq!(term.raw_enters, 0);
     assert_eq!(term.key_reads, 0);
+
+    // A later change to one row refuses before handling Esc (not Aborted) and
+    // writes no redraw.
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&[Key::Escape]).with_size_sequence(&[
+        TerminalSize { rows: 24, cols: 80 },
+        TerminalSize { rows: 1, cols: 80 },
+    ]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::TerminalTooShort {
+            needed_rows: 2,
+            rows: 1,
+        }
+    );
+    assert_eq!(
+        frame_writes(&out).len(),
+        1,
+        "height refusal must not redraw"
+    );
+    assert_eq!(term.raw_enters, 1);
+    assert_eq!(term.raw_leaves, 1);
+}
+
+#[test]
+fn selector_twenty_three_repos_at_24_rows_scrolls_to_done() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(23);
+    let total = 24;
+    let capacity = 23;
+    let keys: Vec<Key> = std::iter::repeat_n(Key::Down, 23)
+        .chain(std::iter::once(Key::Enter))
+        .collect();
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys).with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: (0..23).map(|i| slug(&format!("org/r{i}"))).collect(),
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 24, "initial frame plus 23 Down redraws");
+    let heights = vec![24; frames.len()];
+    let snapshots = replay_frames(&frames, &heights, 80);
+    let marks = vec![false; 23];
+    assert_eq!(snapshots[0], expected_window(total, 0, capacity, 0, &marks));
+    assert!(
+        !snapshots[0].iter().any(|line| line.contains("Done")),
+        "{:?}",
+        snapshots[0]
+    );
+    assert_eq!(
+        snapshots[23],
+        expected_window(total, 1, capacity, 23, &marks)
+    );
+    assert_eq!(snapshots[23].last().unwrap(), "> Done — confirm and finish");
+    assert!(
+        !snapshots[23].iter().any(|line| line.contains("org/r0")),
+        "{:?}",
+        snapshots[23]
+    );
 }
 
 #[test]
@@ -2542,6 +2605,7 @@ fn selector_width_and_height_refusals_give_concrete_caller_guidance() {
     let err = resolve_for_launch_with(inputs(), Some(&mut term), &mut out, 1000).unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("terminal height 1 is too short"), "{msg}");
+    assert!(msg.contains("needs at least 2 rows"), "{msg}");
     assert!(
         msg.contains("agent-vm config repos approve --expect Org/App"),
         "{msg}"
@@ -2814,6 +2878,12 @@ impl Screen {
                         self.ensure_row();
                         self.rows[self.row].fill(' ');
                     }
+                    ("", 'J') => {
+                        self.ensure_row();
+                        for row in &mut self.rows[self.row..] {
+                            row.fill(' ');
+                        }
+                    }
                     ("?2004", 'h') | ("?2004", 'l') => {}
                     (digits, 'A') => {
                         let count = digits.parse::<usize>().expect("cursor-up count");
@@ -2939,6 +3009,557 @@ fn selector_screen_model_replay_keeps_one_frame_and_no_wrapped_long_row() {
             .any(|line| line.contains("GitHub repository decisions for")),
         "{lines:?}"
     );
+}
+
+fn numbered_repos(count: usize) -> Vec<DetectedRepo> {
+    (0..count)
+        .map(|index| DetectedRepo {
+            slug: slug(&format!("org/r{index}")),
+            provenance: format!("remote \"org/r{index}\" in .git/config"),
+        })
+        .collect()
+}
+
+fn numbered_row(index: usize, total: usize, cursor: usize, marked: bool) -> String {
+    let active = if cursor == index { "> " } else { "  " };
+    if index + 1 == total {
+        format!("{active}Done — confirm and finish")
+    } else {
+        let mark = if marked { "[x]" } else { "[ ]" };
+        format!("{active}{mark} org/r{index} (remote \\\"org/r{index}\\\" in .git/config)")
+    }
+}
+
+fn expected_window(
+    total: usize,
+    start: usize,
+    capacity: usize,
+    cursor: usize,
+    marks: &[bool],
+) -> Vec<String> {
+    (start..start + capacity)
+        .map(|index| {
+            let marked = marks.get(index).copied().unwrap_or(false);
+            numbered_row(index, total, cursor, marked)
+        })
+        .collect()
+}
+
+fn frame_writes(out: &RecordingWriter) -> Vec<String> {
+    out.writes
+        .iter()
+        .filter(|write| write.windows(4).any(|window| window == b"\x1b[2K"))
+        .map(|write| String::from_utf8(write.clone()).expect("frame write is UTF-8"))
+        .collect()
+}
+
+fn oracle_viewport_capacity(total: usize, available: usize) -> usize {
+    total.min(available)
+}
+
+fn oracle_viewport_start(total: usize, capacity: usize, cursor: usize, start: usize) -> usize {
+    let max_start = total - capacity;
+    let clamped = start.min(max_start);
+    if cursor < clamped {
+        cursor
+    } else if cursor >= clamped + capacity {
+        cursor + 1 - capacity
+    } else {
+        clamped
+    }
+}
+
+fn replay_frames(frames: &[String], heights: &[usize], cols: usize) -> Vec<Vec<String>> {
+    assert_eq!(frames.len(), heights.len());
+    let mut screen = BoundedScreen::new(heights[0], cols);
+    let mut snapshots = Vec::with_capacity(frames.len());
+    let mut previous_rows = None;
+    for (index, (frame, &height)) in frames.iter().zip(heights).enumerate() {
+        if let Some(rows) = previous_rows {
+            let expected = format!("\x1b[{rows}A");
+            assert!(
+                frame.starts_with(&expected),
+                "frame {index} must move up exactly {rows} rows: {frame:?}"
+            );
+        }
+        if height != screen.height() {
+            screen.resize(height, cols);
+        }
+        screen.feed(frame);
+        snapshots.push(screen.lines());
+        previous_rows = Some(frame.matches("\x1b[2K").count());
+    }
+    snapshots
+}
+
+fn parsed_window_start(lines: &[String], total: usize) -> usize {
+    let first = lines.first().expect("frame has rows");
+    if first.contains("Done — confirm and finish") {
+        return total - 1;
+    }
+    let marker = "org/r";
+    let pos = first.find(marker).expect("repo row") + marker.len();
+    let digits: String = first[pos..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().expect("repo index")
+}
+
+fn assert_selector_snapshot(lines: &[String], max_rows: usize, cursor: usize, total: usize) {
+    assert!(
+        lines.len() <= max_rows,
+        "frame rows {} exceed {max_rows}: {lines:?}",
+        lines.len()
+    );
+    assert_eq!(
+        lines.iter().filter(|line| line.starts_with("> ")).count(),
+        1,
+        "one active row: {lines:?}"
+    );
+    if cursor == total - 1 {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "> Done — confirm and finish"),
+            "Done is visible when active: {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn viewport_kernel_matches_scrolling_oracle() {
+    let totals = (1usize..=16).chain(std::iter::once(65));
+    for total in totals {
+        for available in 1..=total + 2 {
+            let capacity = prompt::viewport_capacity(total, available);
+            assert_eq!(capacity, oracle_viewport_capacity(total, available));
+            assert!(capacity >= 1 && capacity <= total && capacity <= available);
+        }
+        for capacity in 1..=total {
+            for start in 0..=total + 2 {
+                for cursor in 0..total {
+                    let next = prompt::viewport_start(prompt::ViewportFacts {
+                        total,
+                        capacity,
+                        cursor,
+                        start,
+                    });
+                    let expected = oracle_viewport_start(total, capacity, cursor, start);
+                    assert_eq!(
+                        next, expected,
+                        "total={total} capacity={capacity} cursor={cursor} start={start}"
+                    );
+                    assert!(next <= total - capacity);
+                    assert!(next <= cursor);
+                    assert!(cursor < next + capacity);
+                    if capacity == total {
+                        assert_eq!(next, 0);
+                    }
+                    let clamped = start.min(total - capacity);
+                    if cursor < clamped {
+                        assert_eq!(next, cursor);
+                    } else if cursor >= clamped + capacity {
+                        assert_eq!(next, cursor + 1 - capacity);
+                    } else {
+                        assert_eq!(next, clamped);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn selector_64_repos_scrolls_at_small_heights() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(64);
+    let total = 65;
+    let declined: Vec<_> = (0..64).map(|i| slug(&format!("org/r{i}"))).collect();
+    let mut keys = Vec::with_capacity(194);
+    keys.extend(vec![Key::Down; 64]);
+    keys.extend(vec![Key::Up; 64]);
+    keys.extend(vec![Key::Down; 64]);
+    keys.push(Key::Down);
+    keys.push(Key::Enter);
+    let marks = vec![false; 64];
+
+    for rows in [2_u16, 3, 4, 5, 8, 24, 65, 66] {
+        let capacity = usize::from(rows - 1).min(total);
+        let mut out = RecordingWriter::new();
+        let mut term = FakeTerminal::keys(&keys)
+            .with_rows(rows)
+            .with_columns(Some(80));
+        assert_eq!(
+            prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+            prompt::Outcome::Decided {
+                approved: Vec::new(),
+                declined: declined.clone(),
+            },
+            "height {rows}"
+        );
+        let frames = frame_writes(&out);
+        assert_eq!(frames.len(), 194, "height {rows}: initial plus 193 redraws");
+
+        let mut screen = BoundedScreen::new(usize::from(rows), 80);
+        let mut cursor = 0usize;
+        let mut start = 0usize;
+        let mut starts = Vec::with_capacity(frames.len());
+        for (frame_index, frame) in frames.iter().enumerate() {
+            if frame_index > 0 {
+                if frame_index <= 64 || frame_index > 128 {
+                    cursor = (cursor + 1).min(total - 1);
+                } else {
+                    cursor = cursor.saturating_sub(1);
+                }
+                start = oracle_viewport_start(total, capacity, cursor, start);
+            }
+            screen.feed(frame);
+            let lines = screen.lines();
+            assert_eq!(
+                lines,
+                expected_window(total, start, capacity, cursor, &marks),
+                "height {rows} frame {frame_index} start {start} cursor {cursor}"
+            );
+            assert_selector_snapshot(&lines, usize::from(rows) - 1, cursor, total);
+            assert_eq!(parsed_window_start(&lines, total), start);
+            starts.push(start);
+        }
+        assert_eq!(
+            starts[193], starts[192],
+            "extra Down at Done keeps the bounded window at height {rows}"
+        );
+
+        match rows {
+            2 => {
+                assert_eq!(starts[1], 1);
+                assert_eq!(starts[64], 64);
+                assert_eq!(starts[65], 63);
+                assert_eq!(starts[128], 0);
+                assert_eq!(starts[129], 1);
+                assert_eq!(starts[192], 64);
+            }
+            5 => {
+                assert_eq!(starts[0], 0);
+                assert_eq!(starts[3], 0);
+                assert_eq!(starts[4], 1);
+                assert_eq!(starts[64], 61);
+                assert_eq!(starts[67], 61);
+                assert_eq!(starts[68], 60);
+                assert_eq!(starts[128], 0);
+                assert_eq!(starts[129], 0);
+                assert_eq!(starts[132], 1);
+                assert_eq!(starts[192], 61);
+            }
+            24 => {
+                assert_eq!(starts[0], 0);
+                assert_eq!(starts[22], 0);
+                assert_eq!(starts[23], 1);
+                assert_eq!(starts[64], 42);
+            }
+            65 => {
+                assert_eq!(starts[0], 0);
+                assert_eq!(starts[63], 0);
+                assert_eq!(starts[64], 1);
+                assert_eq!(starts[65], 1);
+                assert_eq!(starts[67], 1);
+                assert_eq!(starts[128], 0);
+                assert_eq!(starts[192], 1);
+            }
+            66 => {
+                assert!(starts.iter().all(|&start| start == 0));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn selector_transitions_keep_cursor_visible_with_minimal_scroll() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(64);
+    let total = 65;
+    let declined: Vec<_> = (0..64).map(|i| slug(&format!("org/r{i}"))).collect();
+    let marks = vec![false; 64];
+    let h5 = TerminalSize { rows: 5, cols: 80 };
+
+    let mut keys = vec![Key::Down; 64];
+    keys.push(Key::Down);
+    keys.push(Key::Enter);
+
+    // Grow at Done: height 5 (start 61) -> height 24 (start 42).
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(24)
+        .with_size_sequence(&vec![h5; 65])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: declined.clone(),
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 66);
+    let mut heights = vec![5; 65];
+    heights.push(24);
+    let snapshots = replay_frames(&frames, &heights, 80);
+    assert_eq!(snapshots[64], expected_window(total, 61, 4, 64, &marks));
+    assert_eq!(snapshots[65], expected_window(total, 42, 23, 64, &marks));
+    assert_eq!(parsed_window_start(&snapshots[64], total), 61);
+    assert_eq!(parsed_window_start(&snapshots[65], total), 42);
+
+    // Fallback at Done: height 5 (start 61) -> rows 0 (full list, start 0).
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(0)
+        .with_size_sequence(&vec![h5; 65])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: declined.clone(),
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 66);
+    let mut heights = vec![5; 65];
+    heights.push(66);
+    let snapshots = replay_frames(&frames, &heights, 80);
+    assert_eq!(snapshots[64], expected_window(total, 61, 4, 64, &marks));
+    assert_eq!(snapshots[65], expected_window(total, 0, 65, 64, &marks));
+    assert_eq!(parsed_window_start(&snapshots[65], total), 0);
+
+    // Return from fallback: rows 0 -> height 5 at Done (start 0 -> 61).
+    let zero = TerminalSize { rows: 0, cols: 80 };
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(5)
+        .with_size_sequence(&vec![zero; 65])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: declined.clone(),
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 66);
+    let mut heights = vec![66; 65];
+    heights.push(5);
+    let snapshots = replay_frames(&frames, &heights, 80);
+    assert_eq!(snapshots[64], expected_window(total, 0, 65, 64, &marks));
+    assert_eq!(snapshots[65], expected_window(total, 61, 4, 64, &marks));
+    assert_eq!(parsed_window_start(&snapshots[65], total), 61);
+
+    // Shrink mid-list: cursor 22, height 24 -> height 5 keeps the cursor and
+    // minimal start (start 0 -> 19).
+    let mut keys = vec![Key::Down; 22];
+    keys.push(Key::Char(' '));
+    keys.push(Key::Eof);
+    let h24 = TerminalSize { rows: 24, cols: 80 };
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(5)
+        .with_size_sequence(&[h24; 23])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Aborted
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 24);
+    let mut heights = vec![24; 23];
+    heights.push(5);
+    let snapshots = replay_frames(&frames, &heights, 80);
+    let mut marked = vec![false; 64];
+    marked[22] = true;
+    assert_eq!(snapshots[22], expected_window(total, 0, 23, 22, &marks));
+    assert_eq!(snapshots[23], expected_window(total, 19, 4, 22, &marked));
+    assert!(
+        snapshots[23]
+            .iter()
+            .any(|line| line.starts_with("> [x] org/r22"))
+    );
+
+    // Up from Done at height 2 moves the one-row window to the previous repo.
+    let mut keys = vec![Key::Down; 64];
+    keys.push(Key::Up);
+    keys.push(Key::Eof);
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(2)
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Aborted
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 66);
+    let snapshots = replay_frames(&frames, &vec![2; 66], 80);
+    assert_eq!(snapshots[64], expected_window(total, 64, 1, 64, &marks));
+    assert_eq!(snapshots[65], expected_window(total, 63, 1, 63, &marks));
+    assert_eq!(parsed_window_start(&snapshots[64], total), 64);
+    assert_eq!(parsed_window_start(&snapshots[65], total), 63);
+}
+
+#[test]
+fn selector_zero_rows_renders_full_list() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(64);
+    let total = 65;
+    let declined: Vec<_> = (1..64).map(|i| slug(&format!("org/r{i}"))).collect();
+    let declined_all: Vec<_> = (0..64).map(|i| slug(&format!("org/r{i}"))).collect();
+
+    let mut keys = vec![Key::Tab];
+    keys.extend(vec![Key::Down; 64]);
+    keys.push(Key::Enter);
+    let ended = FakeTerminal::keys(&keys);
+    let mut out = RecordingWriter::new();
+    let mut term = ended.with_rows(0).with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: vec![slug("org/r0")],
+            declined: declined.clone(),
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 66);
+    let snapshots = replay_frames(&frames, &vec![66; 66], 80);
+    let mut marked = vec![false; 64];
+    marked[0] = true;
+    assert_eq!(snapshots[0], expected_window(total, 0, 65, 0, &[false; 64]));
+    assert_eq!(snapshots[1], expected_window(total, 0, 65, 0, &marked));
+    assert_eq!(snapshots[65], expected_window(total, 0, 65, 64, &marked));
+    assert!(snapshots.iter().all(|lines| lines.len() == 65));
+
+    // Height changes 5 -> 0 -> 5 at Done.
+    let h5 = TerminalSize { rows: 5, cols: 80 };
+    let zero = TerminalSize { rows: 0, cols: 80 };
+    let mut sizes = vec![h5; 65];
+    sizes.push(zero);
+    let mut keys = vec![Key::Down; 64];
+    keys.push(Key::Down);
+    keys.push(Key::Down);
+    keys.push(Key::Enter);
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(5)
+        .with_size_sequence(&sizes)
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: declined_all,
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 67);
+    let mut heights = vec![5; 65];
+    heights.push(66);
+    heights.push(5);
+    let snapshots = replay_frames(&frames, &heights, 80);
+    let marks = vec![false; 64];
+    assert_eq!(snapshots[64], expected_window(total, 61, 4, 64, &marks));
+    assert_eq!(snapshots[65], expected_window(total, 0, 65, 64, &marks));
+    assert_eq!(snapshots[66], expected_window(total, 61, 4, 64, &marks));
+}
+
+#[test]
+fn selector_height_shrink_redraw_clears_stale_rows() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(24);
+    let total = 25;
+    let h8 = TerminalSize { rows: 8, cols: 80 };
+    let h4 = TerminalSize { rows: 4, cols: 80 };
+    let mut keys = vec![Key::Down; 2];
+    keys.push(Key::Char(' '));
+    keys.push(Key::Char(' '));
+    keys.push(Key::Eof);
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(8)
+        .with_size_sequence(&[h8, h8, h4, h4, h8])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Aborted
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 5);
+    assert!(!frames[0].contains("\x1b[J"));
+    assert!(!frames[1].contains("\x1b[J"));
+    assert!(
+        frames[2].contains("\x1b[J"),
+        "shrink frame: {:?}",
+        frames[2]
+    );
+    assert!(frames[2].starts_with("\x1b[7A"), "{:?}", frames[2]);
+    assert!(!frames[3].contains("\x1b[J"));
+    assert!(frames[3].starts_with("\x1b[3A"), "{:?}", frames[3]);
+    assert!(!frames[4].contains("\x1b[J"));
+    assert!(frames[4].starts_with("\x1b[3A"), "{:?}", frames[4]);
+
+    let snapshots = replay_frames(&frames, &[8, 8, 4, 4, 8], 80);
+    let marks = vec![false; 24];
+    assert_eq!(snapshots[0], expected_window(total, 0, 7, 0, &marks));
+    assert_eq!(snapshots[1], expected_window(total, 0, 7, 1, &marks));
+    assert_eq!(snapshots[2], expected_window(total, 0, 3, 2, &marks));
+    let mut marked = vec![false; 24];
+    marked[2] = true;
+    assert_eq!(snapshots[3], expected_window(total, 0, 3, 2, &marked));
+    assert_eq!(snapshots[4], expected_window(total, 0, 7, 2, &marks));
+}
+
+#[test]
+fn selector_width_resize_still_refuses_if_height_also_changes() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(2);
+    for next in [
+        TerminalSize { rows: 10, cols: 40 },
+        TerminalSize { rows: 1, cols: 40 },
+    ] {
+        let mut out = RecordingWriter::new();
+        let mut term = FakeTerminal::keys(&[Key::Char(' ')])
+            .with_size_sequence(&[TerminalSize { rows: 24, cols: 80 }, next]);
+        assert_eq!(
+            prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+            prompt::Outcome::TerminalResized { was: 80, now: 40 },
+            "next size {next:?}"
+        );
+        assert_eq!(frame_writes(&out).len(), 1, "next size {next:?}");
+    }
+}
+
+#[test]
+fn selector_shrink_resize_to_one_row_refuses_before_redraw() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(24);
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&[Key::Down, Key::Down, Key::Down, Key::Down, Key::Down])
+        .with_rows(8)
+        .with_size_sequence(&[
+            TerminalSize { rows: 8, cols: 80 },
+            TerminalSize { rows: 8, cols: 80 },
+            TerminalSize { rows: 8, cols: 80 },
+            TerminalSize { rows: 8, cols: 80 },
+            TerminalSize { rows: 8, cols: 80 },
+            TerminalSize { rows: 1, cols: 80 },
+        ])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::TerminalTooShort {
+            needed_rows: 2,
+            rows: 1,
+        }
+    );
+    assert_eq!(frame_writes(&out).len(), 5);
 }
 
 #[test]
