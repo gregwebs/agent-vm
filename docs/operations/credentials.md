@@ -4,6 +4,8 @@
 
 Host credential files are protected from live mounts and omitted from `:fork` copies; see [Protected host paths](mounts.md#protected-host-paths).
 
+`bin/agent-vm-ccusage` uses a locally installed, pinned `ccusage` with `CLAUDE_CONFIG_DIR` limited to Claude `projects/` session directories; it is not a sandbox. See [Token usage](../../USAGE.md#project-hook-clipboard-and-extras).
+
 **Sign in on the host, never inside the VM.** Run `claude login`, `codex login`, and `gh auth login` on your host. Run `agent-vm doctor` to see which host credentials are detected and when your Claude token expires.
 
 ## Built-in providers
