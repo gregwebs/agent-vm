@@ -486,8 +486,8 @@ fn an_unconfigured_template_verb_is_refused_without_launching() {
 }
 
 /// **R3, R6.** The named-only template is a real append: appended to the starter's
-/// own output it is a launch verb, and `doctor` describes it with the four hosts
-/// and its pane hint.
+/// own output it is a launch verb, and `doctor` describes it with the four hosts,
+/// the four ignored destinations and its pane hint.
 #[test]
 fn the_named_only_template_appends_to_the_starter_and_launches() {
     let harness = Harness::new();
@@ -534,7 +534,8 @@ fn the_named_only_template_appends_to_the_starter_and_launches() {
         rows[0].ends_with(
             "; env=1; herdr_agent=agy; network_requests=cloudcode-pa.googleapis.com,\
              daily-cloudcode-pa.googleapis.com,oauth2.googleapis.com,\
-             www.googleapis.com"
+             www.googleapis.com; ignore_egress=aicode.googleapis.com,\
+             lh3.googleusercontent.com,play.googleapis.com,www.gstatic.com"
         ),
         "{}",
         rows[0]

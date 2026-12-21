@@ -635,7 +635,8 @@ mod tests {
     }
 
     /// A named-only template is a complete, launchable definition when printed by
-    /// name: the four declared hosts and nothing else, no provider, no persist.
+    /// name: four declared hosts, four ungranted ignored destinations, no provider
+    /// or persist.
     #[test]
     fn a_named_only_template_round_trips_when_named() {
         let printed = builtin_tools_toml(&["agy".to_owned()]).unwrap();
@@ -679,6 +680,18 @@ mod tests {
                 "daily-cloudcode-pa.googleapis.com",
                 "oauth2.googleapis.com",
                 "www.googleapis.com",
+            ]
+        );
+        assert_eq!(
+            agy.ignore_egress()
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "aicode.googleapis.com",
+                "lh3.googleusercontent.com",
+                "play.googleapis.com",
+                "www.gstatic.com",
             ]
         );
     }
