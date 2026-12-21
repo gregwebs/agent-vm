@@ -4,7 +4,7 @@
 
 Accepted.
 
-Amended by [ADR-0090](0090-selective-github-repo-approval.md): decision 2's all-or-nothing `[y/N]` prompt becomes an approve/decline selector, and a launch proceeds with scope only for approved repositories.
+Amended by [ADR-0090](0090-selective-github-repo-approval.md): decision 2's all-or-nothing `[y/N]` prompt becomes a cursor-and-mark approve/decline selector with a visible Done row and immediate finish (marked approved, unmarked declined), and a launch proceeds with scope only for approved repositories.
 
 ## Context
 
@@ -22,7 +22,7 @@ In `run::launch`, after `git_report.verify_prepared(&mount_plan)` and before `en
 - `--no-git` skips discovery and store checks (`allowed_repos = cli_repos`).
 - If `D` is empty (and `!cap_exceeded`), no store directory or manifest is required or created.
 - If every detected repository is approved or declined, `allowed_repos = deduplicated(approved D U cli_repos)` with zero store writes, preserving least privilege across branch switches without auto-pruning stored decisions.
-- Otherwise, `agent-vm` never auto-approves. On an eligible foreground terminal (`StdTerminal::detect()`), it displays undecided repositories with provenance and opens the ADR-0090 approve/decline selector (`MAX_PROMPT_REPOS = 64`). Non-interactively or on summary decline, abort, EOF, or cap exceedance, it fails closed before VM creation with `agent-vm config repos approve --expect ...` / `decline --expect ...` and `--no-git` guidance.
+- Otherwise, `agent-vm` never auto-approves. On an eligible foreground terminal (`StdTerminal::detect()`), it displays undecided repositories with provenance and opens the ADR-0090 approve/decline selector (`MAX_PROMPT_REPOS = 64`). Non-interactively, or on selector abort, EOF/read error, terminal-size refusal (narrow or unknown width, one-row height, or width change during the selector), or cap exceedance, it fails closed before VM creation with `agent-vm config repos approve --expect ...` / `decline --expect ...` and `--no-git` guidance.
 
 ### 3. Pure-Rust, symlink-safe, bounded git metadata parser
 

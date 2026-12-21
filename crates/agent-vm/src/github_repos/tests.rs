@@ -20,10 +20,18 @@ use super::{
     repo_slug_bytes_valid, repo_store_within_limits, resolve_for_launch_with,
 };
 use crate::config_authority::AuthorityRefusal;
-use crate::config_pins::prompt::{Answer, ApprovalTerminal, Key};
+use crate::config_pins::prompt::{
+    ApprovalTerminal, DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS, TerminalSize,
+};
 use crate::mount::{self, MountContext};
 use crate::one_line;
 use crate::project::ProjectDir;
+use crate::terminal_keys::Key;
+
+#[path = "../../tests/support/screen.rs"]
+mod screen;
+
+use screen::BoundedScreen;
 
 fn slug(s: &str) -> RepoSlug {
     RepoSlug::parse(s).unwrap_or_else(|e| panic!("valid slug {s:?}: {e}"))
@@ -57,7 +65,6 @@ fn test_mount_context(mount_store: &std::path::Path, home: &std::path::Path) -> 
 }
 
 struct FakeTerminal {
-    answer: io::Result<Answer>,
     keys: std::collections::VecDeque<Key>,
     key_error_on_call: Option<usize>,
     foreground_fail_on_call: Option<usize>,
@@ -67,15 +74,22 @@ struct FakeTerminal {
     raw_enters: usize,
     raw_leaves: usize,
     raw_active: bool,
+    paste_enabled: bool,
     raw_leave_fails: bool,
     flushed_input: bool,
+    columns: Option<u16>,
+    rows: u16,
+    size_error: bool,
+    size_calls: usize,
+    size_sequence: std::collections::VecDeque<TerminalSize>,
+    input_pending_responses: std::collections::VecDeque<bool>,
+    input_pending_calls: usize,
 }
 
 impl FakeTerminal {
-    fn answering(answer: Answer) -> Self {
+    fn keys(keys: &[Key]) -> Self {
         Self {
-            answer: Ok(answer),
-            keys: std::collections::VecDeque::new(),
+            keys: keys.iter().copied().collect(),
             key_error_on_call: None,
             foreground_fail_on_call: None,
             foreground_calls: 0,
@@ -84,21 +98,23 @@ impl FakeTerminal {
             raw_enters: 0,
             raw_leaves: 0,
             raw_active: false,
+            paste_enabled: false,
             raw_leave_fails: false,
             flushed_input: false,
+            columns: Some(DEFAULT_TERMINAL_COLUMNS),
+            rows: DEFAULT_TERMINAL_ROWS,
+            size_error: false,
+            size_calls: 0,
+            size_sequence: std::collections::VecDeque::new(),
+            input_pending_responses: std::collections::VecDeque::new(),
+            input_pending_calls: 0,
         }
-    }
-
-    fn with_keys(mut self, keys: &[Key]) -> Self {
-        self.keys = keys.iter().copied().collect();
-        self
     }
 
     fn failing_foreground_at(call: usize) -> Self {
-        Self {
-            foreground_fail_on_call: Some(call),
-            ..Self::answering(Answer::Approve)
-        }
+        let mut term = Self::keys(&[]);
+        term.foreground_fail_on_call = Some(call);
+        term
     }
 
     fn failing_key_at(mut self, call: usize) -> Self {
@@ -109,6 +125,43 @@ impl FakeTerminal {
     fn failing_raw_restore(mut self) -> Self {
         self.raw_leave_fails = true;
         self
+    }
+
+    fn with_columns(mut self, columns: Option<u16>) -> Self {
+        self.columns = columns;
+        self
+    }
+
+    fn with_rows(mut self, rows: u16) -> Self {
+        self.rows = rows;
+        self
+    }
+
+    fn with_size_error(mut self) -> Self {
+        self.size_error = true;
+        self
+    }
+
+    fn with_input_pending_sequence(mut self, responses: &[bool]) -> Self {
+        self.input_pending_responses = responses.iter().copied().collect();
+        self
+    }
+
+    fn with_size_sequence(mut self, sizes: &[TerminalSize]) -> Self {
+        self.size_sequence = sizes.iter().copied().collect();
+        self
+    }
+}
+
+impl Drop for FakeTerminal {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert!(!self.raw_active, "raw mode left active after the selector");
+            assert!(
+                !self.paste_enabled,
+                "bracketed paste left enabled after the selector"
+            );
+        }
     }
 }
 
@@ -126,24 +179,23 @@ impl ApprovalTerminal for FakeTerminal {
         Ok(())
     }
 
-    fn read_answer(&mut self) -> io::Result<Answer> {
+    fn read_answer(&mut self) -> io::Result<crate::config_pins::prompt::Answer> {
         self.read_calls += 1;
-        match &self.answer {
-            Ok(a) => Ok(*a),
-            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
-        }
+        panic!("the GitHub selector must not ask a [y/N] summary question")
     }
 
     fn enter_raw_mode(&mut self) -> io::Result<()> {
         assert!(!self.raw_active, "raw mode entered twice without restore");
         self.raw_enters += 1;
         self.raw_active = true;
+        self.paste_enabled = true;
         Ok(())
     }
 
     fn leave_raw_mode(&mut self) -> io::Result<()> {
         self.raw_leaves += 1;
         self.raw_active = false;
+        self.paste_enabled = false;
         if self.raw_leave_fails {
             return Err(io::Error::other("restore failed"));
         }
@@ -156,6 +208,25 @@ impl ApprovalTerminal for FakeTerminal {
             return Err(io::Error::other("key read failed"));
         }
         Ok(self.keys.pop_front().unwrap_or(Key::Eof))
+    }
+
+    fn terminal_size(&mut self) -> io::Result<TerminalSize> {
+        self.size_calls += 1;
+        if self.size_error {
+            return Err(io::Error::other("terminal size ioctl failed"));
+        }
+        if let Some(size) = self.size_sequence.pop_front() {
+            return Ok(size);
+        }
+        Ok(TerminalSize {
+            rows: self.rows,
+            cols: self.columns.unwrap_or(0),
+        })
+    }
+
+    fn input_pending(&mut self) -> io::Result<bool> {
+        self.input_pending_calls += 1;
+        Ok(self.input_pending_responses.pop_front().unwrap_or(false))
     }
 }
 
@@ -1632,180 +1703,656 @@ fn pending_repos(names: &[&str]) -> Vec<DetectedRepo> {
         .collect()
 }
 
+// ── Selector and width kernel oracles ───────────────────────────────────────
+
+const ALL_KEY_CLASSES: [prompt::SelectorInput; 11] = [
+    prompt::SelectorInput::Enter,
+    prompt::SelectorInput::Up,
+    prompt::SelectorInput::Down,
+    prompt::SelectorInput::Tab,
+    prompt::SelectorInput::Space,
+    prompt::SelectorInput::MarkAll,
+    prompt::SelectorInput::ClearAll,
+    prompt::SelectorInput::Escape,
+    prompt::SelectorInput::Abort,
+    prompt::SelectorInput::Eof,
+    prompt::SelectorInput::Unsupported,
+];
+
+fn oracle_selector_step(
+    cursor: usize,
+    len: usize,
+    input_was_idle: bool,
+    key: prompt::SelectorInput,
+) -> (usize, prompt::Action) {
+    let next = match key {
+        prompt::SelectorInput::Up => cursor.saturating_sub(1),
+        prompt::SelectorInput::Down => {
+            if cursor < len {
+                cursor + 1
+            } else {
+                len
+            }
+        }
+        _ => cursor,
+    };
+    let action = match key {
+        prompt::SelectorInput::Up | prompt::SelectorInput::Down => prompt::Action::Continue,
+        prompt::SelectorInput::Enter => {
+            if cursor == len {
+                if input_was_idle {
+                    prompt::Action::Finish
+                } else {
+                    prompt::Action::Ignore
+                }
+            } else {
+                prompt::Action::Toggle(cursor)
+            }
+        }
+        prompt::SelectorInput::Tab | prompt::SelectorInput::Space => {
+            if cursor < len {
+                prompt::Action::Toggle(cursor)
+            } else {
+                prompt::Action::Ignore
+            }
+        }
+        prompt::SelectorInput::MarkAll => prompt::Action::MarkAll,
+        prompt::SelectorInput::ClearAll => prompt::Action::ClearAll,
+        prompt::SelectorInput::Escape
+        | prompt::SelectorInput::Abort
+        | prompt::SelectorInput::Eof => prompt::Action::Abort,
+        prompt::SelectorInput::Unsupported => prompt::Action::Ignore,
+    };
+    (next, action)
+}
+
 #[test]
-fn selector_enter_down_and_up_toggle_earlier_row_with_summary() {
+fn selector_step_matches_independent_oracle_over_cursors_lengths_keys_and_idle() {
+    for len in 0..=4 {
+        for cursor in 0..=len {
+            for input_was_idle in [false, true] {
+                for key in ALL_KEY_CLASSES {
+                    let facts = prompt::SelectorFacts {
+                        cursor,
+                        len,
+                        input_was_idle,
+                    };
+                    let result = prompt::selector_step(facts, key);
+                    let expected = oracle_selector_step(cursor, len, input_was_idle, key);
+                    assert_eq!(
+                        (result.next, result.action),
+                        expected,
+                        "cursor={cursor} len={len} idle={input_was_idle} key={key:?}"
+                    );
+                    assert!(result.next <= len);
+                    if let prompt::Action::Toggle(index) = result.action {
+                        assert!(index < len && index == cursor);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn selector_step_contract_properties_hold_over_the_table() {
+    for len in 0..=4 {
+        for cursor in 0..=len {
+            for input_was_idle in [false, true] {
+                for key in ALL_KEY_CLASSES {
+                    let facts = prompt::SelectorFacts {
+                        cursor,
+                        len,
+                        input_was_idle,
+                    };
+                    let out = prompt::selector_step(facts, key);
+                    if out.action == prompt::Action::Finish {
+                        assert_eq!(cursor, len);
+                        assert_eq!(key, prompt::SelectorInput::Enter);
+                        assert!(input_was_idle);
+                    }
+                    if key == prompt::SelectorInput::Enter && cursor == len && !input_was_idle {
+                        assert_eq!(out.action, prompt::Action::Ignore);
+                        assert_eq!(out.next, cursor);
+                    }
+                    if matches!(
+                        key,
+                        prompt::SelectorInput::Escape
+                            | prompt::SelectorInput::Abort
+                            | prompt::SelectorInput::Eof
+                    ) {
+                        assert_eq!(out.action, prompt::Action::Abort);
+                    }
+                    if matches!(key, prompt::SelectorInput::Up | prompt::SelectorInput::Down) {
+                        assert_eq!(out.action, prompt::Action::Continue);
+                    }
+                    if key == prompt::SelectorInput::Up {
+                        assert_eq!(out.next, cursor.saturating_sub(1));
+                    }
+                    if key == prompt::SelectorInput::Down {
+                        assert_eq!(out.next, if cursor < len { cursor + 1 } else { len });
+                    }
+                    if matches!(
+                        key,
+                        prompt::SelectorInput::MarkAll | prompt::SelectorInput::ClearAll
+                    ) {
+                        assert_eq!(out.next, cursor);
+                    }
+                    if key == prompt::SelectorInput::Unsupported
+                        || out.action == prompt::Action::Ignore
+                    {
+                        assert_eq!(out.next, cursor);
+                    }
+                    if matches!(
+                        key,
+                        prompt::SelectorInput::Tab | prompt::SelectorInput::Space
+                    ) && cursor == len
+                    {
+                        assert_eq!(out.action, prompt::Action::Ignore);
+                        assert_eq!(out.next, cursor);
+                    }
+                    if key == prompt::SelectorInput::Enter && cursor < len {
+                        assert_eq!(out.action, prompt::Action::Toggle(cursor));
+                        assert_eq!(out.next, cursor);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fit_provenance_matches_independent_oracle_and_respects_width() {
+    for cols in 1..=24_usize {
+        for prefix in 0..cols {
+            for provenance in 0..=30_usize {
+                let fit = prompt::fit_provenance(prompt::RowWidths {
+                    prefix,
+                    provenance,
+                    cols,
+                });
+                let budget = cols - 1 - prefix;
+                let expected = if provenance == 0 {
+                    (0, false)
+                } else if budget >= 3 && provenance <= budget - 3 {
+                    (provenance, false)
+                } else if budget > 3 + 3 {
+                    (budget - 3 - 3, true)
+                } else {
+                    (0, true)
+                };
+                assert_eq!(
+                    (fit.keep, fit.clipped),
+                    expected,
+                    "prefix={prefix} provenance={provenance} cols={cols}"
+                );
+                assert!(fit.keep <= provenance);
+                assert!(prefix + fit.keep < cols);
+                assert_eq!(fit.clipped, fit.keep < provenance);
+                if fit.keep > 0 {
+                    assert!(prefix + 3 + fit.keep + if fit.clipped { 3 } else { 0 } < cols);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fit_provenance_never_renders_a_row_wider_than_cols_minus_one() {
+    for cols in [1_usize, 2, 3, 4, 5, 6, 7, 8, 10, 20, 40, 80, 147, 200] {
+        for prefix in [0_usize, 1, 2, 3, 5, 6, 11, cols.saturating_sub(1)] {
+            if prefix >= cols {
+                continue;
+            }
+            for provenance in [
+                0_usize, 1, 2, 3, 4, 5, 6, 7, 10, 20, 39, 40, 79, 80, 81, 140, 1000,
+            ] {
+                let fit = prompt::fit_provenance(prompt::RowWidths {
+                    prefix,
+                    provenance,
+                    cols,
+                });
+                let row_width = if fit.keep == 0 {
+                    prefix
+                } else {
+                    prefix + 3 + fit.keep + if fit.clipped { 3 } else { 0 }
+                };
+                assert!(
+                    row_width < cols,
+                    "prefix={prefix} provenance={provenance} cols={cols} fit={fit:?} width={row_width}"
+                );
+                assert!(fit.keep <= provenance);
+                assert_eq!(fit.clipped, fit.keep < provenance);
+            }
+        }
+    }
+}
+
+// ── Selector behaviour ───────────────────────────────────────────────────────
+
+#[test]
+fn selector_initial_frame_has_first_row_cursor_unmarked_and_visible_done() {
     let (_proj_dir, project) = temp_project();
-    let pending = pending_repos(&["org/a", "org/b", "org/c", "org/d"]);
+    let pending = pending_repos(&["org/a", "org/b"]);
 
     let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[
-        Key::Enter,
-        Key::Up,
-        Key::Down,
-        Key::Enter,
-        Key::Down,
+    let mut term = FakeTerminal::keys(&[Key::Eof]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Aborted
+    );
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(rendered.contains("new (undecided, 2):"), "{rendered}");
+    assert!(
+        rendered.contains(
+            "Selector: [x] = approve, [ ] = decline. Up/Down move cursor; Tab/Space/Enter \
+             toggle mark; a marks all; n clears all; Enter on Done saves; Esc aborts."
+        ),
+        "{rendered}"
+    );
+    assert!(rendered.contains("> [ ] org/a"), "{rendered}");
+    assert!(rendered.contains("  [ ] org/b"), "{rendered}");
+    assert!(
+        rendered.contains("  Done — confirm and finish"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Current row"), "{rendered}");
+    assert!(!rendered.contains("[y/N]"), "{rendered}");
+    assert!(!rendered.contains("[1] +"), "{rendered}");
+    assert_eq!(term.read_calls, 0);
+    assert_eq!(term.foreground_calls, 2);
+    assert_eq!(term.size_calls, 2);
+    assert_eq!(term.raw_enters, 1);
+    assert_eq!(term.raw_leaves, 1);
+    assert!(!term.raw_active);
+    assert!(!term.paste_enabled);
+    assert!(term.flushed_input);
+}
+
+#[test]
+fn selector_cursor_clamps_at_first_and_done_without_moving_marks() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a", "org/b", "org/c"]);
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[
+        Key::Up,    // clamped at first row
+        Key::Tab,   // mark row 0
+        Key::Down,  // row 1
+        Key::Down,  // row 2
+        Key::Down,  // Done
+        Key::Down,  // clamped at Done
+        Key::Up,    // row 2
+        Key::Up,    // row 1
+        Key::Up,    // row 0
+        Key::Up,    // clamped at first row
+        Key::Down,  // row 1
+        Key::Down,  // row 2
+        Key::Down,  // Done
+        Key::Enter, // finish
+    ]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: vec![slug("org/a")],
+            declined: vec![slug("org/b"), slug("org/c")],
+        }
+    );
+    assert_eq!(term.key_reads, 14);
+}
+
+#[test]
+fn selector_tab_space_and_enter_toggle_repeatedly_without_advancing() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a"]);
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[
+        Key::Tab,       // on
+        Key::Tab,       // off
+        Key::Char(' '), // on
+        Key::Char(' '), // off
+        Key::Enter,     // on (does not advance)
+        Key::Enter,     // off
+        Key::Enter,     // on
+        Key::Down,      // Done
+        Key::Enter,     // finish
+    ]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: vec![slug("org/a")],
+            declined: Vec::new(),
+        }
+    );
+
+    // Enter on a repo row toggles and does not move the cursor.
+    let pending = pending_repos(&["org/a", "org/b"]);
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[
+        Key::Enter, // mark org/a
+        Key::Down,  // row 1
+        Key::Down,  // Done
         Key::Enter,
     ]);
     assert_eq!(
         prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
         prompt::Outcome::Decided {
-            approved: vec![slug("org/b"), slug("org/d")],
-            declined: vec![slug("org/a"), slug("org/c")],
+            approved: vec![slug("org/a")],
+            declined: vec![slug("org/b")],
         }
     );
-    let rendered = String::from_utf8_lossy(&out);
-    assert!(rendered.contains("Selector:"), "{rendered}");
-    assert!(rendered.contains("approve (2):"), "{rendered}");
-    assert!(rendered.contains("decline (2):"), "{rendered}");
-    assert!(rendered.contains("+ org/b"), "{rendered}");
-    assert!(rendered.contains("- org/a"), "{rendered}");
-    assert!(
-        rendered.contains("Record these GitHub repository decisions? [y/N] "),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("Current row 1/4: org/a [undecided]"),
-        "{rendered}"
-    );
-    assert!(rendered.contains("Row 1/4 org/a: approved"), "{rendered}");
-    assert!(
-        rendered.contains("Current row 1/4: org/a [approved]"),
-        "{rendered}"
-    );
-    assert!(rendered.contains("Row 3/4 org/c: declined"), "{rendered}");
-    assert!(rendered.contains("All rows decided."), "{rendered}");
-    assert!(term.flushed_input);
-    assert_eq!(term.foreground_calls, 4);
-    assert_eq!(term.raw_enters, 1);
-    assert_eq!(term.raw_leaves, 1);
-    assert!(!term.raw_active);
 }
 
 #[test]
-fn selector_accepts_letter_and_word_all_none_forms() {
+fn selector_mark_all_and_clear_all_are_case_insensitive_and_preserve_cursor() {
     let (_proj_dir, project) = temp_project();
     let pending = pending_repos(&["org/a", "org/b"]);
 
-    let all_cases: [&[Key]; 2] = [
-        &[Key::Char('a'), Key::Enter],
-        &[Key::Char('A'), Key::Char('L'), Key::Char('L'), Key::Enter],
-    ];
-    for keys in all_cases {
-        let mut out = Vec::new();
-        let mut term = FakeTerminal::answering(Answer::Approve).with_keys(keys);
-        assert_eq!(
-            prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
-            prompt::Outcome::Decided {
-                approved: vec![slug("org/a"), slug("org/b")],
-                declined: Vec::new(),
-            }
-        );
-        assert_eq!(term.key_reads, keys.len());
-    }
-
-    let none_cases: [&[Key]; 2] = [
-        &[Key::Char('n'), Key::Enter],
-        &[
-            Key::Char('n'),
-            Key::Char('o'),
-            Key::Char('n'),
-            Key::Char('e'),
-            Key::Enter,
-        ],
-    ];
-    for keys in none_cases {
-        let mut out = Vec::new();
-        let mut term = FakeTerminal::answering(Answer::Approve).with_keys(keys);
-        assert_eq!(
-            prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
-            prompt::Outcome::Decided {
-                approved: Vec::new(),
-                declined: vec![slug("org/a"), slug("org/b")],
-            }
-        );
-    }
-}
-
-#[test]
-fn selector_summary_decline_abort_eof_invalid_and_no_answer() {
-    let (_proj_dir, project) = temp_project();
-    let pending = pending_repos(&["org/a"]);
-
-    let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::Decline).with_keys(&[Key::Enter]);
-    assert_eq!(
-        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
-        prompt::Outcome::Cancelled
-    );
-
-    let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::NoAnswer).with_keys(&[Key::Enter]);
-    assert_eq!(
-        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
-        prompt::Outcome::NoAnswer
-    );
-
-    for aborted in [
-        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Abort]),
-        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Eof]),
-        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Invalid]),
-        FakeTerminal::answering(Answer::Approve).with_keys(&[
-            Key::Char('b'),
-            Key::Char('o'),
-            Key::Char('g'),
-            Key::Char('u'),
-            Key::Char('s'),
-            Key::Enter,
-        ]),
+    for (key, expected_approved, expected_declined) in [
+        (Key::Char('a'), vec![slug("org/a")], vec![slug("org/b")]),
+        (Key::Char('A'), vec![slug("org/a")], vec![slug("org/b")]),
+        (Key::Char('n'), vec![slug("org/b")], vec![slug("org/a")]),
+        (Key::Char('N'), vec![slug("org/b")], vec![slug("org/a")]),
     ] {
         let mut out = Vec::new();
-        let mut term = aborted;
+        let mut term = FakeTerminal::keys(&[
+            Key::Down,      // cursor row 1
+            key,            // all true for a/A, all false for n/N
+            Key::Char(' '), // toggles row 1, proving the cursor stayed there
+            Key::Down,      // Done
+            Key::Enter,
+        ]);
         assert_eq!(
             prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
-            prompt::Outcome::Aborted
+            prompt::Outcome::Decided {
+                approved: expected_approved,
+                declined: expected_declined,
+            },
+            "key {key:?}"
         );
-        assert_eq!(
-            term.read_calls, 0,
-            "abort must not reach summary confirmation"
-        );
-        assert!(!term.raw_active, "raw mode must be restored on abort");
     }
+
+    // Mark all after a partial mark sets every row, and clear all clears every row.
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[
+        Key::Char(' '), // mark row 0
+        Key::Down,      // row 1
+        Key::Char('a'), // mark all
+        Key::Down,      // Done
+        Key::Enter,
+    ]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: vec![slug("org/a"), slug("org/b")],
+            declined: Vec::new(),
+        }
+    );
 }
 
 #[test]
-fn selector_restores_raw_mode_on_read_error_and_restore_error() {
+fn selector_fresh_done_enter_declines_all_without_summary_prompt() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a", "org/b", "org/c"]);
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[Key::Down, Key::Down, Key::Down, Key::Enter]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: vec![slug("org/a"), slug("org/b"), slug("org/c")],
+        }
+    );
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(rendered.contains("approve (0):"), "{rendered}");
+    assert!(rendered.contains("decline (3):"), "{rendered}");
+    assert!(rendered.contains("    - org/a"), "{rendered}");
+    assert!(!rendered.contains("[y/N]"), "{rendered}");
+    assert!(!rendered.contains("Record these"), "{rendered}");
+    assert_eq!(term.read_calls, 0);
+    assert_eq!(term.key_reads, 4);
+    assert!(!term.paste_enabled);
+}
+
+#[test]
+fn selector_done_row_ignores_tab_and_space_and_up_returns_to_last_repo() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a", "org/b"]);
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[
+        Key::Down,      // row 1
+        Key::Down,      // Done
+        Key::Tab,       // ignored on Done
+        Key::Char(' '), // ignored on Done
+        Key::Up,        // back to last repo (row 1)
+        Key::Tab,       // mark last repo
+        Key::Down,      // Done
+        Key::Enter,
+    ]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: vec![slug("org/b")],
+            declined: vec![slug("org/a")],
+        }
+    );
+}
+
+#[test]
+fn selector_done_enter_is_ignored_when_input_was_queued_before_the_read() {
     let (_proj_dir, project) = temp_project();
     let pending = pending_repos(&["org/a"]);
 
     let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::Approve)
-        .with_keys(&[Key::Enter])
-        .failing_key_at(1);
-    assert!(prompt::run(project.path(), &[], &pending, &mut term, &mut out).is_err());
+    let mut term = FakeTerminal::keys(&[
+        Key::Down,   // Done
+        Key::Enter,  // pending before this read, idle after: ignored, no finish
+        Key::Escape, // deterministic abort after the ignored Enter
+    ])
+    .with_input_pending_sequence(&[false, true, false, false]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Aborted
+    );
+    assert_eq!(
+        term.input_pending_calls, 4,
+        "one before each key read and one after Enter on Done"
+    );
+    assert_eq!(term.read_calls, 0);
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(
+        !rendered.contains("GitHub repository decisions for"),
+        "queued input must prevent finishing: {rendered}"
+    );
+}
+
+#[test]
+fn selector_done_enter_is_ignored_when_input_remains_queued_after_the_read() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a"]);
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[
+        Key::Down,   // Done
+        Key::Enter,  // idle before, pending after: ignored, no finish
+        Key::Escape, // deterministic abort after the ignored Enter
+    ])
+    .with_input_pending_sequence(&[false, false, true, false]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Aborted
+    );
+    assert_eq!(term.input_pending_calls, 4);
+    assert_eq!(term.read_calls, 0);
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(
+        !rendered.contains("GitHub repository decisions for"),
+        "queued input must prevent finishing: {rendered}"
+    );
+}
+
+#[test]
+fn selector_width_change_after_first_frame_refuses_without_redraw_or_summary() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a"]);
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[Key::Char(' '), Key::Escape]).with_size_sequence(&[
+        TerminalSize { rows: 24, cols: 80 },
+        TerminalSize { rows: 24, cols: 40 },
+    ]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::TerminalResized { was: 80, now: 40 }
+    );
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(rendered.contains("Done — confirm and finish"), "{rendered}");
+    assert!(
+        !rendered.contains("\x1b[2A"),
+        "width change must not redraw a new frame: {rendered}"
+    );
+    assert!(
+        !rendered.contains("GitHub repository decisions for"),
+        "width change must not print a summary: {rendered}"
+    );
+    assert!(!term.raw_active, "raw mode must be restored");
+    assert!(!term.paste_enabled, "bracketed paste must be restored");
+    assert_eq!(term.key_reads, 1);
+}
+
+#[test]
+fn selector_unsupported_and_other_printable_keys_are_ignored_without_abort() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a"]);
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[
+        Key::Unsupported,
+        Key::Char('q'),
+        Key::Char('Z'),
+        Key::Tab, // mark org/a
+        Key::Unsupported,
+        Key::Down, // Done
+        Key::Char('x'),
+        Key::Enter,
+    ]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: vec![slug("org/a")],
+            declined: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn selector_aborts_on_abort_eof_and_escape_restoring_paste_and_writing_nothing() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a", "org/b"]);
+
+    for keys in [&[Key::Abort][..], &[Key::Eof][..], &[Key::Escape][..]] {
+        let mut out = Vec::new();
+        let mut term = FakeTerminal::keys(keys);
+        assert_eq!(
+            prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+            prompt::Outcome::Aborted,
+            "keys {keys:?}"
+        );
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(
+            !rendered.contains("GitHub repository decisions for"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("[y/N]"), "{rendered}");
+        assert_eq!(term.read_calls, 0);
+        assert_eq!(term.raw_enters, 1);
+        assert_eq!(term.raw_leaves, 1);
+        assert!(!term.raw_active);
+        assert!(!term.paste_enabled);
+    }
+}
+
+#[test]
+fn selector_restores_raw_mode_and_paste_on_read_error_and_reports_combined_restore_failure() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a"]);
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[Key::Tab]).failing_key_at(1);
+    let error = prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap_err();
+    assert!(error.to_string().contains("key read failed"), "{error}");
     assert_eq!(term.raw_enters, 1);
     assert_eq!(term.raw_leaves, 1);
     assert!(!term.raw_active);
-
-    let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::Approve)
-        .with_keys(&[Key::Enter])
-        .failing_raw_restore();
-    assert!(prompt::run(project.path(), &[], &pending, &mut term, &mut out).is_err());
-    assert_eq!(term.raw_leaves, 1);
+    assert!(!term.paste_enabled);
     assert_eq!(term.read_calls, 0);
 
     let mut out = Vec::new();
-    let mut term = FakeTerminal::failing_foreground_at(2).with_keys(&[Key::Enter]);
+    let mut term = FakeTerminal::keys(&[Key::Down, Key::Down, Key::Enter]).failing_raw_restore();
+    let error = prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap_err();
+    assert!(error.to_string().contains("restore failed"), "{error}");
+    assert_eq!(term.raw_leaves, 1);
+    assert_eq!(term.read_calls, 0);
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(
+        !rendered.contains("GitHub repository decisions for"),
+        "restore failure happens before the summary: {rendered}"
+    );
+
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[Key::Tab])
+        .failing_key_at(1)
+        .failing_raw_restore();
+    let error = prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("key read failed"), "{message}");
+    assert!(
+        message.contains("additionally failed to restore the terminal"),
+        "{message}"
+    );
+}
+
+#[test]
+fn selector_foreground_failure_ordering_stays_before_raw_mode() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a"]);
+
+    // Failure on the first verify: only the append-only header is written, and
+    // no width, hint, frame, or input is touched.
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::failing_foreground_at(1);
+    assert!(prompt::run(project.path(), &[], &pending, &mut term, &mut out).is_err());
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(rendered.contains("require host approval"), "{rendered}");
+    assert!(!rendered.contains("Selector:"), "{rendered}");
+    assert!(!rendered.contains("Done"), "{rendered}");
+    assert_eq!(term.foreground_calls, 1);
+    assert_eq!(term.size_calls, 0);
+    assert_eq!(term.raw_enters, 0);
+    assert_eq!(term.key_reads, 0);
+
+    // Failure on the second verify: frame is rendered, hints are printed, but
+    // no raw mode, no input flush, and no read.
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::failing_foreground_at(2);
     assert!(prompt::run(project.path(), &[], &pending, &mut term, &mut out).is_err());
     assert_eq!(term.foreground_calls, 2);
+    assert_eq!(term.size_calls, 1);
     assert_eq!(term.raw_enters, 0);
     assert_eq!(term.raw_leaves, 0);
     assert_eq!(term.key_reads, 0);
     assert_eq!(term.read_calls, 0);
+    assert!(!term.flushed_input);
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(rendered.contains("Selector:"), "{rendered}");
+    assert!(rendered.contains("Done — confirm and finish"), "{rendered}");
 }
 
 #[test]
-fn selector_cap_refuses_before_render_or_input() {
+fn selector_cap_refuses_before_render_terminal_or_columns() {
     let (_proj_dir, project) = temp_project();
     let too_many: Vec<DetectedRepo> = (0..=MAX_PROMPT_REPOS)
         .map(|i| DetectedRepo {
@@ -1814,7 +2361,7 @@ fn selector_cap_refuses_before_render_or_input() {
         })
         .collect();
     let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::Approve);
+    let mut term = FakeTerminal::keys(&[Key::Eof]);
     assert_eq!(
         prompt::run(project.path(), &[], &too_many, &mut term, &mut out).unwrap(),
         prompt::Outcome::TooLarge {
@@ -1824,9 +2371,1195 @@ fn selector_cap_refuses_before_render_or_input() {
     );
     assert!(out.is_empty());
     assert_eq!(term.foreground_calls, 0);
+    assert_eq!(term.size_calls, 0);
     assert_eq!(term.raw_enters, 0);
     assert_eq!(term.key_reads, 0);
     assert_eq!(term.read_calls, 0);
+}
+
+#[test]
+fn selector_unknown_or_narrow_width_refuses_before_hint_frame_or_raw_mode() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a"]);
+
+    // Unknown width (zero columns) is reported without a concrete column count.
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[Key::Down, Key::Down, Key::Enter]).with_columns(None);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::TerminalTooNarrow {
+            needed: 28,
+            columns: None,
+        }
+    );
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(rendered.contains("require host approval"), "{rendered}");
+    assert!(!rendered.contains("Selector:"), "{rendered}");
+    assert!(!rendered.contains("Done"), "{rendered}");
+    assert!(!rendered.contains("\x1b[2K"), "{rendered}");
+    assert_eq!(term.foreground_calls, 1);
+    assert_eq!(term.size_calls, 1);
+    assert_eq!(term.raw_enters, 0);
+    assert_eq!(term.key_reads, 0);
+
+    // Width too narrow for the fixed Done row (Done row is 27 columns, so it
+    // needs at least 28 terminal columns).
+    for columns in [0, 1, 20, 27] {
+        let mut out = Vec::new();
+        let mut term =
+            FakeTerminal::keys(&[Key::Down, Key::Down, Key::Enter]).with_columns(Some(columns));
+        assert_eq!(
+            prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+            prompt::Outcome::TerminalTooNarrow {
+                needed: 28,
+                columns: (columns > 0).then_some(columns),
+            },
+            "columns={columns}"
+        );
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(!rendered.contains("Selector:"), "{rendered}");
+        assert!(!rendered.contains("Done"), "{rendered}");
+        assert_eq!(term.raw_enters, 0);
+        assert_eq!(term.key_reads, 0);
+    }
+
+    // A long slug's fixed prefix cannot fit even on a wide terminal: fail closed
+    // before HINT/frame/raw mode.
+    let long_slug = format!(
+        "{}/{}",
+        "o".repeat(MAX_OWNER_BYTES),
+        "r".repeat(MAX_REPO_NAME_BYTES)
+    );
+    let pending = vec![DetectedRepo {
+        slug: slug(&long_slug),
+        provenance: "remote".to_owned(),
+    }];
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[Key::Down, Key::Down, Key::Enter]).with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::TerminalTooNarrow {
+            needed: 147,
+            columns: Some(80),
+        }
+    );
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(!rendered.contains("Selector:"), "{rendered}");
+    assert!(!rendered.contains("Done"), "{rendered}");
+    assert_eq!(term.raw_enters, 0);
+
+    // Size query errors preserve the io error rather than becoming a width.
+    let pending = pending_repos(&["org/a"]);
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[Key::Down, Key::Down, Key::Enter]).with_size_error();
+    let error = prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap_err();
+    assert!(
+        error.to_string().contains("terminal size ioctl failed"),
+        "{error}"
+    );
+    assert_eq!(term.raw_enters, 0);
+
+    // The exact minimum width (28 = Done row 27 + 1) is accepted.
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[Key::Down, Key::Down, Key::Enter]).with_columns(Some(28));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: vec![slug("org/a")],
+        }
+    );
+}
+
+#[test]
+fn selector_single_row_height_refuses_before_hint_frame_or_raw_mode() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(23);
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[Key::Eof]).with_rows(1);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::TerminalTooShort {
+            needed_rows: 2,
+            rows: 1,
+        }
+    );
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(rendered.contains("require host approval"), "{rendered}");
+    assert!(!rendered.contains("Selector:"), "{rendered}");
+    assert!(!rendered.contains("Done"), "{rendered}");
+    assert!(!rendered.contains("\x1b[2K"), "{rendered}");
+    assert_eq!(term.raw_enters, 0);
+    assert_eq!(term.key_reads, 0);
+
+    // A later change to one row refuses before handling Esc (not Aborted) and
+    // writes no redraw.
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&[Key::Escape]).with_size_sequence(&[
+        TerminalSize { rows: 24, cols: 80 },
+        TerminalSize { rows: 1, cols: 80 },
+    ]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::TerminalTooShort {
+            needed_rows: 2,
+            rows: 1,
+        }
+    );
+    assert_eq!(
+        frame_writes(&out).len(),
+        1,
+        "height refusal must not redraw"
+    );
+    assert_eq!(term.raw_enters, 1);
+    assert_eq!(term.raw_leaves, 1);
+}
+
+#[test]
+fn selector_twenty_three_repos_at_24_rows_scrolls_to_done() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(23);
+    let total = 24;
+    let capacity = 23;
+    let keys: Vec<Key> = std::iter::repeat_n(Key::Down, 23)
+        .chain(std::iter::once(Key::Enter))
+        .collect();
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys).with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: (0..23).map(|i| slug(&format!("org/r{i}"))).collect(),
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 24, "initial frame plus 23 Down redraws");
+    let heights = vec![24; frames.len()];
+    let snapshots = replay_frames(&frames, &heights, 80);
+    let marks = vec![false; 23];
+    assert_eq!(snapshots[0], expected_window(total, 0, capacity, 0, &marks));
+    assert!(
+        !snapshots[0].iter().any(|line| line.contains("Done")),
+        "{:?}",
+        snapshots[0]
+    );
+    assert_eq!(
+        snapshots[23],
+        expected_window(total, 1, capacity, 23, &marks)
+    );
+    assert_eq!(snapshots[23].last().unwrap(), "> Done — confirm and finish");
+    assert!(
+        !snapshots[23].iter().any(|line| line.contains("org/r0")),
+        "{:?}",
+        snapshots[23]
+    );
+}
+
+#[test]
+fn selector_width_and_height_refusals_give_concrete_caller_guidance() {
+    let home = tempfile::tempdir().unwrap();
+    let (proj_dir, project) = temp_project();
+    std::fs::create_dir(proj_dir.path().join(".git")).unwrap();
+    std::fs::write(
+        proj_dir.path().join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/Org/App.git\n",
+    )
+    .unwrap();
+    let inputs = || LaunchRepoInputs {
+        no_git: false,
+        cli_repos: &[],
+        project: &project,
+        home: Some(home.path()),
+        repo_scan_roots: &[],
+    };
+
+    for (columns, expected_width) in [
+        (Some(20), "terminal width 20 is too narrow"),
+        (None, "terminal width is unknown"),
+    ] {
+        let mut term = FakeTerminal::keys(&[]).with_columns(columns);
+        let mut out = Vec::new();
+        let err = resolve_for_launch_with(inputs(), Some(&mut term), &mut out, 1000).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(expected_width), "{msg}");
+        assert!(
+            msg.contains("agent-vm config repos approve --expect Org/App"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("agent-vm config repos decline --expect Org/App"),
+            "{msg}"
+        );
+        assert!(msg.contains("--no-git"), "{msg}");
+        assert!(
+            !GithubRepoStore::new(home.path(), &project)
+                .manifest_path()
+                .exists()
+        );
+    }
+
+    // Height refusal through the same caller path.
+    let mut term = FakeTerminal::keys(&[]).with_rows(1);
+    let mut out = Vec::new();
+    let err = resolve_for_launch_with(inputs(), Some(&mut term), &mut out, 1000).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("terminal height 1 is too short"), "{msg}");
+    assert!(msg.contains("needs at least 2 rows"), "{msg}");
+    assert!(
+        msg.contains("agent-vm config repos approve --expect Org/App"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("agent-vm config repos decline --expect Org/App"),
+        "{msg}"
+    );
+    assert!(msg.contains("--no-git"), "{msg}");
+    assert!(
+        !GithubRepoStore::new(home.path(), &project)
+            .manifest_path()
+            .exists()
+    );
+
+    // `config repos approve` has the matching approve/decline guidance.
+    let mut term = FakeTerminal::keys(&[]).with_columns(Some(20));
+    let mut out = Vec::new();
+    let err = approve_interactive(home.path(), &project, Some(&mut term), &mut out, 2000)
+        .err()
+        .expect("width refusal");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("terminal width 20 is too narrow"), "{msg}");
+    assert!(
+        msg.contains("config repos approve --expect Org/App"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("config repos decline --expect Org/App"),
+        "{msg}"
+    );
+    assert!(
+        !GithubRepoStore::new(home.path(), &project)
+            .manifest_path()
+            .exists()
+    );
+
+    // Width change after the first frame refuses through both callers.
+    let mut term = FakeTerminal::keys(&[Key::Char(' ')]).with_size_sequence(&[
+        TerminalSize { rows: 24, cols: 80 },
+        TerminalSize { rows: 24, cols: 40 },
+    ]);
+    let mut out = Vec::new();
+    let err = resolve_for_launch_with(inputs(), Some(&mut term), &mut out, 3000).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("terminal width changed from 80 to 40"),
+        "{msg}"
+    );
+    assert!(msg.contains("no VM was started"), "{msg}");
+    assert!(
+        msg.contains("agent-vm config repos approve --expect Org/App"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("agent-vm config repos decline --expect Org/App"),
+        "{msg}"
+    );
+    assert!(msg.contains("--no-git"), "{msg}");
+    assert!(
+        !GithubRepoStore::new(home.path(), &project)
+            .manifest_path()
+            .exists()
+    );
+
+    let mut term = FakeTerminal::keys(&[Key::Char(' ')]).with_size_sequence(&[
+        TerminalSize { rows: 24, cols: 80 },
+        TerminalSize { rows: 24, cols: 40 },
+    ]);
+    let mut out = Vec::new();
+    let err = approve_interactive(home.path(), &project, Some(&mut term), &mut out, 4000)
+        .err()
+        .expect("resize refusal");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("terminal width changed from 80 to 40"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("config repos approve --expect Org/App"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("config repos decline --expect Org/App"),
+        "{msg}"
+    );
+    assert!(
+        !GithubRepoStore::new(home.path(), &project)
+            .manifest_path()
+            .exists()
+    );
+}
+
+#[test]
+fn selector_escapes_and_clips_long_untrusted_provenance_keeping_prefix_intact() {
+    let (_proj_dir, project) = temp_project();
+    let pending = vec![DetectedRepo {
+        slug: slug("org/wide"),
+        provenance: format!(
+            "remote \u{1b}[31m \u{043f} control\u{0007} \"{}\"",
+            "x".repeat(200)
+        ),
+    }];
+    let mut out = Vec::new();
+    let mut term = FakeTerminal::keys(&[Key::Down, Key::Enter]).with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: vec![slug("org/wide")],
+        }
+    );
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains("> [ ] org/wide ("), "{rendered}");
+    assert!(
+        rendered.contains("\\x1b[31m"),
+        "escape byte is escaped: {rendered}"
+    );
+    assert!(
+        rendered.contains("\\xd0\\xbf"),
+        "non-ASCII escaped: {rendered}"
+    );
+    assert!(rendered.contains("\\x07"), "control escaped: {rendered}");
+    assert!(!rendered.contains("\u{1b}[31m"), "no raw SGR: {rendered}");
+    assert!(
+        !rendered.contains('\u{043f}'),
+        "no raw non-ASCII: {rendered}"
+    );
+
+    // Every block row in every frame is at most cols - 1 = 79 columns.
+    for line in rendered.split('\n') {
+        let line = line.rsplit("\u{1b}[2K").next().unwrap_or(line);
+        let line = line.trim_start_matches('\r');
+        if line.starts_with("> [") || line.starts_with("  [") || line.contains("Done —") {
+            assert!(
+                line.chars().count() <= 79,
+                "block row wider than cols - 1: {line:?} ({})",
+                line.chars().count()
+            );
+        }
+    }
+    let long_row = rendered
+        .split('\n')
+        .filter_map(|line| line.rsplit("\u{1b}[2K").next())
+        .find(|line| line.starts_with("> [ ] org/wide"))
+        .expect("repo row rendered");
+    assert!(
+        long_row.ends_with("...)"),
+        "clipped row ends with marker: {long_row:?}"
+    );
+}
+
+struct RecordingWriter {
+    bytes: Vec<u8>,
+    writes: Vec<Vec<u8>>,
+}
+
+impl RecordingWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+}
+
+impl io::Write for RecordingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        self.writes.push(buf.to_vec());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn selector_redraws_in_place_with_single_write_per_frame_and_ignored_keys_do_not_redraw() {
+    let (_proj_dir, project) = temp_project();
+    let pending = pending_repos(&["org/a", "org/b"]);
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&[
+        Key::Tab,         // mark row 0 -> redraw 2
+        Key::Unsupported, // ignored
+        Key::Char('q'),   // ignored
+        Key::Down,        // row 1 -> redraw 3
+        Key::Char(' '),   // mark row 1 -> redraw 4
+        Key::Down,        // Done -> redraw 5
+        Key::Char('x'),   // ignored
+        Key::Enter,       // finish, no redraw
+    ]);
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: vec![slug("org/a"), slug("org/b")],
+            declined: Vec::new(),
+        }
+    );
+
+    let frame_writes: Vec<&Vec<u8>> = out
+        .writes
+        .iter()
+        .filter(|write| write.windows(4).any(|w| w == b"\x1b[2K"))
+        .collect();
+    assert_eq!(frame_writes.len(), 5, "one write_all per rendered frame");
+
+    // First frame: each line starts with CR + erase, no cursor-up prefix.
+    let first = String::from_utf8(frame_writes[0].clone()).unwrap();
+    assert!(first.starts_with("\r\x1b[2K> [ ] org/a"), "{first:?}");
+    assert!(!first.starts_with("\x1b[3A"), "{first:?}");
+    assert_eq!(first.matches("Done — confirm and finish").count(), 1);
+    assert_eq!(first.matches("\x1b[2K").count(), 3);
+    assert!(first.ends_with('\n'));
+
+    // Later frames start with cursor-up over all three block lines.
+    for frame in &frame_writes[1..] {
+        let text = String::from_utf8((*frame).clone()).unwrap();
+        assert!(text.starts_with("\x1b[3A\r\x1b[2K"), "{text:?}");
+        assert_eq!(text.matches("\x1b[2K").count(), 3, "{text:?}");
+        assert_eq!(text.matches("Done — confirm and finish").count(), 1);
+        assert!(text.ends_with('\n'));
+    }
+    // No appended plain frames or old Current row lines.
+    let all = String::from_utf8(out.bytes).unwrap();
+    assert!(!all.contains("Current row"), "{all}");
+    assert!(!all.contains("Row 1/"), "{all}");
+    assert!(!all.contains("[y/N]"), "{all}");
+}
+
+struct Screen {
+    rows: Vec<Vec<char>>,
+    cols: usize,
+    row: usize,
+    col: usize,
+}
+
+impl Screen {
+    fn new(cols: usize) -> Self {
+        Self {
+            rows: vec![vec![' '; cols]; 64],
+            cols,
+            row: 0,
+            col: 0,
+        }
+    }
+
+    fn ensure_row(&mut self) {
+        while self.row >= self.rows.len() {
+            self.rows.push(vec![' '; self.cols]);
+        }
+    }
+
+    fn feed(&mut self, output: &str) {
+        let chars: Vec<char> = output.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\u{1b}' {
+                assert_eq!(chars.get(i + 1), Some(&'['), "unexpected escape at {i}");
+                let mut j = i + 2;
+                while j < chars.len() && !chars[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let params: String = chars[i + 2..j].iter().collect();
+                let final_char = chars[j];
+                match (params.as_str(), final_char) {
+                    ("2", 'K') => {
+                        self.ensure_row();
+                        self.rows[self.row].fill(' ');
+                    }
+                    ("", 'J') => {
+                        self.ensure_row();
+                        for row in &mut self.rows[self.row..] {
+                            row.fill(' ');
+                        }
+                    }
+                    ("?2004", 'h') | ("?2004", 'l') => {}
+                    (digits, 'A') => {
+                        let count = digits.parse::<usize>().expect("cursor-up count");
+                        self.row = self.row.saturating_sub(count);
+                    }
+                    _ => panic!("unexpected CSI {params:?}{final_char}"),
+                }
+                i = j + 1;
+                continue;
+            }
+            match c {
+                '\r' => self.col = 0,
+                '\n' => {
+                    self.row += 1;
+                    self.col = 0;
+                    self.ensure_row();
+                }
+                control if control.is_control() => panic!("unexpected control {control:?}"),
+                printable => {
+                    if self.col >= self.cols {
+                        self.col = 0;
+                        self.row += 1;
+                        self.ensure_row();
+                    }
+                    self.rows[self.row][self.col] = printable;
+                    self.col += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn line(&self, row: usize) -> String {
+        self.rows[row]
+            .iter()
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    fn lines(&self) -> Vec<String> {
+        (0..self.rows.len())
+            .map(|row| self.line(row))
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+}
+
+#[test]
+fn selector_screen_model_replay_keeps_one_frame_and_no_wrapped_long_row() {
+    let (_proj_dir, project) = temp_project();
+    let pending = vec![
+        DetectedRepo {
+            slug: slug("org/a"),
+            provenance: "remote \"a\" in .git/config".to_owned(),
+        },
+        DetectedRepo {
+            slug: slug("org/long"),
+            provenance: format!("remote \"{}\"", "z".repeat(120)),
+        },
+    ];
+    let columns = 80_u16;
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&[
+        Key::Tab,       // mark org/a
+        Key::Down,      // row 1
+        Key::Char(' '), // mark org/long
+        Key::Down,      // Done
+        Key::Enter,     // finish
+    ])
+    .with_columns(Some(columns));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: vec![slug("org/a"), slug("org/long")],
+            declined: Vec::new(),
+        }
+    );
+
+    let mut screen = Screen::new(usize::from(columns));
+    screen.feed(&String::from_utf8(out.bytes).unwrap());
+    let lines = screen.lines();
+    let done_index = lines
+        .iter()
+        .position(|line| line == "> Done — confirm and finish")
+        .expect("Done row is visible");
+    assert!(done_index >= 2, "{lines:?}");
+    let block = &lines[done_index - 2..=done_index];
+    assert_eq!(block[0], "  [x] org/a (remote \\\"a\\\" in .git/config)");
+    assert!(
+        block[1].starts_with("  [x] org/long ("),
+        "long row keeps prefix: {:?}",
+        block[1]
+    );
+    assert!(
+        block[1].ends_with("...)"),
+        "long row clipped: {:?}",
+        block[1]
+    );
+    assert!(
+        block[1].chars().count() < usize::from(columns),
+        "long row width {} <= cols - 1",
+        block[1].chars().count()
+    );
+    assert_eq!(block[2], "> Done — confirm and finish");
+
+    // The redraw overwrote old markers in place: only the final marks remain.
+    let marked_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("[x] org/"))
+        .collect();
+    assert_eq!(marked_lines.len(), 2, "{lines:?}");
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("> [ ]") || line.contains("  [ ]")),
+        "stale unmarked cursor/marker survived: {lines:?}"
+    );
+    // The summary follows the frame, one line below Done.
+    assert!(
+        lines[done_index + 1..]
+            .iter()
+            .any(|line| line.contains("GitHub repository decisions for")),
+        "{lines:?}"
+    );
+}
+
+fn numbered_repos(count: usize) -> Vec<DetectedRepo> {
+    (0..count)
+        .map(|index| DetectedRepo {
+            slug: slug(&format!("org/r{index}")),
+            provenance: format!("remote \"org/r{index}\" in .git/config"),
+        })
+        .collect()
+}
+
+fn numbered_row(index: usize, total: usize, cursor: usize, marked: bool) -> String {
+    let active = if cursor == index { "> " } else { "  " };
+    if index + 1 == total {
+        format!("{active}Done — confirm and finish")
+    } else {
+        let mark = if marked { "[x]" } else { "[ ]" };
+        format!("{active}{mark} org/r{index} (remote \\\"org/r{index}\\\" in .git/config)")
+    }
+}
+
+fn expected_window(
+    total: usize,
+    start: usize,
+    capacity: usize,
+    cursor: usize,
+    marks: &[bool],
+) -> Vec<String> {
+    (start..start + capacity)
+        .map(|index| {
+            let marked = marks.get(index).copied().unwrap_or(false);
+            numbered_row(index, total, cursor, marked)
+        })
+        .collect()
+}
+
+fn frame_writes(out: &RecordingWriter) -> Vec<String> {
+    out.writes
+        .iter()
+        .filter(|write| write.windows(4).any(|window| window == b"\x1b[2K"))
+        .map(|write| String::from_utf8(write.clone()).expect("frame write is UTF-8"))
+        .collect()
+}
+
+fn oracle_viewport_capacity(total: usize, available: usize) -> usize {
+    total.min(available)
+}
+
+fn oracle_viewport_start(total: usize, capacity: usize, cursor: usize, start: usize) -> usize {
+    let max_start = total - capacity;
+    let clamped = start.min(max_start);
+    if cursor < clamped {
+        cursor
+    } else if cursor >= clamped + capacity {
+        cursor + 1 - capacity
+    } else {
+        clamped
+    }
+}
+
+fn replay_frames(frames: &[String], heights: &[usize], cols: usize) -> Vec<Vec<String>> {
+    assert_eq!(frames.len(), heights.len());
+    let mut screen = BoundedScreen::new(heights[0], cols);
+    let mut snapshots = Vec::with_capacity(frames.len());
+    let mut previous_rows = None;
+    for (index, (frame, &height)) in frames.iter().zip(heights).enumerate() {
+        if let Some(rows) = previous_rows {
+            let expected = format!("\x1b[{rows}A");
+            assert!(
+                frame.starts_with(&expected),
+                "frame {index} must move up exactly {rows} rows: {frame:?}"
+            );
+        }
+        if height != screen.height() {
+            screen.resize(height, cols);
+        }
+        screen.feed(frame);
+        snapshots.push(screen.lines());
+        previous_rows = Some(frame.matches("\x1b[2K").count());
+    }
+    snapshots
+}
+
+fn parsed_window_start(lines: &[String], total: usize) -> usize {
+    let first = lines.first().expect("frame has rows");
+    if first.contains("Done — confirm and finish") {
+        return total - 1;
+    }
+    let marker = "org/r";
+    let pos = first.find(marker).expect("repo row") + marker.len();
+    let digits: String = first[pos..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().expect("repo index")
+}
+
+fn assert_selector_snapshot(lines: &[String], max_rows: usize, cursor: usize, total: usize) {
+    assert!(
+        lines.len() <= max_rows,
+        "frame rows {} exceed {max_rows}: {lines:?}",
+        lines.len()
+    );
+    assert_eq!(
+        lines.iter().filter(|line| line.starts_with("> ")).count(),
+        1,
+        "one active row: {lines:?}"
+    );
+    if cursor == total - 1 {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "> Done — confirm and finish"),
+            "Done is visible when active: {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn viewport_kernel_matches_scrolling_oracle() {
+    let totals = (1usize..=16).chain(std::iter::once(65));
+    for total in totals {
+        for available in 1..=total + 2 {
+            let capacity = prompt::viewport_capacity(total, available);
+            assert_eq!(capacity, oracle_viewport_capacity(total, available));
+            assert!(capacity >= 1 && capacity <= total && capacity <= available);
+        }
+        for capacity in 1..=total {
+            for start in 0..=total + 2 {
+                for cursor in 0..total {
+                    let next = prompt::viewport_start(prompt::ViewportFacts {
+                        total,
+                        capacity,
+                        cursor,
+                        start,
+                    });
+                    let expected = oracle_viewport_start(total, capacity, cursor, start);
+                    assert_eq!(
+                        next, expected,
+                        "total={total} capacity={capacity} cursor={cursor} start={start}"
+                    );
+                    assert!(next <= total - capacity);
+                    assert!(next <= cursor);
+                    assert!(cursor < next + capacity);
+                    if capacity == total {
+                        assert_eq!(next, 0);
+                    }
+                    let clamped = start.min(total - capacity);
+                    if cursor < clamped {
+                        assert_eq!(next, cursor);
+                    } else if cursor >= clamped + capacity {
+                        assert_eq!(next, cursor + 1 - capacity);
+                    } else {
+                        assert_eq!(next, clamped);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn selector_64_repos_scrolls_at_small_heights() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(64);
+    let total = 65;
+    let declined: Vec<_> = (0..64).map(|i| slug(&format!("org/r{i}"))).collect();
+    let mut keys = Vec::with_capacity(194);
+    keys.extend(vec![Key::Down; 64]);
+    keys.extend(vec![Key::Up; 64]);
+    keys.extend(vec![Key::Down; 64]);
+    keys.push(Key::Down);
+    keys.push(Key::Enter);
+    let marks = vec![false; 64];
+
+    for rows in [2_u16, 3, 4, 5, 8, 24, 65, 66] {
+        let capacity = usize::from(rows - 1).min(total);
+        let mut out = RecordingWriter::new();
+        let mut term = FakeTerminal::keys(&keys)
+            .with_rows(rows)
+            .with_columns(Some(80));
+        assert_eq!(
+            prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+            prompt::Outcome::Decided {
+                approved: Vec::new(),
+                declined: declined.clone(),
+            },
+            "height {rows}"
+        );
+        let frames = frame_writes(&out);
+        assert_eq!(frames.len(), 194, "height {rows}: initial plus 193 redraws");
+
+        let mut screen = BoundedScreen::new(usize::from(rows), 80);
+        let mut cursor = 0usize;
+        let mut start = 0usize;
+        let mut starts = Vec::with_capacity(frames.len());
+        for (frame_index, frame) in frames.iter().enumerate() {
+            if frame_index > 0 {
+                if frame_index <= 64 || frame_index > 128 {
+                    cursor = (cursor + 1).min(total - 1);
+                } else {
+                    cursor = cursor.saturating_sub(1);
+                }
+                start = oracle_viewport_start(total, capacity, cursor, start);
+            }
+            screen.feed(frame);
+            let lines = screen.lines();
+            assert_eq!(
+                lines,
+                expected_window(total, start, capacity, cursor, &marks),
+                "height {rows} frame {frame_index} start {start} cursor {cursor}"
+            );
+            assert_selector_snapshot(&lines, usize::from(rows) - 1, cursor, total);
+            assert_eq!(parsed_window_start(&lines, total), start);
+            starts.push(start);
+        }
+        assert_eq!(
+            starts[193], starts[192],
+            "extra Down at Done keeps the bounded window at height {rows}"
+        );
+
+        match rows {
+            2 => {
+                assert_eq!(starts[1], 1);
+                assert_eq!(starts[64], 64);
+                assert_eq!(starts[65], 63);
+                assert_eq!(starts[128], 0);
+                assert_eq!(starts[129], 1);
+                assert_eq!(starts[192], 64);
+            }
+            5 => {
+                assert_eq!(starts[0], 0);
+                assert_eq!(starts[3], 0);
+                assert_eq!(starts[4], 1);
+                assert_eq!(starts[64], 61);
+                assert_eq!(starts[67], 61);
+                assert_eq!(starts[68], 60);
+                assert_eq!(starts[128], 0);
+                assert_eq!(starts[129], 0);
+                assert_eq!(starts[132], 1);
+                assert_eq!(starts[192], 61);
+            }
+            24 => {
+                assert_eq!(starts[0], 0);
+                assert_eq!(starts[22], 0);
+                assert_eq!(starts[23], 1);
+                assert_eq!(starts[64], 42);
+            }
+            65 => {
+                assert_eq!(starts[0], 0);
+                assert_eq!(starts[63], 0);
+                assert_eq!(starts[64], 1);
+                assert_eq!(starts[65], 1);
+                assert_eq!(starts[67], 1);
+                assert_eq!(starts[128], 0);
+                assert_eq!(starts[192], 1);
+            }
+            66 => {
+                assert!(starts.iter().all(|&start| start == 0));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn selector_transitions_keep_cursor_visible_with_minimal_scroll() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(64);
+    let total = 65;
+    let declined: Vec<_> = (0..64).map(|i| slug(&format!("org/r{i}"))).collect();
+    let marks = vec![false; 64];
+    let h5 = TerminalSize { rows: 5, cols: 80 };
+
+    let mut keys = vec![Key::Down; 64];
+    keys.push(Key::Down);
+    keys.push(Key::Enter);
+
+    // Grow at Done: height 5 (start 61) -> height 24 (start 42).
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(24)
+        .with_size_sequence(&vec![h5; 65])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: declined.clone(),
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 66);
+    let mut heights = vec![5; 65];
+    heights.push(24);
+    let snapshots = replay_frames(&frames, &heights, 80);
+    assert_eq!(snapshots[64], expected_window(total, 61, 4, 64, &marks));
+    assert_eq!(snapshots[65], expected_window(total, 42, 23, 64, &marks));
+    assert_eq!(parsed_window_start(&snapshots[64], total), 61);
+    assert_eq!(parsed_window_start(&snapshots[65], total), 42);
+
+    // Fallback at Done: height 5 (start 61) -> rows 0 (full list, start 0).
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(0)
+        .with_size_sequence(&vec![h5; 65])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: declined.clone(),
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 66);
+    let mut heights = vec![5; 65];
+    heights.push(66);
+    let snapshots = replay_frames(&frames, &heights, 80);
+    assert_eq!(snapshots[64], expected_window(total, 61, 4, 64, &marks));
+    assert_eq!(snapshots[65], expected_window(total, 0, 65, 64, &marks));
+    assert_eq!(parsed_window_start(&snapshots[65], total), 0);
+
+    // Return from fallback: rows 0 -> height 5 at Done (start 0 -> 61).
+    let zero = TerminalSize { rows: 0, cols: 80 };
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(5)
+        .with_size_sequence(&vec![zero; 65])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: declined.clone(),
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 66);
+    let mut heights = vec![66; 65];
+    heights.push(5);
+    let snapshots = replay_frames(&frames, &heights, 80);
+    assert_eq!(snapshots[64], expected_window(total, 0, 65, 64, &marks));
+    assert_eq!(snapshots[65], expected_window(total, 61, 4, 64, &marks));
+    assert_eq!(parsed_window_start(&snapshots[65], total), 61);
+
+    // Shrink mid-list: cursor 22, height 24 -> height 5 keeps the cursor and
+    // minimal start (start 0 -> 19).
+    let mut keys = vec![Key::Down; 22];
+    keys.push(Key::Char(' '));
+    keys.push(Key::Eof);
+    let h24 = TerminalSize { rows: 24, cols: 80 };
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(5)
+        .with_size_sequence(&[h24; 23])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Aborted
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 24);
+    let mut heights = vec![24; 23];
+    heights.push(5);
+    let snapshots = replay_frames(&frames, &heights, 80);
+    let mut marked = vec![false; 64];
+    marked[22] = true;
+    assert_eq!(snapshots[22], expected_window(total, 0, 23, 22, &marks));
+    assert_eq!(snapshots[23], expected_window(total, 19, 4, 22, &marked));
+    assert!(
+        snapshots[23]
+            .iter()
+            .any(|line| line.starts_with("> [x] org/r22"))
+    );
+
+    // Up from Done at height 2 moves the one-row window to the previous repo.
+    let mut keys = vec![Key::Down; 64];
+    keys.push(Key::Up);
+    keys.push(Key::Eof);
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(2)
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Aborted
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 66);
+    let snapshots = replay_frames(&frames, &vec![2; 66], 80);
+    assert_eq!(snapshots[64], expected_window(total, 64, 1, 64, &marks));
+    assert_eq!(snapshots[65], expected_window(total, 63, 1, 63, &marks));
+    assert_eq!(parsed_window_start(&snapshots[64], total), 64);
+    assert_eq!(parsed_window_start(&snapshots[65], total), 63);
+}
+
+#[test]
+fn selector_zero_rows_renders_full_list() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(64);
+    let total = 65;
+    let declined: Vec<_> = (1..64).map(|i| slug(&format!("org/r{i}"))).collect();
+    let declined_all: Vec<_> = (0..64).map(|i| slug(&format!("org/r{i}"))).collect();
+
+    let mut keys = vec![Key::Tab];
+    keys.extend(vec![Key::Down; 64]);
+    keys.push(Key::Enter);
+    let ended = FakeTerminal::keys(&keys);
+    let mut out = RecordingWriter::new();
+    let mut term = ended.with_rows(0).with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: vec![slug("org/r0")],
+            declined: declined.clone(),
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 66);
+    let snapshots = replay_frames(&frames, &vec![66; 66], 80);
+    let mut marked = vec![false; 64];
+    marked[0] = true;
+    assert_eq!(snapshots[0], expected_window(total, 0, 65, 0, &[false; 64]));
+    assert_eq!(snapshots[1], expected_window(total, 0, 65, 0, &marked));
+    assert_eq!(snapshots[65], expected_window(total, 0, 65, 64, &marked));
+    assert!(snapshots.iter().all(|lines| lines.len() == 65));
+
+    // Height changes 5 -> 0 -> 5 at Done.
+    let h5 = TerminalSize { rows: 5, cols: 80 };
+    let zero = TerminalSize { rows: 0, cols: 80 };
+    let mut sizes = vec![h5; 65];
+    sizes.push(zero);
+    let mut keys = vec![Key::Down; 64];
+    keys.push(Key::Down);
+    keys.push(Key::Down);
+    keys.push(Key::Enter);
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(5)
+        .with_size_sequence(&sizes)
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Decided {
+            approved: Vec::new(),
+            declined: declined_all,
+        }
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 67);
+    let mut heights = vec![5; 65];
+    heights.push(66);
+    heights.push(5);
+    let snapshots = replay_frames(&frames, &heights, 80);
+    let marks = vec![false; 64];
+    assert_eq!(snapshots[64], expected_window(total, 61, 4, 64, &marks));
+    assert_eq!(snapshots[65], expected_window(total, 0, 65, 64, &marks));
+    assert_eq!(snapshots[66], expected_window(total, 61, 4, 64, &marks));
+}
+
+#[test]
+fn selector_height_shrink_redraw_clears_stale_rows() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(24);
+    let total = 25;
+    let h8 = TerminalSize { rows: 8, cols: 80 };
+    let h4 = TerminalSize { rows: 4, cols: 80 };
+    let mut keys = vec![Key::Down; 2];
+    keys.push(Key::Char(' '));
+    keys.push(Key::Char(' '));
+    keys.push(Key::Eof);
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&keys)
+        .with_rows(8)
+        .with_size_sequence(&[h8, h8, h4, h4, h8])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::Aborted
+    );
+    let frames = frame_writes(&out);
+    assert_eq!(frames.len(), 5);
+    assert!(!frames[0].contains("\x1b[J"));
+    assert!(!frames[1].contains("\x1b[J"));
+    assert!(
+        frames[2].contains("\x1b[J"),
+        "shrink frame: {:?}",
+        frames[2]
+    );
+    assert!(frames[2].starts_with("\x1b[7A"), "{:?}", frames[2]);
+    assert!(!frames[3].contains("\x1b[J"));
+    assert!(frames[3].starts_with("\x1b[3A"), "{:?}", frames[3]);
+    assert!(!frames[4].contains("\x1b[J"));
+    assert!(frames[4].starts_with("\x1b[3A"), "{:?}", frames[4]);
+
+    let snapshots = replay_frames(&frames, &[8, 8, 4, 4, 8], 80);
+    let marks = vec![false; 24];
+    assert_eq!(snapshots[0], expected_window(total, 0, 7, 0, &marks));
+    assert_eq!(snapshots[1], expected_window(total, 0, 7, 1, &marks));
+    assert_eq!(snapshots[2], expected_window(total, 0, 3, 2, &marks));
+    let mut marked = vec![false; 24];
+    marked[2] = true;
+    assert_eq!(snapshots[3], expected_window(total, 0, 3, 2, &marked));
+    assert_eq!(snapshots[4], expected_window(total, 0, 7, 2, &marks));
+}
+
+#[test]
+fn selector_width_resize_still_refuses_if_height_also_changes() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(2);
+    for next in [
+        TerminalSize { rows: 10, cols: 40 },
+        TerminalSize { rows: 1, cols: 40 },
+    ] {
+        let mut out = RecordingWriter::new();
+        let mut term = FakeTerminal::keys(&[Key::Char(' ')])
+            .with_size_sequence(&[TerminalSize { rows: 24, cols: 80 }, next]);
+        assert_eq!(
+            prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+            prompt::Outcome::TerminalResized { was: 80, now: 40 },
+            "next size {next:?}"
+        );
+        assert_eq!(frame_writes(&out).len(), 1, "next size {next:?}");
+    }
+}
+
+#[test]
+fn selector_shrink_resize_to_one_row_refuses_before_redraw() {
+    let (_proj_dir, project) = temp_project();
+    let pending = numbered_repos(24);
+    let mut out = RecordingWriter::new();
+    let mut term = FakeTerminal::keys(&[Key::Down, Key::Down, Key::Down, Key::Down, Key::Down])
+        .with_rows(8)
+        .with_size_sequence(&[
+            TerminalSize { rows: 8, cols: 80 },
+            TerminalSize { rows: 8, cols: 80 },
+            TerminalSize { rows: 8, cols: 80 },
+            TerminalSize { rows: 8, cols: 80 },
+            TerminalSize { rows: 8, cols: 80 },
+            TerminalSize { rows: 1, cols: 80 },
+        ])
+        .with_columns(Some(80));
+    assert_eq!(
+        prompt::run(project.path(), &[], &pending, &mut term, &mut out).unwrap(),
+        prompt::Outcome::TerminalTooShort {
+            needed_rows: 2,
+            rows: 1,
+        }
+    );
+    assert_eq!(frame_writes(&out).len(), 5);
 }
 
 #[test]
@@ -1924,9 +3657,9 @@ fn resolve_for_launch_enforces_gate_across_all_modes() {
         )
     );
 
-    // 3. Declining the summary writes nothing.
-    let mut term = FakeTerminal::answering(Answer::Decline).with_keys(&[Key::Enter]);
-    let err_declined = resolve_for_launch_with(
+    // 3. Aborting the selector writes nothing.
+    let mut term = FakeTerminal::keys(&[Key::Escape]);
+    let err_aborted = resolve_for_launch_with(
         LaunchRepoInputs {
             no_git: false,
             cli_repos: &[],
@@ -1939,7 +3672,7 @@ fn resolve_for_launch_enforces_gate_across_all_modes() {
         1000,
     )
     .unwrap_err();
-    assert!(format!("{err_declined:#}").contains("declined"));
+    assert!(format!("{err_aborted:#}").contains("aborted"));
     assert!(
         !GithubRepoStore::new(home.path(), &project)
             .manifest_path()
@@ -1947,7 +3680,7 @@ fn resolve_for_launch_enforces_gate_across_all_modes() {
     );
 
     // 4. Interactive approve persists and allows subsequent non-interactive launch (case-insensitive).
-    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Enter]);
+    let mut term = FakeTerminal::keys(&[Key::Char(' '), Key::Down, Key::Enter]);
     let approved = resolve_for_launch_with(
         LaunchRepoInputs {
             no_git: false,
@@ -1962,6 +3695,7 @@ fn resolve_for_launch_enforces_gate_across_all_modes() {
     )
     .unwrap();
     assert_eq!(approved.allowed_repos, vec!["Org/App"]);
+    assert_eq!(term.read_calls, 0);
     assert!(String::from_utf8_lossy(&out).contains("==> approved GitHub repository Org/App"));
 
     std::fs::write(
@@ -2062,7 +3796,7 @@ fn narrowed_launch_grants_approved_only_and_requires_decisions_for_undecided() {
     assert_eq!(std::fs::read(&manifest).unwrap(), before_bytes);
 
     // Interactive launch with every detected repository decided prompts nothing.
-    let mut silent = FakeTerminal::answering(Answer::Approve);
+    let mut silent = FakeTerminal::keys(&[]);
     let interactive = resolve_for_launch_with(
         inputs(&project, home.path(), &[]),
         Some(&mut silent),
@@ -2104,7 +3838,7 @@ fn narrowed_launch_grants_approved_only_and_requires_decisions_for_undecided() {
 
     // Interactive launch prompts for the undecided repository only; approval narrows to
     // approved repositories and keeps the declined one out of the launch scope.
-    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Enter]);
+    let mut term = FakeTerminal::keys(&[Key::Char(' '), Key::Down, Key::Enter]);
     out.clear();
     let approved_after = resolve_for_launch_with(
         inputs(&project, home.path(), &[]),
@@ -2115,9 +3849,9 @@ fn narrowed_launch_grants_approved_only_and_requires_decisions_for_undecided() {
     .unwrap();
     let rendered = String::from_utf8_lossy(&out);
     assert!(rendered.contains("new (undecided, 1):"), "{rendered}");
-    assert!(rendered.contains("+ org/undecided"), "{rendered}");
+    assert!(rendered.contains("[ ] org/undecided"), "{rendered}");
     assert!(!rendered.contains("org/declined"), "{rendered}");
-    assert_eq!(term.read_calls, 1);
+    assert_eq!(term.read_calls, 0);
     assert_eq!(
         approved_after.allowed_repos,
         vec![
@@ -2139,7 +3873,7 @@ fn narrowed_launch_grants_approved_only_and_requires_decisions_for_undecided() {
 }
 
 #[test]
-fn launch_selector_abort_eof_invalid_and_summary_decline_leave_store_unchanged() {
+fn launch_selector_abort_escape_eof_and_ignored_keys_leave_store_unchanged() {
     let home = tempfile::tempdir().unwrap();
     let (proj_dir, project) = temp_project();
     let git = proj_dir.path().join(".git");
@@ -2158,10 +3892,10 @@ fn launch_selector_abort_eof_invalid_and_summary_decline_leave_store_unchanged()
     let before = std::fs::read(&manifest).unwrap();
 
     let cases = [
-        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Abort]),
-        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Eof]),
-        FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Invalid]),
-        FakeTerminal::answering(Answer::Decline).with_keys(&[Key::Enter]),
+        FakeTerminal::keys(&[Key::Escape]),
+        FakeTerminal::keys(&[Key::Abort]),
+        FakeTerminal::keys(&[Key::Eof]),
+        FakeTerminal::keys(&[Key::Unsupported, Key::Char('q'), Key::Escape]),
     ];
     for mut term in cases {
         let mut out = Vec::new();
@@ -2180,6 +3914,8 @@ fn launch_selector_abort_eof_invalid_and_summary_decline_leave_store_unchanged()
         .unwrap_err();
         assert!(format!("{err:#}").contains("no VM was started"), "{err:#}");
         assert!(!term.raw_active, "raw mode must be restored");
+        assert!(!term.paste_enabled, "bracketed paste must be restored");
+        assert_eq!(term.read_calls, 0);
         assert_eq!(std::fs::read(&manifest).unwrap(), before);
     }
     let loaded = match store.read().unwrap() {
@@ -2197,6 +3933,53 @@ fn launch_selector_abort_eof_invalid_and_summary_decline_leave_store_unchanged()
             .iter()
             .any(|entry| entry.slug == slug("org/undecided"))
     );
+}
+
+#[test]
+fn launch_selector_done_with_all_unmarked_declines_undecided_and_grants_no_new_scope() {
+    let home = tempfile::tempdir().unwrap();
+    let (proj_dir, project) = temp_project();
+    let git = proj_dir.path().join(".git");
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(
+        git.join("config"),
+        "[remote \"a\"]\n\turl = https://github.com/org/a.git\n\
+         [remote \"u\"]\n\turl = https://github.com/org/undecided.git\n",
+    )
+    .unwrap();
+    let store = GithubRepoStore::new(home.path(), &project);
+    store.decide(&[slug("org/a")], &[], 1000).unwrap();
+
+    let mut out = Vec::new();
+    // One pending row: move to Done without marking it, then finish.
+    let mut term = FakeTerminal::keys(&[Key::Down, Key::Down, Key::Enter]);
+    let resolved = resolve_for_launch_with(
+        LaunchRepoInputs {
+            no_git: false,
+            cli_repos: &[],
+            project: &project,
+            home: Some(home.path()),
+            repo_scan_roots: &[],
+        },
+        Some(&mut term),
+        &mut out,
+        2000,
+    )
+    .unwrap();
+    assert_eq!(resolved.allowed_repos, vec!["org/a"]);
+    assert_eq!(term.read_calls, 0);
+    let loaded = match store.read().unwrap() {
+        ReadOutcome::Present(loaded) => loaded,
+        other => panic!("expected Present store, got {other:?}"),
+    };
+    assert!(
+        loaded
+            .declined()
+            .any(|entry| entry.slug == slug("org/undecided"))
+    );
+    assert!(!loaded.repos.iter().any(
+        |entry| entry.slug == slug("org/undecided") && entry.decision == RepoDecision::Approved
+    ));
 }
 
 #[test]
@@ -2218,7 +4001,7 @@ fn approve_interactive_prompts_only_undecided_and_skips_declined() {
         .unwrap();
 
     let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Enter]);
+    let mut term = FakeTerminal::keys(&[Key::Char(' '), Key::Down, Key::Enter]);
     let (outcome, _) =
         approve_interactive(home.path(), &project, Some(&mut term), &mut out, 2000).unwrap();
     let rendered = String::from_utf8_lossy(&out);
@@ -2227,9 +4010,9 @@ fn approve_interactive_prompts_only_undecided_and_skips_declined() {
         "{rendered}"
     );
     assert!(rendered.contains("new (undecided, 1):"), "{rendered}");
-    assert!(rendered.contains("+ org/undecided"), "{rendered}");
+    assert!(rendered.contains("[ ] org/undecided"), "{rendered}");
     assert!(!rendered.contains("org/declined"), "{rendered}");
-    assert_eq!(term.read_calls, 1);
+    assert_eq!(term.read_calls, 0);
     match outcome {
         InteractiveApproveOutcome::Decided { approved, declined } => {
             assert_eq!(approved, vec![slug("org/undecided")]);
@@ -2268,7 +4051,12 @@ fn approve_interactive_records_mixed_selector_decisions_and_abort_writes_nothing
     .unwrap();
 
     let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Enter, Key::Down]);
+    let mut term = FakeTerminal::keys(&[
+        Key::Char(' '), // mark org/a
+        Key::Down,      // row org/b, leave unmarked
+        Key::Down,      // Done
+        Key::Enter,     // finish
+    ]);
     let (outcome, _) =
         approve_interactive(home.path(), &project, Some(&mut term), &mut out, 2000).unwrap();
     match outcome {
@@ -2302,7 +4090,7 @@ fn approve_interactive_records_mixed_selector_decisions_and_abort_writes_nothing
     )
     .unwrap();
     let mut out = Vec::new();
-    let mut term = FakeTerminal::answering(Answer::Approve).with_keys(&[Key::Abort]);
+    let mut term = FakeTerminal::keys(&[Key::Abort]);
     assert!(
         approve_interactive(
             abort_home.path(),
@@ -2317,6 +4105,8 @@ fn approve_interactive_records_mixed_selector_decisions_and_abort_writes_nothing
     assert!(!abort_store.manifest_path().exists());
     assert!(!abort_store.store_dir().join(LOCK_FILE).exists());
     assert!(!term.raw_active);
+    assert!(!term.paste_enabled);
+    assert_eq!(term.read_calls, 0);
 }
 
 #[test]

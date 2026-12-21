@@ -603,3 +603,118 @@ fn ask_never_reads_when_the_question_cannot_be_written() {
     );
     assert!(!log.steps().contains(&"read"));
 }
+
+// ---- raw-mode / bracketed-paste ordering seam ----
+
+#[test]
+fn paste_enable_failure_restores_original_termios_and_flushes() {
+    let mut sets = Vec::new();
+    let mut flushes = 0;
+    let error = enable_paste_after_raw_mode(
+        RawModeAttributes {
+            original: &0_u8,
+            raw: &1_u8,
+        },
+        |attrs| {
+            sets.push(*attrs);
+            Ok(())
+        },
+        |bytes| {
+            assert_eq!(bytes, BRACKETED_PASTE_ENABLE);
+            Err(io::Error::other("paste enable failed"))
+        },
+        || flushes += 1,
+    )
+    .unwrap_err();
+    assert_eq!(sets, vec![1, 0], "raw attrs set, then original restored");
+    assert_eq!(flushes, 1);
+    assert!(error.to_string().contains("paste enable failed"), "{error}");
+}
+
+#[test]
+fn paste_enable_failure_reports_combined_restore_failure() {
+    let mut calls = 0;
+    let error = enable_paste_after_raw_mode(
+        RawModeAttributes {
+            original: &0_u8,
+            raw: &1_u8,
+        },
+        |attrs| {
+            calls += 1;
+            if *attrs == 0 {
+                Err(io::Error::other("termios restore failed"))
+            } else {
+                Ok(())
+            }
+        },
+        |_| Err(io::Error::other("paste enable failed")),
+        || panic!("failed restore must not flush as success"),
+    )
+    .unwrap_err();
+    assert_eq!(calls, 2);
+    let message = error.to_string();
+    assert!(message.contains("paste enable failed"), "{message}");
+    assert!(
+        message.contains("additionally failed to restore the terminal"),
+        "{message}"
+    );
+}
+
+#[test]
+fn paste_disable_failure_still_restores_termios_and_keeps_the_error() {
+    let mut sets = Vec::new();
+    let mut flushes = 0;
+    let error = disable_paste_and_restore_attributes(
+        &7_u8,
+        |attrs| {
+            sets.push(*attrs);
+            Ok(())
+        },
+        |bytes| {
+            assert_eq!(bytes, BRACKETED_PASTE_DISABLE);
+            Err(io::Error::other("paste disable failed"))
+        },
+        || flushes += 1,
+    )
+    .unwrap_err();
+    assert_eq!(sets, vec![7], "termios restore is still attempted");
+    assert_eq!(flushes, 2, "flush before and after the termios restore");
+    let message = error.to_string();
+    assert!(
+        message.contains("failed to disable bracketed paste"),
+        "{message}"
+    );
+    assert!(message.contains("paste disable failed"), "{message}");
+}
+
+#[test]
+fn paste_disable_success_but_termios_failure_returns_termios_error() {
+    let error = disable_paste_and_restore_attributes(
+        &7_u8,
+        |_| Err(io::Error::other("termios restore failed")),
+        |_| Ok(()),
+        || {},
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("termios restore failed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn paste_disable_and_termios_failure_combines_both_errors() {
+    let error = disable_paste_and_restore_attributes(
+        &7_u8,
+        |_| Err(io::Error::other("termios restore failed")),
+        |_| Err(io::Error::other("paste disable failed")),
+        || {},
+    )
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("failed to disable bracketed paste"),
+        "{message}"
+    );
+    assert!(message.contains("termios restore failed"), "{message}");
+}
