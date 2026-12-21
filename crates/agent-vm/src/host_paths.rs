@@ -21,6 +21,11 @@ use rustix::{
 use crate::one_line::{self, Line, PathInLine, path_in_line};
 
 pub(crate) const MAX_GUEST_STATE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum entries retained from one guest-controlled directory listing.
+///
+/// Callers that need a complete listing must refuse an over-limit directory
+/// rather than silently inspecting only a prefix.
+pub(crate) const MAX_GUEST_STATE_DIRECTORY_ENTRIES: usize = 4096;
 pub(crate) const MAX_HOST_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
 const ATOMIC_WRITE_RETRIES: usize = 16;
 
@@ -1600,6 +1605,53 @@ impl GuestStateDir {
             }
         }
         Ok(true)
+    }
+
+    /// List the direct entries of `relative`, opened no-follow.
+    ///
+    /// The returned names are bounded and sorted for deterministic callers. A
+    /// missing directory is `Ok(None)`. Other failures, including a directory
+    /// that exceeds [`MAX_GUEST_STATE_DIRECTORY_ENTRIES`], are errors so a
+    /// scanner cannot mistake an incomplete listing for a complete one.
+    pub(crate) fn list_dir(&self, relative: &Path) -> Result<Option<Vec<OsString>>> {
+        let parts = validated_components(relative)?;
+        let Some((parent, name)) = self.parent_for(&parts, false)? else {
+            return Ok(None);
+        };
+        let fd = match rfs::openat(
+            &parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => {
+                return Err(anyhow!(error))
+                    .with_context(|| self.operation_path("opening directory", relative));
+            }
+        };
+        let mut entries = rfs::Dir::read_from(&fd)
+            .map_err(|error| anyhow!(error))
+            .with_context(|| self.operation_path("reading directory", relative))?;
+        let mut names = Vec::new();
+        for entry in &mut entries {
+            let entry = entry
+                .map_err(|error| anyhow!(error))
+                .with_context(|| self.operation_path("reading directory", relative))?;
+            let name = entry.file_name();
+            let bytes = name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            if names.len() >= MAX_GUEST_STATE_DIRECTORY_ENTRIES {
+                return Err(anyhow!("guest state directory exceeds entry limit"))
+                    .with_context(|| self.operation_path("reading directory", relative));
+            }
+            names.push(OsStr::from_bytes(bytes).to_os_string());
+        }
+        names.sort();
+        Ok(Some(names))
     }
 
     /// Rename `from` onto `to` within the state root. Both parent directories
@@ -3375,6 +3427,21 @@ mod tests {
         assert!(guest.dir_is_empty(Path::new("empty")).unwrap());
         fs::write(root.path().join("empty/kept"), b"x").unwrap();
         assert!(!guest.dir_is_empty(Path::new("empty")).unwrap());
+    }
+
+    #[test]
+    fn list_dir_is_bounded_and_sorts_names() {
+        let root = tempfile::tempdir().unwrap();
+        let guest = GuestStateDir::open(root.path()).unwrap();
+        fs::create_dir(root.path().join("extensions")).unwrap();
+        fs::write(root.path().join("extensions/z.js"), b"").unwrap();
+        fs::write(root.path().join("extensions/a.js"), b"").unwrap();
+
+        assert_eq!(
+            guest.list_dir(Path::new("extensions")).unwrap(),
+            Some(vec![OsString::from("a.js"), OsString::from("z.js")])
+        );
+        assert_eq!(guest.list_dir(Path::new("missing")).unwrap(), None);
     }
 
     #[test]

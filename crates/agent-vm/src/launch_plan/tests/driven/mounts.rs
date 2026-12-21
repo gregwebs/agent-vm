@@ -587,6 +587,130 @@ async fn a_guest_planted_symlinked_ancestor_is_refused_before_boot() {
 }
 
 // ---------------------------------------------------------------------------
+// #170 — duplicate Pi extension warnings are advisory
+// ---------------------------------------------------------------------------
+
+const PI_EXTENSION_WARNING: &str =
+    "==> WARNING: duplicate Pi extensions in this project's persistent state";
+
+fn seed_pi_settings(state: &Path, body: &str) {
+    let agent = state.join("pi/agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("settings.json"), body).unwrap();
+}
+
+fn seed_pi_extension(state: &Path, name: &str) {
+    let extensions = state.join("pi/agent/extensions");
+    std::fs::create_dir_all(&extensions).unwrap();
+    std::fs::write(extensions.join(name), "// user extension\n").unwrap();
+}
+
+#[tokio::test]
+async fn clean_pi_extension_state_is_quiet() {
+    let mut env = TestEnv::new();
+    env.clear_proxies();
+    starter_user_config(&env);
+
+    let (result, _sink) = launch(&mut env, "pi", &[], &[]).await;
+    let text = notices(&expect_plan(result, "a clean Pi launch"));
+    assert!(!text.contains(PI_EXTENSION_WARNING), "{text}");
+}
+
+#[tokio::test]
+async fn a_user_npm_pi_claude_bridge_warns_at_launch() {
+    let mut env = TestEnv::new();
+    env.clear_proxies();
+    starter_user_config(&env);
+    let state = state_dir(&env);
+    seed_pi_settings(&state, r#"{"packages":["npm:pi-claude-bridge@0.13.3"]}"#);
+    let (result, _sink) = launch(&mut env, "pi", &[], &[]).await;
+    let text = notices(&expect_plan(result, "a duplicate bridge launch"));
+    assert!(text.contains(PI_EXTENSION_WARNING), "{text}");
+    assert!(
+        text.contains("pi-claude-bridge: user-installed copy duplicates the image-owned package"),
+        "{text}"
+    );
+    assert!(text.contains("AGENT_VM_PI_NO_BRIDGE=1"), "{text}");
+}
+
+#[tokio::test]
+async fn repeated_user_extension_identities_warn_generically() {
+    let mut env = TestEnv::new();
+    env.clear_proxies();
+    starter_user_config(&env);
+    let state = state_dir(&env);
+    seed_pi_settings(
+        &state,
+        r#"{"packages":[{"source":"git+https://example.invalid/pi/first.git"},"../other/first","npm:second@1.0.0","npm:second@2.0.0"]}"#,
+    );
+
+    let (result, _sink) = launch(&mut env, "pi", &[], &[]).await;
+    let text = notices(&expect_plan(result, "repeated user extensions"));
+    assert!(text.contains(PI_EXTENSION_WARNING), "{text}");
+    assert!(
+        text.contains("first: user extension identity appears 2 times"),
+        "{text}"
+    );
+    assert!(
+        text.contains("second: user extension identity appears 2 times"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn an_image_owned_extension_file_warns_at_launch() {
+    let mut env = TestEnv::new();
+    env.clear_proxies();
+    starter_user_config(&env);
+    let state = state_dir(&env);
+    seed_pi_extension(&state, "agent-vm-codex.js");
+
+    let (result, _sink) = launch(&mut env, "pi", &[], &[]).await;
+    let text = notices(&expect_plan(result, "an image-owned extension file"));
+    assert!(text.contains(PI_EXTENSION_WARNING), "{text}");
+    assert!(
+        text.contains(
+            "agent-vm-codex: user-installed copy duplicates the image-owned extension file"
+        ),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn an_extension_file_can_duplicate_the_image_owned_bridge_package() {
+    let mut env = TestEnv::new();
+    env.clear_proxies();
+    starter_user_config(&env);
+    let state = state_dir(&env);
+    seed_pi_extension(&state, "pi-claude-bridge.js");
+
+    let (result, _sink) = launch(&mut env, "pi", &[], &[]).await;
+    let text = notices(&expect_plan(result, "an image-owned bridge extension file"));
+    assert!(text.contains(PI_EXTENSION_WARNING), "{text}");
+    assert!(
+        text.contains("pi-claude-bridge: user-installed copy duplicates the image-owned package"),
+        "{text}"
+    );
+    assert!(text.contains("AGENT_VM_PI_NO_BRIDGE=1"), "{text}");
+}
+
+#[tokio::test]
+async fn malformed_or_absent_pi_extension_state_does_not_fail_launch() {
+    let mut env = TestEnv::new();
+    env.clear_proxies();
+    starter_user_config(&env);
+    let state = state_dir(&env);
+
+    let (absent, _sink) = launch(&mut env, "pi", &[], &[]).await;
+    expect_plan(absent, "an absent Pi state");
+
+    seed_pi_settings(&state, "not JSON");
+    let (malformed, _sink) = launch(&mut env, "pi", &[], &[]).await;
+    let text = notices(&expect_plan(malformed, "a malformed Pi settings file"));
+    assert!(!text.contains(PI_EXTENSION_WARNING), "{text}");
+}
+
+// ---------------------------------------------------------------------------
 // #93 — every launch reports guest-managed Pi credentials, read-only
 // ---------------------------------------------------------------------------
 
