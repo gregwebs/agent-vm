@@ -137,8 +137,39 @@ pub(super) struct UpstreamResponse {
     pub(super) body: Vec<u8>,
 }
 
+/// Upper bound on one buffered `api.github.com` response body.
+///
+/// Matches the proxy's `MAX_BUFFERED_REQUEST_BYTES` intercept cap so a guest
+/// cannot grow the hook subprocess without bound in either direction. Larger
+/// bodies (release assets, archives, blobs) fail closed with 502.
+const MAX_UPSTREAM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+const RESPONSE_READ_CHUNK_BYTES: usize = 16 * 1024;
+
 pub(super) trait UpstreamTransport {
     fn send(&self, request: &UpstreamRequest) -> Result<UpstreamResponse>;
+}
+
+/// Read `reader` into a buffer of at most `max_bytes` without buffering past
+/// it. The extra byte asked for on the last read is only used to detect
+/// overflow; it is never appended to the returned buffer.
+fn read_bounded_response_body(mut reader: impl Read, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut chunk = [0u8; RESPONSE_READ_CHUNK_BYTES];
+    loop {
+        let remaining = max_bytes.saturating_sub(body.len());
+        let limit = remaining.saturating_add(1).min(chunk.len());
+        let read = reader
+            .read(&mut chunk[..limit])
+            .context("reading upstream response body")?;
+        if read == 0 {
+            return Ok(body);
+        }
+        if read > remaining {
+            anyhow::bail!("upstream response body exceeds the {max_bytes}-byte limit");
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
 }
 
 struct UreqTransport {
@@ -961,10 +992,8 @@ impl UpstreamTransport for UreqTransport {
                 )
             })
             .collect();
-        let mut body_bytes = Vec::new();
-        body.into_reader()
-            .read_to_end(&mut body_bytes)
-            .context("reading upstream response body")?;
+        let body_bytes =
+            read_bounded_response_body(body.into_reader(), MAX_UPSTREAM_RESPONSE_BYTES)?;
         Ok(UpstreamResponse {
             status: status.as_u16(),
             reason,
@@ -1144,7 +1173,9 @@ fn record_static_request(path: &Path, request: &UpstreamRequest) {
 ///    back to the guest. Raw-wire transport logging is suppressed by
 ///    [`crate::wire_log_guard`].
 ///
-/// Bodies are buffered in memory; large pack streams are not supported here.
+/// Buffered response bodies are capped at [`MAX_UPSTREAM_RESPONSE_BYTES`];
+/// oversized responses fail closed with 502. Large pack streams are not
+/// supported here.
 fn forward_github_api(
     request: &[u8],
     allowed_repos: &[String],
@@ -1223,6 +1254,10 @@ fn forward_github_api_with(
     let req = build_upstream_request(&request, &url, state_dir)?;
 
     let resp = transport.send(&req)?;
+    anyhow::ensure!(
+        resp.body.len() <= MAX_UPSTREAM_RESPONSE_BYTES,
+        "upstream response body exceeds the {MAX_UPSTREAM_RESPONSE_BYTES}-byte limit"
+    );
 
     let mut out_headers: Vec<(String, String)> = Vec::new();
     for (k, v) in &resp.headers {
@@ -4285,6 +4320,136 @@ mod tests {
             "{:?}",
             response.headers
         );
+    }
+
+    struct CountingReader {
+        remaining: usize,
+        total_read: usize,
+        max_request: usize,
+    }
+
+    impl CountingReader {
+        fn new(remaining: usize) -> Self {
+            Self {
+                remaining,
+                total_read: 0,
+                max_request: 0,
+            }
+        }
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.max_request = self.max_request.max(buf.len());
+            let count = buf.len().min(self.remaining);
+            buf[..count].fill(b'x');
+            self.remaining -= count;
+            self.total_read += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn bounded_response_body_accepts_exact_cap_and_rejects_excess_without_reading_past_it() {
+        const CAP: usize = 8;
+
+        let mut exact = CountingReader::new(CAP);
+        let body = read_bounded_response_body(&mut exact, CAP).expect("exact cap is accepted");
+        assert_eq!(body, vec![b'x'; CAP]);
+        assert_eq!(
+            exact.total_read, CAP,
+            "an accepted body reads no extra byte"
+        );
+        assert!(
+            exact.max_request <= CAP + 1,
+            "reads never request more than one byte past the cap"
+        );
+
+        for source in [CAP + 1, CAP + 4096] {
+            let mut reader = CountingReader::new(source);
+            let error = read_bounded_response_body(&mut reader, CAP)
+                .expect_err("one byte past the cap must be rejected");
+            let rendered = format!("{error:#}");
+            assert!(
+                rendered.contains("upstream response body exceeds the 8-byte limit"),
+                "error must name the cap: {rendered}"
+            );
+            assert_eq!(
+                reader.total_read,
+                CAP + 1,
+                "the reader stops at the first byte past the cap"
+            );
+            assert!(reader.max_request <= CAP + 1);
+        }
+
+        let mut empty = CountingReader::new(0);
+        assert!(
+            read_bounded_response_body(&mut empty, CAP)
+                .expect("empty body")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn forward_github_api_rejects_oversized_transport_response() {
+        struct OversizedTransport;
+        impl UpstreamTransport for OversizedTransport {
+            fn send(&self, _request: &UpstreamRequest) -> Result<UpstreamResponse> {
+                Ok(UpstreamResponse {
+                    status: 200,
+                    reason: "OK".to_string(),
+                    headers: Vec::new(),
+                    body: vec![b'x'; MAX_UPSTREAM_RESPONSE_BYTES + 1],
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = state_dir_with_gh(dir.path(), Some(b"GH-TOKEN-806\n"));
+        let request = "GET /repos/allowed/repo HTTP/1.1\r\nHost: api.github.com\r\n\r\n";
+        let error = forward_github_api_with(
+            request.as_bytes(),
+            &["allowed/repo".to_string()],
+            &state_dir,
+            &OversizedTransport,
+        )
+        .err()
+        .expect("oversized transport response must be rejected");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains(&format!(
+                "upstream response body exceeds the {MAX_UPSTREAM_RESPONSE_BYTES}-byte limit"
+            )),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn ureq_transport_rejects_oversized_upstream_response() {
+        let body_len = MAX_UPSTREAM_RESPONSE_BYTES + 1;
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\n\r\n").into_bytes();
+        response.resize(response.len() + body_len, b'x');
+        let (port, endpoint) = spawn_http_endpoint(Box::leak(response.into_boxed_slice()));
+        let transport = UreqTransport::with_proxy(None).unwrap();
+        let request = UpstreamRequest {
+            method: "GET".to_string(),
+            url: format!("http://127.0.0.1:{port}/repos/o/r"),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let error = transport
+            .send(&request)
+            .err()
+            .expect("oversized upstream body must be rejected");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains(&format!(
+                "upstream response body exceeds the {MAX_UPSTREAM_RESPONSE_BYTES}-byte limit"
+            )),
+            "{rendered}"
+        );
+        let _ = endpoint.join().unwrap();
     }
 
     #[test]
