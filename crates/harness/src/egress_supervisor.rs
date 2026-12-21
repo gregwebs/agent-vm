@@ -2087,19 +2087,6 @@ fn the_rejection_diagnostics_are_specific() -> Result<(), String> {
             );
         }
     }
-    let diagnostic = ".agent-vm.runtime.sh failed (exit 7)";
-    assert!(egress_run::strict_hook_rejected(diagnostic));
-    for text in [
-        "127.0.0.1",
-        "id=7",
-        ".agent-vm.runtime.sh failed (exit 2)",
-        ".agent-vm.runtime.sh failed (exit 7) CASE HK2 BEGIN",
-    ] {
-        assert!(
-            !egress_run::strict_hook_rejected(text),
-            "the strict hook must refuse before the tool runs: {text}"
-        );
-    }
     Ok(())
 }
 

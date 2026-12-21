@@ -33,5 +33,5 @@ stdin; `-T`/`--no-tty` forces streaming, even from a terminal. Both must come
 before `run` or the top-level `--`. Under a PTY the guest's output is one merged
 terminal stream and resizes are forwarded; direct commands have no detach mode, so
 `Ctrl-]` is guest input. Streamed or redirected stdin is forwarded byte-for-byte
-and host EOF closes it; setup and the project hook see EOF. Signal forwarding is
+and host EOF closes it; guest setup sees EOF. Signal forwarding is
 not implemented yet; see USAGE.md (issue #401).

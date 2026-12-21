@@ -321,7 +321,6 @@ impl Prepared {
         let args = vec!["a b".to_owned()];
         let execution = AgentShellLine {
             mode,
-            project_guest_path: "/work/proj",
             image: "fixture",
             command: "cat",
             args: &args,

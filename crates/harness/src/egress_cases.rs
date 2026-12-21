@@ -197,16 +197,6 @@ pub static CASES: &[Case] = &[
         ..case("IN2")
     },
     Case {
-        flags: &["--allow-lan"],
-        ..case("HK1c")
-    },
-    case("HK1"),
-    Case {
-        flags: &["--allow-lan"],
-        ..case("HK2c")
-    },
-    case("HK2"),
-    Case {
         variant: "ipv6",
         flags: &["--allow-internet-egress"],
         optional: "ipv6",
@@ -834,10 +824,6 @@ pub fn control_links(case: &Case) -> Vec<(String, String)> {
             format!("RB1:address:rebind-{protocol}"),
         ));
     }
-    if case.case.starts_with("HK") {
-        // HK1c/HK2c are the controls of HK1/HK2: the case proves its own hook.
-        links.push(("hook".to_owned(), format!("{}c:ipv4:hook", &case.case[..3])));
-    }
     if matches!(case.case, "FL1" | "FL2") {
         links.push(("floor".to_owned(), "FL0:ipv4:public-1111".to_owned()));
     }
@@ -921,7 +907,6 @@ pub fn expected_attempts(case: &Case) -> Vec<&'static str> {
         "FL1" | "FL2" => &["lan-tcp80"],
         "CR1" | "CR1c" => &["provider-udp", "provider-tcp", "public-1111"],
         "IN1" | "IN2" => &["public-1111"],
-        "HK1" | "HK1c" | "HK2" | "HK2c" => &["hook"],
         "V6" | "V6c" => &["public-v6-1111", "public-v6-1001"],
         "DNS6c" => &["explicit-v6-udp", "explicit-v6-tcp"],
         "RB1" => &["rebind-udp", "rebind-tcp"],
@@ -981,7 +966,6 @@ pub fn attempt_expectations(case: &Case) -> Vec<(String, String)> {
         "FL1" | "FL2" => &["lan-tcp80"],
         "CR1" => &["public-1111"],
         "IN1" | "IN2" => &["public-1111"],
-        "HK1" | "HK2" => &["hook"],
         "V6" => &["public-v6-1001"],
         _ => &[],
     };
@@ -1414,9 +1398,7 @@ pub fn build_command(
             extra,
         ]);
     }
-    let project = if case.case.starts_with("HK") {
-        work.join(&case.case[..3])
-    } else if case.tool == "egresscreds" {
+    let project = if case.tool == "egresscreds" {
         work.join("creds")
     } else {
         work.join("proj")
@@ -2159,8 +2141,7 @@ mod tests {
     /// leaves the table must leave this list too, deliberately.
     fn published_inventory() -> Vec<(&'static str, &'static str)> {
         let mut expected: Vec<(&str, &str)> = "NR1 NR2 NR3 P0 LC1 HC1 I1 D1 D1f L1 H1 I1a LH1 \
-             AD1 TP1 PA1 PA1x PA2 UP1 UP2 CI1 PX1 PX2 PX3 FL0 FL1 FL2 CR1c CR1 IN1 IN2 HK1c HK1 \
-             HK2c HK2"
+             AD1 TP1 PA1 PA1x PA2 UP1 UP2 CI1 PX1 PX2 PX3 FL0 FL1 FL2 CR1c CR1 IN1 IN2"
             .split_whitespace()
             .map(|case| (case, "ipv4"))
             .collect();
@@ -2228,7 +2209,7 @@ mod tests {
     #[test]
     fn the_catalogue_is_the_published_inventory() {
         let expected = published_inventory();
-        assert_eq!(expected.len(), 85);
+        assert_eq!(expected.len(), 81);
         let published: Vec<(&str, &str)> =
             CASES.iter().map(|case| (case.case, case.variant)).collect();
         assert_eq!(published, expected);
@@ -2262,9 +2243,9 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).expect("each line is JSON"))
             .collect();
-        assert_eq!(rows.len(), 94);
+        assert_eq!(rows.len(), 90);
         let cases: Vec<&Value> = rows.iter().filter(|row| row["kind"] != "admin").collect();
-        assert_eq!(cases.len(), 85);
+        assert_eq!(cases.len(), 81);
         let admins: Vec<(&str, &str)> = rows
             .iter()
             .filter(|row| row["kind"] == "admin")

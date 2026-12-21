@@ -3,8 +3,9 @@
 #
 # Two roles:
 #   * sourced as a library (`EGRESS_PROBE_LIB=1 . ./egress-probe.sh`) for the
-#     project `.agent-vm.runtime.sh` hooks, where it defines the probe
-#     functions and returns without dispatching or printing a banner;
+#     persisted-network guest probe and the harness's boot-free controls, where
+#     it defines the probe functions and returns without dispatching or printing
+#     a banner;
 #   * executed as the guest tool (`bash ./egress-probe.sh <CASE> ...`), where it
 #     dispatches one named case and prints `CASE <ID> BEGIN/END`.
 #
@@ -839,7 +840,6 @@ _case_dispatch() {
         P0) _case_preflight; return $? ;;
         RF1) _case_refusal_feed; return $? ;;
         CL1) sleep 600; return $? ;;
-        HK1|HK1c|HK2|HK2c) return 0 ;; # the sourced project hook owns the attempt
     esac
     [[ -n "$lan" ]] || return "$PROBE_USAGE"
     gw=$(gateway) || return "$PROBE_USAGE"

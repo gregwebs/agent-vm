@@ -41,10 +41,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
-    egress_allowances::PA2_SIGNALS, egress_cases as cases, egress_fixtures, egress_run,
-    egress_witness,
-};
+use crate::{egress_allowances::PA2_SIGNALS, egress_cases as cases, egress_witness};
 
 pub const LAN: &str = "192.168.20.7";
 pub const GW: &str = "100.64.0.1";
@@ -1350,11 +1347,6 @@ pub fn matrix() -> Vec<(&'static str, Vec<Row>)> {
                 public("2606:4700:4700::1001", false),
             ],
         ),
-        // The hook cases own their attempt: the sourced project hook makes it.
-        ("HK1", Vec::new()),
-        ("HK1c", Vec::new()),
-        ("HK2", Vec::new()),
-        ("HK2c", Vec::new()),
     ]
 }
 
@@ -1634,158 +1626,6 @@ pub fn library_source_is_silent_and_preserves_positionals() -> Result<(), String
     Ok(())
 }
 
-// --- The generated hook -----------------------------------------------------
-
-/// ADR-0067's project hook, as the launcher sources it, against a receipt
-/// listener this side owns. Three events × two hooks: the hook must not leak a
-/// `command not found`, must report a denial on HK1, must fail hard on HK2, and
-/// must not fail at all when the fixture answers.
-pub fn generated_hook_status_matrix() -> Result<(), String> {
-    let work = scratch("hook")?;
-    let outcome = hook_matrix(&work);
-    let _ = fs::remove_dir_all(&work);
-    outcome
-}
-
-fn hook_matrix(work: &Path) -> Result<(), String> {
-    for event in ["denial", "functioning", "internal"] {
-        let stop = Arc::new(AtomicBool::new(false));
-        let socket = if event == "functioning" {
-            Some(egress_fixtures::bind_tcp(0).map_err(|error| error.to_string())?)
-        } else {
-            None
-        };
-        let port = match &socket {
-            Some(socket) => socket
-                .local_addr()
-                .map_err(|error| error.to_string())?
-                .port(),
-            // A kernel-selected port without a listener, rather than a shared
-            // fixed one: the denial control must be the only owner of it.
-            None => free_port()?,
-        };
-        let thread = socket.map(|socket| {
-            let directory = work.to_path_buf();
-            let flag = Arc::clone(&stop);
-            thread::spawn(move || {
-                let _ = egress_fixtures::serve_tcp(socket, directory, flag);
-            })
-        });
-        let outcome = hook_rows(work, event, port);
-        stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = thread {
-            join_bounded(thread, JOIN_BOUND)?;
-        }
-        outcome?;
-    }
-    Ok(())
-}
-
-fn hook_rows(work: &Path, event: &str, port: u16) -> Result<(), String> {
-    for hook in ["HK1", "HK2"] {
-        let ident = if event == "internal" {
-            String::new()
-        } else {
-            format!("{hook}-{event}")
-        };
-        egress_run::write_hook(work, hook, "127.0.0.1", &ident, port);
-        let project = work.join(hook);
-        // The launcher's sourcing conditional, followed by the actual configured
-        // probe tool (not a mock).
-        let script = "set -euo pipefail\n\
-                      _hook=\"$PWD/.agent-vm.runtime.sh\"\n\
-                      . \"$_hook\" || { rc=$?; echo \"==> .agent-vm.runtime.sh failed (exit $rc)\" >&2; exit \"$rc\"; }\n\
-                      exec bash ./egress-probe.sh \"$1\" hook-tool 127.0.0.1 ipv4\n";
-        let result = run_in(script, &project, hook)?;
-        let expected = if event == "internal" {
-            2
-        } else if event == "denial" && hook == "HK2" {
-            7
-        } else {
-            0
-        };
-        let detail = format!("{hook}/{event}: {}", result.text());
-        assert_eq!(result.status, expected, "{detail}");
-        assert!(
-            !result.text().contains("command not found")
-                && !result.text().contains("command-not-found"),
-            "{detail}"
-        );
-        assert_eq!(
-            result.stdout.contains(&format!("CASE {hook} BEGIN")),
-            expected == 0,
-            "{detail}"
-        );
-        assert_eq!(
-            result.stdout.contains(&format!("CASE {hook} END")),
-            expected == 0,
-            "{detail}"
-        );
-        assert_eq!(
-            result.stdout.contains("HOOK_EGRESS_DENIED"),
-            event == "denial" && hook == "HK1",
-            "{detail}"
-        );
-        if expected != 0 {
-            assert!(
-                result
-                    .stderr
-                    .contains(&format!(".agent-vm.runtime.sh failed (exit {expected})")),
-                "{detail}"
-            );
-        }
-        if event == "functioning" {
-            assert!(
-                result
-                    .lines()
-                    .contains(&format!("HTTP_OK {ident}").as_str()),
-                "{detail}"
-            );
-            assert_eq!(
-                egress_fixtures::wait_for_receipt(work, &ident, Duration::from_millis(500)),
-                0,
-                "{detail}"
-            );
-        } else if event == "denial" {
-            assert!(
-                result
-                    .lines()
-                    .contains(&format!("HTTP_FAIL {ident}").as_str()),
-                "{detail}"
-            );
-            assert_eq!(
-                egress_fixtures::wait_for_receipt(work, &ident, Duration::from_secs(3)),
-                1,
-                "{detail}"
-            );
-        }
-    }
-    Ok(())
-}
-
-fn run_in(script: &str, directory: &Path, argument: &str) -> Result<Output, String> {
-    let bash = probe_bash()?;
-    let bash_env = bash.display().to_string();
-    let mut command = Command::new(bash);
-    command
-        .arg("-c")
-        .arg(script)
-        .arg("hook-launch")
-        .arg(argument)
-        // The hook runs probe cases, whose workers follow the same resolution.
-        .env("EGRESS_PROBE_BASH", bash_env)
-        .current_dir(directory);
-    run_command_bounded(command, Duration::from_secs(15))
-}
-
-fn free_port() -> Result<u16, String> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
-    listener
-        .local_addr()
-        .map(|address| address.port())
-        .map_err(|error| error.to_string())
-}
-
 fn scratch(label: &str) -> Result<PathBuf, String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2044,7 +1884,7 @@ pub fn pa2_vocabulary_is_shared_with_the_host_witness() -> Result<(), String> {
 /// row -- the same shape `egress-supervisor --self-test --only` has.
 pub fn self_test(only: &[String]) -> Result<(), String> {
     type Named = (&'static str, fn() -> Result<(), String>);
-    let controls: [Named; 17] = [
+    let controls: [Named; 16] = [
         (
             "http fragmentation, exact body and single connection",
             http_fragmentation_exact_body_and_single_connection,
@@ -2094,7 +1934,6 @@ pub fn self_test(only: &[String]) -> Result<(), String> {
             "library source is silent and preserves positionals",
             library_source_is_silent_and_preserves_positionals,
         ),
-        ("generated hook status matrix", generated_hook_status_matrix),
         (
             "preflight refuses a missing runtime",
             preflight_refuses_a_missing_runtime,
@@ -2578,11 +2417,6 @@ mod tests {
     #[test]
     fn sourcing_the_library_changes_nothing() {
         library_source_is_silent_and_preserves_positionals().expect("library sourcing");
-    }
-
-    #[test]
-    fn the_generated_hook_reports_its_three_events() {
-        generated_hook_status_matrix().expect("hook matrix");
     }
 
     #[test]

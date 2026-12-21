@@ -1197,7 +1197,7 @@ fn the_binary_runs_the_egress_fixture_controls() {
     }
 }
 
-/// The §6.7 join reads this output: 85 cases and nine administrative objects,
+/// The §6.7 join reads this output: 81 cases and nine administrative objects,
 /// each a JSON object on its own line, and the smoke tier a strict subset.
 #[test]
 fn the_binary_prints_the_whole_case_plan() {
@@ -1222,9 +1222,9 @@ fn the_binary_prints_the_whole_case_plan() {
         .lines()
         .map(|line| serde_json::from_str(line).expect("each line is a JSON object"))
         .collect();
-    assert_eq!(rows.len(), 94);
+    assert_eq!(rows.len(), 90);
     let cases: Vec<&serde_json::Value> = rows.iter().filter(|row| row["kind"] != "admin").collect();
-    assert_eq!(cases.len(), 85);
+    assert_eq!(cases.len(), 81);
     assert_eq!(
         rows.iter().filter(|row| row["kind"] == "admin").count(),
         9,
@@ -1598,7 +1598,7 @@ fn the_binary_checks_the_mutation_anchors() {
     );
     assert_eq!(
         String::from_utf8(output.stdout).expect("the anchor report is UTF-8"),
-        "PASS: 489 mutation anchors (find text only; --check-compiles proves a replacement still \
+        "PASS: 487 mutation anchors (find text only; --check-compiles proves a replacement still \
          builds)\n"
     );
 }

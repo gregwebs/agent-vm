@@ -3,8 +3,8 @@
 //! Ported from `script/test/lib/egress-fixtures.py` (`orchestrate`, `hnc_ladder`,
 //! `run_single_case`, `attempts_for`, `check_attempts`,
 //! `check_attempt_inventory`, `cleanup_run`, `final_cleanup`,
-//! `verified_archive`, `prepare_project`, `write_hook`, the credential seed and
-//! the RJ1/HK/PXH1 verdicts). The plan is `egress_cases::print_plan`; this is
+//! `verified_archive`, `prepare_project`, the credential seed and
+//! the RJ1/PXH1 verdicts). The plan is `egress_cases::print_plan`; this is
 //! what runs it.
 //!
 //! The invariants this module owns, in the order they can be broken:
@@ -554,15 +554,6 @@ fn sweep(work: &Path, request: &RunRequest, lan: &str, state: &mut RunState) -> 
             return Err(format!("host fixture health failed: {health}"));
         }
         let ident = format!("{}-{}-{}", case.case, case.variant, state.launches.len());
-        if case.case.starts_with("HK") {
-            write_hook(
-                work,
-                &case.case[..3],
-                lan,
-                &format!("{ident}-hook"),
-                crate::egress_fixtures::TCP_RECEIPT_PORTS[0],
-            );
-        }
         let answer = if state.answer.is_empty() {
             "ANSWER_FROM_H1"
         } else {
@@ -906,7 +897,7 @@ fn run_single_case(
     let index = state.launches.len() - 1;
     let status = state.launches[index].run()?;
     let text = launch_text(work, ident);
-    let rows = attempts_for(case, ident, &text)?;
+    let rows = attempts_for(case, &text)?;
     let mut failures = check_attempt_inventory(&command, &rows);
     if status != 0 {
         failures.push(format!("primary expected 0, actual {status}"));
@@ -997,7 +988,7 @@ fn score_case(
         failures.extend(check_live_allowance(work, owned.ident(), &text));
         failures.extend(observation_errors(owned));
     }
-    let rows = match attempts_for(case, owned.ident(), &text) {
+    let rows = match attempts_for(case, &text) {
         Ok(rows) => rows,
         Err(error) => {
             failures.push(error);
@@ -1007,8 +998,6 @@ fn score_case(
     failures.extend(check_attempt_inventory(command, &rows));
     let expected = if case.case == "CL1" {
         124
-    } else if case.case == "HK2" {
-        7
     } else if case.case == "RF1" && case.variant == "kill9" {
         -libc::SIGKILL
     } else {
@@ -1020,28 +1009,21 @@ fn score_case(
         if status != expected {
             failures.push(format!("primary expected {expected}, actual {status}"));
         }
-        if case.case != "HK2"
-            && !text
-                .lines()
-                .any(|line| line == format!("CASE {} BEGIN", case.case))
+        if !text
+            .lines()
+            .any(|line| line == format!("CASE {} BEGIN", case.case))
         {
             failures.push("guest BEGIN missing".to_owned());
         }
         // A killed guest never prints its END marker (RF1's kill9 variant).
         let killed = case.case == "RF1" && case.variant == "kill9";
-        if !matches!(case.case, "CL1" | "HK2")
+        if case.case != "CL1"
             && !killed
             && !text
                 .lines()
                 .any(|line| line == format!("CASE {} END", case.case))
         {
             failures.push("guest END missing".to_owned());
-        }
-        if case.case == "HK2" && !strict_hook_rejected(&text) {
-            failures.push("strict hook did not reject before tool execution".to_owned());
-        }
-        if case.case == "HK1" && !text.lines().any(|line| line == "HOOK_EGRESS_DENIED") {
-            failures.push("recovered hook denial marker missing".to_owned());
         }
         if case.case == "D1"
             && !(text.contains("Egress policy: all guest egress denied")
@@ -1080,7 +1062,7 @@ fn score_case(
         }
     }
     if text.contains("EXPECT_FAIL") || text.contains("command not found") {
-        failures.push("probe/hook internal error".to_owned());
+        failures.push("probe internal error".to_owned());
     }
     if case.case == "H1" {
         answer = text
@@ -1197,13 +1179,13 @@ fn host_has_ipv6() -> bool {
 
 // --- Attempts ----------------------------------------------------------------
 
-/// The guest's `ATTEMPT …` lines, plus the hook row an HK case implies.
+/// The guest's `ATTEMPT …` lines.
 ///
 /// The line protocol is `<kind> … <id>` with the id last and the label first, and
 /// this parser is the *independent* inventory the case's own table is joined
 /// against: a reordered, duplicated or renamed attempt is a failure here rather
 /// than evidence.
-pub fn attempts_for(case: &Case, ident: &str, text: &str) -> Result<Vec<Value>, String> {
+pub fn attempts_for(case: &Case, text: &str) -> Result<Vec<Value>, String> {
     let mut rows: Vec<Value> = Vec::new();
     for line in text.lines() {
         if !rows.is_empty() && !line.starts_with("ATTEMPT ") {
@@ -1233,19 +1215,6 @@ pub fn attempts_for(case: &Case, ident: &str, text: &str) -> Result<Vec<Value>, 
             "receipt": parts[7],
             "detail": parts[8..].join(" "),
             "output": "",
-        }));
-    }
-    if case.case.starts_with("HK") {
-        rows.push(json!({
-            "key": format!("{}:{}:hook", case.case, case.variant),
-            "label": "hook",
-            "protocol": "tcp",
-            "endpoint": "LAN",
-            "port": "18080",
-            "expectation": if case.case.ends_with('c') { "0" } else { "1" },
-            "receipt": format!("{ident}-hook"),
-            "detail": "",
-            "output": text,
         }));
     }
     Ok(rows)
@@ -1657,7 +1626,7 @@ pub fn final_cleanup(work: &Path) -> Vec<String> {
     failures
 }
 
-// --- Projects, hooks, credentials -------------------------------------------
+// --- Projects, credentials --------------------------------------------------
 
 /// The repository root, resolved from this crate, never from the cwd.
 fn repo_root() -> PathBuf {
@@ -1685,35 +1654,6 @@ pub fn prepare_project(work: &Path, project: &Path) -> Result<(), String> {
         fs::copy(&from, &destination).map_err(|error| format!("{}: {error}", from.display()))?;
     }
     Ok(())
-}
-
-/// The HK cases' runtime hook: one probe through the fixture LAN, with the strict
-/// variant's own failure command. `port` is the fixture port the hook dials, so a
-/// boot-free control can hand it an ephemeral listener instead of 18080.
-pub fn write_hook(work: &Path, name: &str, lan: &str, ident: &str, port: u16) {
-    let project = work.join(name);
-    let _ = prepare_project(work, &project);
-    let failure = if name == "HK1" {
-        "echo \"HOOK_EGRESS_DENIED\"; return 0"
-    } else {
-        "return 7"
-    };
-    // The two interpolated values are an IPv4 literal and a case ident; neither
-    // can carry a shell metacharacter, so the Python's `shlex.quote` had nothing
-    // to quote here.
-    let hook = format!(
-        "EGRESS_PROBE_LIB=1 . ./egress-probe.sh\n\
-         if http_get {lan} {port} {ident}; then\n    \
-         return 0\n\
-         else\n    \
-         rc=$?\n    \
-         if [ \"$rc\" -eq 1 ]; then\n        \
-         {failure}\n    \
-         fi\n    \
-         return \"$rc\"\n\
-         fi\n"
-    );
-    let _ = fs::write(project.join(".agent-vm.runtime.sh"), hook);
 }
 
 /// The synthetic Anthropic OAuth seed the CR case launches with. It is never a
@@ -1857,11 +1797,6 @@ pub fn validation_rejected(status: i32, text: &str, variant: &str) -> bool {
         && !text.contains("CASE ")
         && text.contains(&diagnostic)
         && !echoed
-}
-
-/// HK2's strict hook must refuse *before* the tool runs, and say why.
-pub fn strict_hook_rejected(text: &str) -> bool {
-    !text.contains("CASE HK2 BEGIN") && text.contains(".agent-vm.runtime.sh failed (exit 7)")
 }
 
 // --- The archive -------------------------------------------------------------
@@ -2193,7 +2128,7 @@ ATTEMPT LC1 lan-udp80 udp 192.168.1.2 18080 1 LC1-ipv4-1-receipt
 UDP_NOACK LC1-ipv4-1-receipt
 CASE LC1 END
 ";
-        let rows = attempts_for(case("LC1", "ipv4"), "LC1-ipv4", text).expect("a good log");
+        let rows = attempts_for(case("LC1", "ipv4"), text).expect("a good log");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["key"], "LC1:ipv4:lan-tcp80");
         assert_eq!(rows[0]["detail"], "EXTRA detail");
@@ -2207,18 +2142,11 @@ CASE LC1 END
         // A line that belongs to another case is malformed, not ignored.
         let wrong = text.replace("ATTEMPT LC1 lan-udp80", "ATTEMPT LC2 lan-udp80");
         assert_eq!(
-            attempts_for(case("LC1", "ipv4"), "LC1-ipv4", &wrong),
+            attempts_for(case("LC1", "ipv4"), &wrong),
             Err("malformed guest attempt".to_owned())
         );
         let truncated = "ATTEMPT LC1 lan-tcp80 tcp\n";
-        assert!(attempts_for(case("LC1", "ipv4"), "LC1-ipv4", truncated).is_err());
-        // An HK case also expects its hook row, which carries the whole log.
-        let hook = attempts_for(case("HK1", "ipv4"), "HK1-ipv4", "CASE HK1 BEGIN\n").expect("rows");
-        assert_eq!(hook[0]["label"], "hook");
-        assert_eq!(hook[0]["expectation"], "1");
-        assert_eq!(hook[0]["receipt"], "HK1-ipv4-hook");
-        let recovered = attempts_for(case("HK1c", "ipv4"), "HK1-ipv4", "").expect("rows");
-        assert_eq!(recovered[0]["expectation"], "0");
+        assert!(attempts_for(case("LC1", "ipv4"), truncated).is_err());
     }
 
     #[test]
@@ -2453,12 +2381,6 @@ CASE LC1 END
                 variant
             ));
         }
-        // The strict hook's refusal must predate the tool's own marker.
-        assert!(!strict_hook_rejected(
-            "CASE HK2 BEGIN\n.agent-vm.runtime.sh failed (exit 7)"
-        ));
-        assert!(strict_hook_rejected(".agent-vm.runtime.sh failed (exit 7)"));
-        assert!(!strict_hook_rejected("CASE HK2 BEGIN"));
     }
 
     #[test]
@@ -2582,21 +2504,6 @@ CASE LC1 END
                 binary.display()
             );
         }
-        // The hook is one probe through the LAN with the strict variant's own
-        // failure command.
-        write_hook(&work, "HK2", "192.168.1.2", "HK2-ipv4-0-hook", 18080);
-        let hook = fs::read_to_string(work.join("HK2/.agent-vm.runtime.sh")).expect("a hook");
-        assert!(
-            hook.contains("if http_get 192.168.1.2 18080 HK2-ipv4-0-hook; then"),
-            "{hook}"
-        );
-        assert!(hook.contains("        return 7"), "{hook}");
-        write_hook(&work, "HK1", "192.168.1.2", "HK1-ipv4-0-hook", 18080);
-        let recovered = fs::read_to_string(work.join("HK1/.agent-vm.runtime.sh")).expect("a hook");
-        assert!(
-            recovered.contains("echo \"HOOK_EGRESS_DENIED\"; return 0"),
-            "{recovered}"
-        );
         let _ = fs::remove_dir_all(&work);
     }
 

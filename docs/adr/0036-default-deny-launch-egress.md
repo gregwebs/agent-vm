@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Amended by [ADR-0092](0092-remove-project-runtime-hook.md).
 
 ## Context
 

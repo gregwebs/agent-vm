@@ -1285,47 +1285,6 @@ fn ledger() -> Vec<Row> {
         // a prebuilt binary, so the row could not fail. `Run::Crate` mutates the
         // crate, rebuilds it from the copy, and runs that build's own control, which
         // is the grading path a Python-only runner could not have.
-        //
-        // #693 dropped the two hook rows: `write_hook` is Rust now. The control that
-        // bites is `egress-probe`'s `generated hook status matrix`, which executes
-        // the generated hook and asserts both halves these rows name -- nothing says
-        // "command not found", and HK2's denial exits 7.
-        Row {
-            name: "hook-no-library",
-            path: "crates/harness/src/egress_run.rs",
-            old: r#"        "EGRESS_PROBE_LIB=1 . ./egress-probe.sh\n\
-         if http_get {lan} {port} {ident}; then\n    \
-         return 0"#,
-            new: r#"        "\n\
-         if http_get {lan} {port} {ident}; then\n    \
-         return 0"#,
-            run: Run::Crate(&[
-                "egress-probe",
-                "--self-test",
-                "--only",
-                "generated hook status matrix",
-            ]),
-            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
-            anchors: 1,
-        },
-        Row {
-            name: "hook-zero",
-            path: "crates/harness/src/egress_run.rs",
-            old: r#"    } else {
-        "return 7"
-    };"#,
-            new: r#"    } else {
-        "return 0"
-    };"#,
-            run: Run::Crate(&[
-                "egress-probe",
-                "--self-test",
-                "--only",
-                "generated hook status matrix",
-            ]),
-            markers: &[r#"panicked at"#, LABELED_FAILURE_MARKER],
-            anchors: 1,
-        },
         // ADR-0065's per-case allowance lifecycle: each deletion is one way a case runs
         // without its record (PA1x then passes while proving nothing) or leaves one
         // behind.

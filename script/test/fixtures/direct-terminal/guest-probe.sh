@@ -34,7 +34,6 @@ probe_identity() {
     echo "UID=$(id -u) GID=$(id -g)"
     echo "PWD=$(pwd -P)"
     echo "PATH=$PATH"
-    echo "HOOK=${TERMINAL_HOOK:-absent}"
     echo "OUT marker"
     echo "ERR marker" >&2
     echo "IDENTITY-DONE"
