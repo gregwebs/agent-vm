@@ -514,26 +514,100 @@ async fn start_owns_this_monitor_before_logs_and_drop_aborts_it() {
 
 // ── I: the create result goes straight to the runner ────────────────────────
 
-/// The handoff `boot` makes after a successful create: the sandbox reaches
-/// `SessionRunner::start` with nothing done to it first.
+/// Assert that `lane` begins with `expected` in order.
 ///
-/// The seam is [`run_created`], so the assertion is that the *first* thing this
-/// sandbox sees is the runner's own `follow`. Any use of the sandbox inserted
-/// inside the seam — a read, a lookup, an exec, a monitor, a notice — shows up in
-/// this lane ahead of it and fails.
+/// `exact` also requires no extra observations yet; otherwise later runner notes
+/// (`lookup`, `chrome`, `reporting`, `request`) may follow the checked prefix.
+fn assert_observed_steps(
+    lane: &[&'static str],
+    expected: &[&'static str],
+    exact: bool,
+    context: &str,
+) {
+    if lane.len() < expected.len() {
+        let missing: Vec<_> = expected
+            .iter()
+            .copied()
+            .filter(|step| !lane.contains(step))
+            .collect();
+        panic!(
+            "{context}: step(s) {missing:?} moved or missing; expected {expected:?}, observed {lane:?}"
+        );
+    }
+    if exact && lane.len() != expected.len() {
+        let unexpected: Vec<_> = lane
+            .iter()
+            .copied()
+            .filter(|step| !expected.contains(step))
+            .collect();
+        panic!(
+            "{context}: unexpected step(s) {unexpected:?}; expected exactly {expected:?}, observed {lane:?}"
+        );
+    }
+    for (position, (actual, wanted)) in lane.iter().zip(expected).enumerate() {
+        assert_eq!(
+            actual, wanted,
+            "{context}: step `{wanted}` moved or missing at position {position}; observed `{actual}` there in lane {lane:?}"
+        );
+    }
+}
+
+/// The production create-to-runner seam: barrier release, credential close,
+/// render, the image gate and the mandatory handoff to the runner, in order.
 ///
-/// Scope, deliberately narrow: this case starts at the seam, so it does not
-/// observe the caller's boundary. An `await`, `?` or side effect that `boot`
-/// inserted between the completed create result and the `run_created` call would
-/// still pass, because nothing here runs those statements. What is covered is
-/// (a) no sandbox access inside the seam before the runner, and (b) a create
-/// failure reaching no runner at all (`a_failed_create_reaches_no_runner`).
+/// This drives [`crate::run::hand_off_created`] itself, so all five production
+/// steps are observed through the seam `boot` calls: the barrier drop observer,
+/// the credential close observer, the gated render task, the actual
+/// `gate_create_returned` observer and the runner's own `FakeCreated` lane. A
+/// create failure reaching no runner is covered separately by
+/// [`a_failed_create_reaches_no_runner`].
 #[tokio::test]
 async fn a_created_sandbox_reaches_the_runner_first() {
+    use crate::credential_resolver::{CredentialSessions, CredentialSource};
+    use crate::secret_store::{Resolved, ServiceName};
+
+    struct NoCredentials;
+
+    impl CredentialSource for NoCredentials {
+        fn resolve(&self, _service: &ServiceName) -> Resolved {
+            Resolved::Missing
+        }
+    }
+
     let mut fx = fixture().await;
     fx.arm_default();
     fx.state.arm();
     *fx.state.exec.lock().expect("the exec script") = Some(ExecScript::Events);
+
+    let lane = Arc::clone(&fx.state.launch);
+
+    let barrier_lane = Arc::clone(&lane);
+    let image_barrier = crate::launch_plan::ImageBarrier::for_test_with_drop_observer(move || {
+        note(&barrier_lane, "barrier");
+    });
+
+    let close_lane = Arc::clone(&lane);
+    let close_observer: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        note(&close_lane, "credentials");
+    });
+    let source: Arc<dyn CredentialSource> = Arc::new(NoCredentials);
+    let mut credentials = crate::launch_credentials::LaunchCredentialsSession::for_test_with_source(
+        Some(source),
+        CredentialSessions::for_test_with_close_observer(close_observer),
+        || {},
+    );
+
+    let (render_release, mut render_released) = tokio::sync::watch::channel(false);
+    let render_lane = Arc::clone(&lane);
+    let render_task = tokio::spawn(async move {
+        let _ = render_released.wait_for(|released| *released).await;
+        note(&render_lane, "render");
+    });
+
+    let gate_lane = Arc::clone(&lane);
+    let _gate_observer = crate::image_acquire::observe_create_returned_for_tests(move || {
+        note(&gate_lane, "gate");
+    });
 
     let mut prepared = Prepared::new(
         ExecutionMode::DirectStream,
@@ -564,8 +638,11 @@ async fn a_created_sandbox_reaches_the_runner_first() {
             "/logs/probe".to_owned()
         }
     };
-    let session = run_created(
+    let session = crate::run::hand_off_created(
         Ok::<_, anyhow::Error>(FakeCreated::new(Arc::clone(&fx.state))),
+        image_barrier,
+        &mut credentials,
+        render_task,
         |error| panic!("a successful create must never be translated: {error:#}"),
         &fx.live,
         &fx.ceiling,
@@ -574,22 +651,81 @@ async fn a_created_sandbox_reaches_the_runner_first() {
         &mut notices,
         host,
     );
+    let mut session = Box::pin(session);
+    let mut polls = 0;
+    loop {
+        if let std::task::Poll::Ready(outcome) = futures::poll!(session.as_mut()) {
+            panic!(
+                "handoff/follow never started while the renderer was gated; seam returned {} with observed lane {:?}",
+                match outcome {
+                    Ok(code) => format!("Ok({code})"),
+                    Err(error) => format!("{error:#}"),
+                },
+                observed(&lane)
+            );
+        }
+        if observed(&lane).len() >= 2 {
+            break;
+        }
+        polls += 1;
+        if polls >= 10_000 {
+            assert_observed_steps(
+                &observed(&lane),
+                &["barrier", "credentials"],
+                true,
+                "while the renderer is gated",
+            );
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_observed_steps(
+        &observed(&lane),
+        &["barrier", "credentials"],
+        true,
+        "while the renderer is gated",
+    );
+
+    render_release
+        .send(true)
+        .expect("the render task observes the release");
     let mut events = stream_events(b"out", b"err");
     events.push(microsandbox::sandbox::exec::ExecEvent::Exited { code: 0 });
     let driver = async {
         drive_guest(&fx.state, &mut receipts, b"in", events).await;
     };
-    let (result, ()) = tokio::join!(session, driver);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(session.as_mut(), driver);
+        result
+    })
+    .await;
+    let result = match outcome {
+        Ok(result) => result,
+        Err(_) => panic!(
+            "handoff/follow did not complete: the runner never started or the seam skipped the handoff; observed lane {:?}",
+            observed(&lane)
+        ),
+    };
 
     assert_eq!(
         result.expect("the guest's own status"),
         0,
         "the handoff runs the session it was given"
     );
-    assert_eq!(
-        &observed(&fx.state.launch)[..5],
-        ["follow", "monitor", "logs", "config", "execution"],
-        "the created sandbox's first observation is the runner taking it"
+    assert_observed_steps(
+        &observed(&lane),
+        &[
+            "barrier",
+            "credentials",
+            "render",
+            "gate",
+            "follow",
+            "monitor",
+            "logs",
+            "config",
+            "execution",
+        ],
+        false,
+        "after the session completes",
     );
     assert_eq!(observed(&fx.lifecycle), ORDINARY);
 }

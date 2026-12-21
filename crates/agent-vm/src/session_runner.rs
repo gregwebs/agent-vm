@@ -20,7 +20,7 @@ mod stream;
 mod tests;
 
 use exec::RuntimeExit;
-pub(crate) use exec::{GuestEvents, GuestExec};
+pub(crate) use exec::{Created, Execution, GuestEvents, GuestExec};
 pub(crate) use stream::STREAM_END_RUNTIME_EXIT_GRACE;
 
 use std::env;
@@ -45,7 +45,7 @@ use crate::teardown::{
     ExecTeardown, TeardownMode, cleanup_exec_sandbox, cleanup_exec_sandbox_failures,
 };
 
-use exec::{Created, ExecRequest, ExecStdio, Execution};
+use exec::{ExecRequest, ExecStdio};
 use stream::{ExecContext, ExecOutput, StreamOperation, stream_exec_with_cleanup};
 
 /// The launcher's baked fallback guest `PATH`. It is an **exec-only** fallback
@@ -870,25 +870,21 @@ impl<'a, S: Created + 'a> SessionRunner<'a, S> {
     }
 }
 
-/// The create-to-handoff seam: a created sandbox or the translated create
-/// failure, and — on success — this session's runner taking ownership of it and
-/// running it to its end.
+/// The runner leg of the create-to-runner seam: a created sandbox or the
+/// translated create failure, and — on success — this session's runner taking
+/// ownership of it and running it to its end.
 ///
-/// One entry point because it is one decision. `boot` holds a create *result* and
-/// nothing else, so it has no way to do anything with a sandbox between the
-/// successful create and the runner: it cannot follow, monitor, read the config or
-/// emit anything first, and a create failure reaches no constructor at all (there
-/// is no sandbox in that arm to construct one from). The runner borrows the
-/// sandbox for the whole session, so the construction and the run must live on the
-/// stack frame that owns the sandbox: that is why the handoff and the run are one
-/// call rather than two.
+/// The runner borrows the sandbox for the whole session, so the handoff and the
+/// run are one call on the stack frame that owns the sandbox. Pre-run ordering
+/// (barrier release, credential close, render and the image gate) is owned and
+/// tested at [`crate::run::hand_off_created`], not here.
 ///
 /// The failure arm is a caller-supplied translation (the SDK error's context and
 /// the label's redaction belong to `boot`, not here), and it is the only thing
 /// that arm does.
 // The seam's whole context: the create result, its translation, the two
-// ownership facts `start` takes, the log directory, the launch and the host. One
-// entry point is the point; splitting it would reopen the gap it closes.
+// ownership facts `start` takes, the log directory, the launch and the host.
+// Splitting it would reopen the gap it closes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_created<W, R, O, E, G, S>(
     created: Result<S>,

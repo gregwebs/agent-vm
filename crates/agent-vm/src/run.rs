@@ -9,7 +9,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 use std::{
     env,
-    io::IsTerminal as _,
+    io::{IsTerminal as _, Read},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -17,16 +17,22 @@ use std::{
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use microsandbox::Sandbox;
+use tokio::io::AsyncWrite;
 
 use crate::boot_image::ImageArgs;
 use crate::config::Tool;
 use crate::credential_resolver::CredentialPreflight;
-use crate::launch_notice::LaunchNotices;
+use crate::direct_pty;
+use crate::launch_credentials::LaunchCredentialsSession;
+use crate::launch_notice::{LaunchNotices, NoticeSink};
+use crate::launch_plan::ImageBarrier;
 use crate::launch_target::LaunchTarget;
 use crate::one_line;
 use crate::project::ProjectDir;
+use crate::resources::ResourceCeiling;
 use crate::session::ProjectSession;
-use crate::session_runner::{HostIo, SessionLaunch};
+use crate::session_control::LiveSession;
+use crate::session_runner::{Created, Execution, GuestExec, HostIo, SessionLaunch};
 use crate::shell::guest_script_word;
 
 /// Environment variables agent-vm injects into *every* guest, regardless of
@@ -868,8 +874,9 @@ pub(crate) async fn launch(
     boot(plan, &mut notices).await
 }
 
-/// The common SDK-return boundary: release the image barrier, close credential
-/// sessions, await render, then run the fallible `CreateReturned` checkpoint.
+/// The SDK-return half of [`hand_off_created`]: release the image barrier,
+/// close credential sessions, await render, then run the fallible
+/// `CreateReturned` checkpoint, in that fixed order.
 ///
 /// `#202` ends SecretSpec sessions at `create`, and no await separates the
 /// barrier release from credential close. The result is generic so tests can
@@ -898,6 +905,59 @@ pub(crate) async fn finish_sdk_return_for_tests<T>(
     checkpoint: impl FnOnce() -> anyhow::Result<()>,
 ) -> Result<Result<T, anyhow::Error>, anyhow::Error> {
     finish_sdk_return(result, image_barrier, credentials, render_task, checkpoint).await
+}
+
+/// The fallible `CreateReturned` checkpoint run between SDK return and handoff.
+fn create_returned_checkpoint() -> anyhow::Result<()> {
+    #[cfg(test)]
+    observe_checkpoint_entry();
+    #[cfg(test)]
+    if let Some(message) = take_create_returned_failure_for_tests() {
+        return Err(anyhow::anyhow!(message));
+    }
+    crate::image_acquire::gate_create_returned()
+}
+
+/// The production create-to-runner seam: own the create result through barrier
+/// release, credential close, render and the image gate, then hand it to the
+/// runner.
+///
+/// The seam test observes this call directly: the pre-handoff order and the
+/// mandatory handoff after a successful create are guarded inside here. `boot`
+/// calls this seam and holds no sandbox itself.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn hand_off_created<W, R, O, E, G, S>(
+    created: Result<S, anyhow::Error>,
+    image_barrier: ImageBarrier,
+    credentials: &mut LaunchCredentialsSession,
+    render_task: tokio::task::JoinHandle<()>,
+    failed: impl FnOnce(anyhow::Error) -> anyhow::Error,
+    live: &LiveSession,
+    ceiling: &ResourceCeiling,
+    logs: impl FnOnce() -> String,
+    launch: SessionLaunch<'_>,
+    notices: &mut LaunchNotices<W>,
+    host: HostIo<'_, R, O, E, G>,
+) -> Result<i32>
+where
+    S: Created,
+    W: NoticeSink,
+    R: Read + Send + 'static,
+    O: AsyncWrite + Unpin,
+    E: AsyncWrite + Unpin,
+    for<'b> <<S::Ops<'b> as Execution>::Exec as GuestExec>::Control: direct_pty::GuestTerminal,
+{
+    let result = finish_sdk_return(
+        created,
+        image_barrier,
+        credentials,
+        render_task,
+        create_returned_checkpoint,
+    )
+    .await
+    .context("creating sandbox")?;
+    crate::session_runner::run_created(result, failed, live, ceiling, logs, launch, notices, host)
+        .await
 }
 
 async fn boot(
@@ -966,37 +1026,15 @@ async fn boot(
         .await
         .context("create-with-pull-progress join")
         .and_then(|inner| inner.context("creating sandbox"));
-    // The common SDK-return boundary handles success and error/join alike; the
-    // fallible checkpoint is inside it, after both cleanups.
-    let checkpoint = || {
-        #[cfg(test)]
-        observe_checkpoint_entry();
-        #[cfg(test)]
-        if let Some(message) = take_create_returned_failure_for_tests() {
-            return Err(anyhow::anyhow!(message));
-        }
-        crate::image_acquire::gate_create_returned()
-    };
-    let result = finish_sdk_return(
+    // The post-create tail is one `hand_off_created` call. The seam test
+    // observes that function: barrier release, credential close, render, image
+    // gate and the mandatory handoff after a successful create are guarded
+    // there.
+    hand_off_created(
         result,
         image_barrier,
         &mut credentials,
         render_task,
-        checkpoint,
-    )
-    .await
-    .context("creating sandbox")?;
-    // One seam from here to a session: the created sandbox (or the translated
-    // create failure) goes straight to the runner, which follows this session's
-    // feed, owns its monitor and runs it. The seam matches the result itself, so
-    // no statement *of the seam* can stand between a created sandbox and the
-    // runner, and this function binds no sandbox to act on. The bookkeeping above
-    // is deliberately finished first — the image gate and its barrier belong to
-    // the image cache, not to the session — but nothing here observes that
-    // boundary: an `await` or `?` added between the result and the call would
-    // leave every handoff test green.
-    crate::session_runner::run_created(
-        result,
         |error| {
             // A redacted (default-tier) failure must not chain the registry URL
             // that embeds the reference; the fixed reason still names the stage.
