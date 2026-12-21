@@ -112,6 +112,7 @@ mod shell;
 #[cfg(test)]
 mod signal_cases;
 mod teardown;
+mod terminal_keys;
 #[cfg(test)]
 mod test_env;
 #[cfg(test)]

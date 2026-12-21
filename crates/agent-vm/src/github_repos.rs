@@ -753,32 +753,82 @@ pub(crate) fn resolve_for_launch_with(
                         no_git_override_notice: None,
                     })
                 }
-                prompt::Outcome::TooLarge { count, cap } => {
-                    let approve_cmd = expect_command(&undecided);
-                    let decline_cmd = decline_expect_command(&undecided);
-                    anyhow::bail!(
-                        "detected {count} undecided GitHub repositories for {}, exceeding the \
-                         interactive prompt cap of {cap}; nothing was approved or declined. Review them and \
-                         run `{approve_cmd}` or `{decline_cmd}`, or pass --no-git",
-                        one_line::quoted_path(inputs.project.path()),
-                    );
-                }
-                prompt::Outcome::Cancelled
-                | prompt::Outcome::Aborted
-                | prompt::Outcome::NoAnswer => {
-                    let approve_cmd = expect_command(&undecided);
-                    let decline_cmd = decline_expect_command(&undecided);
-                    anyhow::bail!(
-                        "GitHub repository approval was declined or aborted for {}; nothing was \
-                         approved or declined and no VM was started. Approve with `{approve_cmd}`, \
-                         decline with `{decline_cmd}`, or pass --no-git",
-                        one_line::quoted_path(inputs.project.path()),
-                    );
-                }
+                outcome => Err(selector_refusal(
+                    outcome,
+                    &undecided,
+                    inputs.project.path(),
+                    true,
+                )),
             }
         }
         _ => unreachable!("repo_gate_decision matched exhaustive facts"),
     }
+}
+
+fn selector_refusal(
+    outcome: prompt::Outcome,
+    pending: &[parse::DetectedRepo],
+    project_path: &Path,
+    launch: bool,
+) -> anyhow::Error {
+    let approve_cmd = expect_command(pending);
+    let decline_cmd = decline_expect_command(pending);
+    let path = one_line::quoted_path(project_path);
+    let no_vm = if launch { " and no VM was started" } else { "" };
+    let approve_guidance = if launch {
+        format!("Approve with `{approve_cmd}`, decline with `{decline_cmd}`, or pass --no-git")
+    } else {
+        format!("Run `{approve_cmd}` or `{decline_cmd}`")
+    };
+    let message = match outcome {
+        prompt::Outcome::TooLarge { count, cap } => {
+            let commands = if launch {
+                format!("Review them and run `{approve_cmd}` or `{decline_cmd}`, or pass --no-git")
+            } else {
+                format!("Run `{approve_cmd}` or `{decline_cmd}`")
+            };
+            format!(
+                "detected {count} undecided GitHub repositories for {path}, exceeding the \
+                 interactive prompt cap of {cap}; nothing was approved or declined. {commands}"
+            )
+        }
+        prompt::Outcome::TerminalTooNarrow { needed, columns } => {
+            let width = match columns {
+                Some(columns) => format!("terminal width {columns} is too narrow"),
+                None => "terminal width is unknown".to_owned(),
+            };
+            format!(
+                "{width} for the GitHub repository selector for {path} (needs at least \
+                 {needed} columns); nothing was approved or declined{no_vm}. {approve_guidance}"
+            )
+        }
+        prompt::Outcome::TerminalTooShort { needed_rows, rows } => format!(
+            "terminal height {rows} is too short for the GitHub repository selector for \
+             {path} (needs at least {needed_rows} rows); nothing was approved or \
+             declined{no_vm}. {approve_guidance}"
+        ),
+        prompt::Outcome::TerminalResized { was, now } => format!(
+            "terminal width changed from {was} to {now} during the GitHub repository selector \
+             for {path}; nothing was approved or declined{no_vm}. {approve_guidance}"
+        ),
+        prompt::Outcome::Aborted => {
+            let guidance = if launch {
+                format!(
+                    "Approve with `{approve_cmd}`, decline with `{decline_cmd}`, or pass --no-git"
+                )
+            } else {
+                format!(
+                    "Approve non-interactively with `{approve_cmd}` or decline with `{decline_cmd}`"
+                )
+            };
+            format!(
+                "GitHub repository approval was aborted for {path}; nothing was approved or \
+                 declined{no_vm}. {guidance}"
+            )
+        }
+        prompt::Outcome::Decided { .. } => unreachable!("Decided is handled before refusal"),
+    };
+    anyhow::Error::msg(message)
 }
 
 fn non_interactive_refusal(
@@ -1035,26 +1085,7 @@ pub(crate) fn approve_interactive(
                 scan.warnings,
             ))
         }
-        prompt::Outcome::TooLarge { count, cap } => {
-            let approve_cmd = expect_command(&pending);
-            let decline_cmd = decline_expect_command(&pending);
-            anyhow::bail!(
-                "detected {count} undecided GitHub repositories for {}, exceeding the \
-                 interactive prompt cap of {cap}; nothing was approved or declined. Run `{approve_cmd}` or \
-                 `{decline_cmd}`",
-                one_line::quoted_path(project.path()),
-            );
-        }
-        prompt::Outcome::Cancelled | prompt::Outcome::Aborted | prompt::Outcome::NoAnswer => {
-            let approve_cmd = expect_command(&pending);
-            let decline_cmd = decline_expect_command(&pending);
-            anyhow::bail!(
-                "GitHub repository approval was declined or aborted for {}; nothing was \
-                 approved or declined. Approve non-interactively with `{approve_cmd}` or \
-                 decline with `{decline_cmd}`",
-                one_line::quoted_path(project.path()),
-            );
-        }
+        outcome => Err(selector_refusal(outcome, &pending, project.path(), false)),
     }
 }
 

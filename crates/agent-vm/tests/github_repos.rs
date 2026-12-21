@@ -18,7 +18,7 @@ mod image_archive;
 #[path = "support/pty.rs"]
 mod pty;
 
-use pty::{Pty, PtyOutput, PtyStdio};
+use pty::{Geometry, Pty, PtyOutput, PtyStdio};
 use support::run_with_timeout;
 
 const CONFIG_MARKER: &str = "[debug] sandbox config JSON: ";
@@ -276,7 +276,9 @@ fn cross_session_guest_mutation_refuses_without_widening() {
 }
 
 const SELECTOR_PROMPT: &str = "Selector:";
-const SUMMARY_PROMPT: &str = "Record these GitHub repository decisions? [y/N] ";
+const SELECTOR_DONE: &str = "Done — confirm and finish";
+const PASTE_ENABLE: &str = "\x1b[?2004h";
+const PASTE_DISABLE: &str = "\x1b[?2004l";
 
 fn selector_stdio() -> PtyStdio {
     PtyStdio {
@@ -285,26 +287,39 @@ fn selector_stdio() -> PtyStdio {
     }
 }
 
+/// Wait for the hint, the raw-mode entry, the initial frame's Done row, and the
+/// bracketed-paste enable write, in that order after `Selector:`. Raw mode is
+/// entered only after the input queue was flushed, so keys sent after this
+/// returns cannot be discarded by `discard_pending_input`.
 fn wait_selector_prompt(pty: &mut Pty) -> String {
-    let text = pty.wait_for_text(SELECTOR_PROMPT, INTERACTION);
+    let _ = pty.wait_for_text(SELECTOR_PROMPT, INTERACTION);
     let start = std::time::Instant::now();
-    while start.elapsed() <= INTERACTION {
-        if pty.terminal_flags() != pty.baseline_flags() {
-            return text;
+    while pty.terminal_flags() == pty.baseline_flags() {
+        if start.elapsed() > INTERACTION {
+            panic!(
+                "the selector never entered raw mode after printing the prompt: {}",
+                pty.transcript()
+            );
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("the selector never entered raw mode after printing the prompt: {text}");
+    let _ = pty.wait_for_text(SELECTOR_DONE, INTERACTION);
+    let _ = pty.wait_for_text(PASTE_ENABLE, INTERACTION);
+    pty.transcript()
 }
 
-fn finish_summary(pty: &mut Pty, reply: &[u8]) -> (std::process::ExitStatus, String) {
-    pty.wait_for_text(SUMMARY_PROMPT, INTERACTION);
-    assert_eq!(
-        pty.terminal_flags(),
-        pty.baseline_flags(),
-        "the selector must restore the terminal before the summary confirmation"
-    );
-    pty.write_all(reply);
+fn finish_selector(pty: &mut Pty, keys: &[u8]) -> (std::process::ExitStatus, String) {
+    // A burst ending in Enter is refused by design; send the final Enter as a
+    // separate write after the prefix is processed, like a human pause.
+    if keys.len() > 1 && keys.last() == Some(&b'\r') {
+        pty.write_all(&keys[..keys.len() - 1]);
+        let _ = pty.read_available(Duration::from_millis(120), None);
+        if pty.is_running() {
+            pty.write_all(&keys[keys.len() - 1..]);
+        }
+    } else {
+        pty.write_all(keys);
+    }
     let mut output = Vec::new();
     let status = pty
         .wait_for_exit(&mut output, INTERACTION)
@@ -316,12 +331,12 @@ fn finish_summary(pty: &mut Pty, reply: &[u8]) -> (std::process::ExitStatus, Str
 
 #[test]
 fn interactive_pty_decline_and_approve_flow() {
-    let h = Harness::new();
-    write_git_remote(&h.project_root, "https://github.com/org/app.git");
-
-    // 1. Decline the summary on PTY: nothing saved, no boot banner, terminal restored.
-    let mut decline_cmd = h.base_cmd();
-    decline_cmd.args(["--image", &h.image, "shell"]);
+    // 1. Decline on PTY: move to Done without marks and finish; every pending
+    // repository is recorded as declined and no summary [y/N] is asked.
+    let decline = Harness::new();
+    write_git_remote(&decline.project_root, "https://github.com/org/app.git");
+    let mut decline_cmd = decline.base_cmd();
+    decline_cmd.args(["--image", &decline.image, "shell"]);
     let mut pty = Pty::spawn_controlling(
         &mut decline_cmd,
         SELECTOR_PROMPT.as_bytes(),
@@ -330,15 +345,32 @@ fn interactive_pty_decline_and_approve_flow() {
     .expect("spawn pty");
     let printed = wait_selector_prompt(&mut pty);
     assert!(printed.contains("org/app"), "{printed}");
+    assert!(printed.contains(SELECTOR_DONE), "{printed}");
+    assert!(printed.contains(PASTE_ENABLE), "{printed}");
     assert!(!printed.contains(BOOT_BANNER), "{printed}");
-    pty.write_all(b"\r");
-    let (status, rest) = finish_summary(&mut pty, b"n\n");
-    assert!(!status.success());
-    assert!(!rest.contains(BOOT_BANNER), "{rest}");
-    assert!(!rest.contains(CONFIG_MARKER), "{rest}");
-    assert!(!h.github_repos_json().exists());
+    assert!(!printed.contains("[y/N]"), "{printed}");
+    let (status, rest) = finish_selector(&mut pty, b"\x1b[B\r");
+    assert!(
+        !status.success(),
+        "fake runtime never completes a VM: {rest}"
+    );
+    assert!(rest.contains(PASTE_DISABLE), "{rest}");
+    assert!(!rest.contains("[y/N]"), "{rest}");
+    assert!(rest.contains("decline (1):"), "{rest}");
+    assert!(rest.contains("    - org/app"), "{rest}");
+    assert!(
+        !rest.contains("==> approved GitHub repository org/app"),
+        "{rest}"
+    );
+    let declined_manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(decline.github_repos_json()).unwrap()).unwrap();
+    assert_eq!(declined_manifest["repos"][0]["slug"], "org/app");
+    assert_eq!(declined_manifest["repos"][0]["decision"], "declined");
 
-    // 2. Approve on PTY: persists github-repos.json and continues past CONFIG_MARKER.
+    // 2. Approve on PTY: mark with Tab, move to Done, Enter; persists
+    // github-repos.json and continues past CONFIG_MARKER.
+    let h = Harness::new();
+    write_git_remote(&h.project_root, "https://github.com/org/app.git");
     let mut approve_cmd = h.base_cmd();
     approve_cmd.args(["--image", &h.image, "shell"]);
     let mut pty = Pty::spawn_controlling(
@@ -347,9 +379,16 @@ fn interactive_pty_decline_and_approve_flow() {
         selector_stdio(),
     )
     .expect("spawn pty");
-    wait_selector_prompt(&mut pty);
-    pty.write_all(b"\r");
-    let (_, rest_str) = finish_summary(&mut pty, b"y\n");
+    let printed = wait_selector_prompt(&mut pty);
+    assert!(printed.contains("org/app"), "{printed}");
+    assert!(!printed.contains(BOOT_BANNER), "{printed}");
+    let (status, rest_str) = finish_selector(&mut pty, b"\t\x1b[B\r");
+    assert!(
+        !status.success(),
+        "fake runtime never completes a VM: {rest_str}"
+    );
+    assert!(!rest_str.contains("[y/N]"), "{rest_str}");
+    assert!(rest_str.contains(PASTE_DISABLE), "{rest_str}");
     assert!(
         rest_str.contains("==> approved GitHub repository org/app"),
         "{rest_str}"
@@ -397,13 +436,17 @@ fn interactive_pty_four_repos_pick_three_prompt_scope_and_announcements() {
         assert!(printed.contains(repo), "{printed}");
     }
 
-    // Enter approves rows a, b and d; Down declines row c.
-    pty.write_all(b"\r\r\x1b[B\r");
-    let (status, text) = finish_summary(&mut pty, b"y\n");
+    // Up clamps at row 0; Enter/Space toggle a, b and d; c stays unmarked;
+    // Down clamps at Done.
+    let (status, text) = finish_selector(&mut pty, b"\x1b[A\r\x1b[B \x1b[B\x1b[B\r\x1b[B\x1b[B\r");
     assert!(
         !status.success(),
         "fake runtime never completes a VM: {text}"
     );
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains("\x1b[2K"), "ANSI erase-line redraw: {text}");
+    assert!(text.contains("\x1b[5A"), "ANSI cursor-up redraw: {text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
     assert!(
         text.contains("==> approved GitHub repository org/a"),
         "{text}"
@@ -477,7 +520,8 @@ fn interactive_pty_ctrl_c_aborts_writes_nothing_and_restores_terminal() {
         ]);
     let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
         .expect("spawn pty");
-    wait_selector_prompt(&mut pty);
+    let initial = wait_selector_prompt(&mut pty);
+    assert!(initial.contains(PASTE_ENABLE), "{initial}");
     assert_ne!(
         pty.terminal_flags(),
         pty.baseline_flags(),
@@ -487,6 +531,8 @@ fn interactive_pty_ctrl_c_aborts_writes_nothing_and_restores_terminal() {
     let text = pty.wait_for_text("SELECTOR_ABORT_DONE", INTERACTION);
     assert!(!text.contains(BOOT_BANNER), "{text}");
     assert!(!text.contains(CONFIG_MARKER), "{text}");
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
     assert!(!h.github_repos_json().exists());
     assert!(!h.github_repos_lock().exists());
     assert_eq!(
@@ -524,6 +570,9 @@ fn interactive_pty_external_sigterm_restores_terminal_and_writes_nothing() {
         .wait_for_exit(&mut output, INTERACTION)
         .expect("signalled selector exits");
     assert_eq!(status.signal(), Some(libc::SIGTERM), "status {status:?}");
+    let direct_text = format!("{}{}", pty.transcript(), String::from_utf8_lossy(&output));
+    assert!(direct_text.contains(PASTE_DISABLE), "{direct_text}");
+    assert!(!direct_text.contains("[y/N]"), "{direct_text}");
     assert!(!h.github_repos_json().exists());
     assert!(!h.github_repos_lock().exists());
 
@@ -566,6 +615,8 @@ fn interactive_pty_external_sigterm_restores_terminal_and_writes_nothing() {
     let text = pty.wait_for_text("SELECTOR_SIGNAL_DONE", INTERACTION);
     assert!(!text.contains(BOOT_BANNER), "{text}");
     assert!(!text.contains(CONFIG_MARKER), "{text}");
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
     assert!(!h.github_repos_json().exists());
     assert!(!h.github_repos_lock().exists());
     assert_eq!(
@@ -578,6 +629,605 @@ fn interactive_pty_external_sigterm_restores_terminal_and_writes_nothing() {
     let _ = pty
         .wait_for_exit(&mut output, INTERACTION)
         .expect("wrapper exits after the terminal is restored");
+}
+
+/// Minimal terminal screen replay for selector frames: CR, LF, `CSI 2K`,
+/// `CSI n A`, and bracketed-paste mode writes, wrapping at `cols`. Used to
+/// prove the final redraw left one frame with no stale or wrapped rows.
+fn screen_lines(output: &str, cols: usize) -> Vec<String> {
+    let mut rows = vec![vec![' '; cols]; 64];
+    let mut row = 0_usize;
+    let mut col = 0_usize;
+    let chars: Vec<char> = output.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\u{1b}' {
+            assert_eq!(chars.get(i + 1), Some(&'['), "unexpected escape at {i}");
+            let mut j = i + 2;
+            while j < chars.len() && !chars[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let params: String = chars[i + 2..j].iter().collect();
+            match (params.as_str(), chars[j]) {
+                ("2", 'K') => rows[row].fill(' '),
+                ("?2004", 'h') | ("?2004", 'l') => {}
+                (digits, 'A') => {
+                    row = row.saturating_sub(digits.parse().expect("cursor-up count"));
+                }
+                _ => panic!("unexpected CSI {params:?}{}", chars[j]),
+            }
+            i = j + 1;
+            continue;
+        }
+        match c {
+            '\r' => col = 0,
+            '\n' => {
+                row += 1;
+                col = 0;
+                while row >= rows.len() {
+                    rows.push(vec![' '; cols]);
+                }
+            }
+            control if control.is_control() => panic!("unexpected control {control:?}"),
+            printable => {
+                if col >= cols {
+                    col = 0;
+                    row += 1;
+                    while row >= rows.len() {
+                        rows.push(vec![' '; cols]);
+                    }
+                }
+                rows[row][col] = printable;
+                col += 1;
+            }
+        }
+        i += 1;
+    }
+    rows.into_iter()
+        .map(|row| row.into_iter().collect::<String>().trim_end().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+fn block_rows(text: &str) -> Vec<String> {
+    text.split('\n')
+        .filter_map(|line| {
+            let row = line
+                .rsplit("\x1b[2K")
+                .next()
+                .unwrap_or(line)
+                .trim_start_matches('\r')
+                .trim_end_matches('\r');
+            (row.starts_with("> [") || row.starts_with("  [") || row.contains(SELECTOR_DONE))
+                .then_some(row.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn interactive_pty_finish_restores_terminal_for_wrapper() {
+    let h = Harness::new();
+    write_git_remote(&h.project_root, "https://github.com/org/app.git");
+
+    let mut cmd = h.base_command("sh");
+    cmd.env("SELECTOR_CHILD_BIN", env!("CARGO_BIN_EXE_agent-vm"))
+        .env("SELECTOR_CHILD_IMAGE", &h.image)
+        .args([
+            "-c",
+            "\"$SELECTOR_CHILD_BIN\" --image \"$SELECTOR_CHILD_IMAGE\" shell; \
+             echo SELECTOR_FINISH_DONE; read _dummy; echo WRAPPER_READ:[$_dummy]",
+        ]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
+    assert_ne!(
+        pty.terminal_flags(),
+        pty.baseline_flags(),
+        "the selector should hold raw mode while waiting for keys"
+    );
+    // Mark org/app with Space, move to Done and finish with no queued input.
+    pty.write_all(b" \x1b[B");
+    let _ = pty.read_available(Duration::from_millis(120), None);
+    pty.write_all(b"\r");
+    let text = pty.wait_for_text("SELECTOR_FINISH_DONE", INTERACTION);
+    assert_eq!(
+        pty.terminal_flags(),
+        pty.baseline_flags(),
+        "the finish path must restore the terminal attributes while the wrapper lives"
+    );
+    assert!(
+        pty.read_leftover().is_empty(),
+        "the restored terminal must not keep bytes for the shell"
+    );
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    assert_eq!(manifest["repos"][0]["slug"], "org/app");
+    assert_eq!(manifest["repos"][0]["decision"], "approved");
+
+    pty.write_all(b"\n");
+    let mut output = Vec::new();
+    let status = pty
+        .wait_for_exit(&mut output, INTERACTION)
+        .expect("wrapper exits after the restored read");
+    assert!(status.success(), "{status:?}");
+    let mut all = pty.transcript();
+    all.push_str(&String::from_utf8_lossy(&output));
+    assert!(all.contains("WRAPPER_READ:[]"), "{all}");
+    assert!(!all.contains("[y/N]"), "{all}");
+}
+
+#[test]
+fn interactive_pty_unsupported_keys_are_ignored_before_finishing() {
+    let h = Harness::new();
+    write_git_remote(&h.project_root, "https://github.com/org/app.git");
+
+    let mut cmd = h.base_cmd();
+    cmd.args(["--image", &h.image, "shell"]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    let printed = wait_selector_prompt(&mut pty);
+    assert!(printed.contains(SELECTOR_DONE), "{printed}");
+    assert!(printed.contains("\x1b[2K"), "{printed}");
+    // Left, Right, PageUp, modified Down, and keypad Enter are all ignored;
+    // then Space marks org/app, Down selects Done, Enter finishes.
+    let (status, text) = finish_selector(&mut pty, b"\x1b[D\x1b[C\x1b[5~\x1b[1;5B\x1bOM \x1b[B\r");
+    assert!(
+        !status.success(),
+        "fake runtime never completes a VM: {text}"
+    );
+    assert!(
+        text.contains("==> approved GitHub repository org/app"),
+        "{text}"
+    );
+    assert_eq!(repo_scope_line(&text), "==> GitHub repo scope (1): org/app");
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+}
+
+#[test]
+fn interactive_pty_lone_esc_aborts_restores_terminal_and_disables_paste() {
+    let h = Harness::new();
+    write_git_remote(&h.project_root, "https://github.com/org/app.git");
+
+    let mut cmd = h.base_command("sh");
+    cmd.env("SELECTOR_CHILD_BIN", env!("CARGO_BIN_EXE_agent-vm"))
+        .env("SELECTOR_CHILD_IMAGE", &h.image)
+        .args([
+            "-c",
+            "\"$SELECTOR_CHILD_BIN\" --image \"$SELECTOR_CHILD_IMAGE\" shell; \
+             echo SELECTOR_ABORT_DONE; read _dummy; echo WRAPPER_READ:[$_dummy]",
+        ]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
+    // Write Esc alone; only the 100 ms follow-up timeout distinguishes it.
+    pty.write_all(b"\x1b");
+    let text = pty.wait_for_text("SELECTOR_ABORT_DONE", INTERACTION);
+    assert!(!text.contains(BOOT_BANNER), "{text}");
+    assert!(!text.contains(CONFIG_MARKER), "{text}");
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+    assert!(!h.github_repos_json().exists());
+    assert!(!h.github_repos_lock().exists());
+    assert_eq!(
+        pty.terminal_flags(),
+        pty.baseline_flags(),
+        "lone Esc must restore the terminal attributes"
+    );
+    pty.write_all(b"\n");
+    let mut output = Vec::new();
+    let status = pty
+        .wait_for_exit(&mut output, INTERACTION)
+        .expect("wrapper exits after the restored read");
+    assert!(status.success(), "{status:?}");
+    let mut all = pty.transcript();
+    all.push_str(&String::from_utf8_lossy(&output));
+    assert!(all.contains("WRAPPER_READ:[]"), "{all}");
+}
+
+#[test]
+fn interactive_pty_esc_followed_by_key_is_ignored_and_esc_esc_aborts() {
+    // Esc followed quickly by a key is Alt+key: its byte is consumed and the
+    // selector stays open.
+    let h = Harness::new();
+    write_git_remote(&h.project_root, "https://github.com/org/app.git");
+    let mut cmd = h.base_cmd();
+    cmd.args(["--image", &h.image, "shell"]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
+    let (status, text) = finish_selector(&mut pty, b"\x1bx \x1b[B\r");
+    assert!(
+        !status.success(),
+        "fake runtime never completes a VM: {text}"
+    );
+    assert!(
+        text.contains("==> approved GitHub repository org/app"),
+        "{text}"
+    );
+    assert_eq!(repo_scope_line(&text), "==> GitHub repo scope (1): org/app");
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+
+    // Esc Esc aborts instead of being swallowed as an unsupported sequence.
+    let abort = Harness::new();
+    write_git_remote(&abort.project_root, "https://github.com/org/app.git");
+    let mut cmd = abort.base_command("sh");
+    cmd.env("SELECTOR_CHILD_BIN", env!("CARGO_BIN_EXE_agent-vm"))
+        .env("SELECTOR_CHILD_IMAGE", &abort.image)
+        .args([
+            "-c",
+            "\"$SELECTOR_CHILD_BIN\" --image \"$SELECTOR_CHILD_IMAGE\" shell; \
+             echo SELECTOR_ESC_ESC_DONE; read _dummy",
+        ]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
+    pty.write_all(b"\x1b\x1b");
+    let text = pty.wait_for_text("SELECTOR_ESC_ESC_DONE", INTERACTION);
+    assert!(!text.contains(BOOT_BANNER), "{text}");
+    assert!(!text.contains(CONFIG_MARKER), "{text}");
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+    assert!(!abort.github_repos_json().exists());
+    assert!(!abort.github_repos_lock().exists());
+    assert_eq!(
+        pty.terminal_flags(),
+        pty.baseline_flags(),
+        "Esc Esc must restore the terminal attributes"
+    );
+    pty.write_all(b"\n");
+    let mut output = Vec::new();
+    let _ = pty
+        .wait_for_exit(&mut output, INTERACTION)
+        .expect("wrapper exits after the restored read");
+}
+
+#[test]
+fn interactive_pty_bracketed_paste_is_ignored_and_cannot_mark_or_finish() {
+    let h = Harness::new();
+    write_git_remote(&h.project_root, "https://github.com/org/app.git");
+
+    let mut cmd = h.base_cmd();
+    cmd.args(["--image", &h.image, "shell"]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    let printed = wait_selector_prompt(&mut pty);
+    assert!(printed.contains(PASTE_ENABLE), "{printed}");
+    assert!(printed.contains(SELECTOR_DONE), "{printed}");
+
+    // If decoded as keys, this paste would mark all, move to Done and finish.
+    pty.write_all(b"\x1b[200~a\x1b[B\r\x1b[201~");
+    let spurious = pty
+        .read_available(Duration::from_millis(150), None)
+        .expect("drain paste response");
+    assert!(
+        spurious.is_empty(),
+        "pasted bytes must produce no redraw or decision: {}",
+        String::from_utf8_lossy(&spurious)
+    );
+    assert!(
+        !h.github_repos_json().exists(),
+        "pasted bytes must not write the store"
+    );
+    assert!(
+        pty.is_running(),
+        "pasted bytes must not finish the selector"
+    );
+
+    // Real keys after the paste close: navigate to Done unmarked and finish, so
+    // the recorded decision is declined rather than the paste's mark-all.
+    let (_, text) = finish_selector(&mut pty, b"\x1b[B\r");
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    assert_eq!(manifest["repos"][0]["slug"], "org/app");
+    assert_eq!(manifest["repos"][0]["decision"], "declined");
+}
+
+#[test]
+fn interactive_pty_long_submodule_provenance_stays_within_cols_minus_one() {
+    let h = Harness::new();
+    let long_name = format!("infra-{}", "x".repeat(140));
+    std::fs::write(
+        h.project_root.join(".gitmodules"),
+        format!(
+            "[submodule \"{long_name}\"]\n\tpath = infra\n\turl = https://github.com/org/long-infra.git\n"
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = h.base_cmd();
+    cmd.args(["--image", &h.image, "shell"]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    let printed = wait_selector_prompt(&mut pty);
+    assert!(printed.contains("[ ] org/long-infra ("), "{printed}");
+    assert!(printed.contains("..."), "{printed}");
+    assert!(printed.contains(SELECTOR_DONE), "{printed}");
+    assert!(!printed.contains("[y/N]"), "{printed}");
+
+    let (status, text) = finish_selector(&mut pty, b" \x1b[B\r");
+    assert!(
+        !status.success(),
+        "fake runtime never completes a VM: {text}"
+    );
+    assert!(
+        text.contains("==> approved GitHub repository org/long-infra"),
+        "{text}"
+    );
+    assert_eq!(
+        repo_scope_line(&text),
+        "==> GitHub repo scope (1): org/long-infra"
+    );
+    assert!(text.contains("\x1b[2A"), "cursor-up redraw: {text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+    assert!(!text.contains("Current row"), "{text}");
+    let rows = block_rows(&text);
+    assert!(
+        rows.len() >= 4,
+        "initial and final frames plus Done: {rows:?}"
+    );
+    for row in rows {
+        assert!(
+            row.chars().count() <= 79,
+            "block row exceeds cols - 1: {row:?} ({})",
+            row.chars().count()
+        );
+    }
+    let before_summary = text
+        .find("GitHub repository decisions for")
+        .map_or(text.as_str(), |index| &text[..index]);
+    let lines = screen_lines(before_summary, 80);
+    let done_index = lines
+        .iter()
+        .position(|line| line == "> Done — confirm and finish")
+        .expect("Done row visible after redraw");
+    assert!(done_index >= 1, "{lines:?}");
+    let row = &lines[done_index - 1];
+    assert!(
+        row.starts_with("  [x] org/long-infra ("),
+        "final marked row: {row:?}"
+    );
+    assert!(row.ends_with("...)"), "clipped marker: {row:?}");
+    assert!(
+        row.chars().count() <= 79,
+        "row width {}",
+        row.chars().count()
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("org/long-infra"))
+            .count(),
+        1,
+        "one final frame with no stale row: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("[ ] org/long-infra")),
+        "stale unmarked row: {lines:?}"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    assert_eq!(manifest["repos"][0]["slug"], "org/long-infra");
+    assert_eq!(manifest["repos"][0]["decision"], "approved");
+}
+
+#[test]
+fn interactive_pty_delayed_escape_final_byte_leaves_all_rows_unmarked() {
+    let h = Harness::new();
+    write_git_remotes(&h.project_root, &[("a", "org/a"), ("b", "org/b")]);
+
+    let mut cmd = h.base_cmd();
+    cmd.args(["--image", &h.image, "shell"]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    let printed = wait_selector_prompt(&mut pty);
+    assert!(
+        printed.contains("Selector: [x] = approve, [ ] = decline."),
+        "{printed}"
+    );
+    // Send ESC [ now and A after the old 100 ms lone-Esc window. The tail must
+    // not become Char('A')/mark-all; clamp Up keeps the cursor at row 0.
+    pty.write_all(b"\x1b[");
+    std::thread::sleep(Duration::from_millis(250));
+    pty.write_all(b"A\x1b[B\x1b[B");
+    let _ = pty.read_available(Duration::from_millis(120), None);
+    pty.write_all(b"\r");
+    let (status, text) = finish_selector(&mut pty, b"");
+    assert!(
+        !status.success(),
+        "fake runtime never completes a VM: {text}"
+    );
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+    assert!(text.contains("decline (2):"), "{text}");
+    assert!(!text.contains("==> approved GitHub repository"), "{text}");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    for repo in manifest["repos"].as_array().unwrap() {
+        assert_eq!(repo["decision"], "declined", "{manifest}");
+    }
+}
+
+#[test]
+fn interactive_pty_queued_input_blocks_done_enter_and_saves_only_real_keys() {
+    let h = Harness::new();
+    write_git_remote(&h.project_root, "https://github.com/org/app.git");
+
+    let mut cmd = h.base_cmd();
+    cmd.args(["--image", &h.image, "shell"]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
+    // On a terminal that did not bracket this burst, A marks all, ESC[B moves
+    // to Done, and Enter arrives with ESC[201~ still queued. Enter on Done must
+    // be ignored rather than approving every row.
+    pty.write_all(b"A\x1b[B\r\x1b[201~");
+    // Real keys after the burst: clear all marks, then finish on Done.
+    let (status, text) = finish_selector(&mut pty, b"n\r");
+    assert!(
+        !status.success(),
+        "fake runtime never completes a VM: {text}"
+    );
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+    assert!(text.contains("decline (1):"), "{text}");
+    assert!(!text.contains("==> approved GitHub repository"), "{text}");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    assert_eq!(manifest["repos"][0]["slug"], "org/app");
+    assert_eq!(manifest["repos"][0]["decision"], "declined");
+}
+
+#[test]
+fn interactive_pty_done_enter_in_burst_without_trailing_bytes_needs_separate_enter() {
+    let h = Harness::new();
+    write_git_remote(&h.project_root, "https://github.com/org/app.git");
+
+    let mut cmd = h.base_cmd();
+    cmd.args(["--image", &h.image, "shell"]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    wait_selector_prompt(&mut pty);
+    // One write, no trailing bytes: a marks all, Down moves to Done, Enter
+    // arrives with the rest of its burst (or its own bytes) already queued.
+    // The selector must ignore that Enter and stay alive.
+    pty.write_all(b"a\x1b[B\r");
+    let _ = pty
+        .read_available(Duration::from_millis(150), None)
+        .expect("drain burst frames");
+    assert!(
+        !h.github_repos_json().exists(),
+        "a burst-ended Enter must not write the store"
+    );
+    assert!(
+        pty.is_running(),
+        "a burst-ended Enter must not finish the selector"
+    );
+
+    // A separate Enter sent after the selector is waiting finishes with the
+    // marks from the burst (a marked all).
+    let (status, text) = finish_selector(&mut pty, b"\r");
+    assert!(
+        !status.success(),
+        "fake runtime never completes a VM: {text}"
+    );
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
+    assert!(
+        text.contains("==> approved GitHub repository org/app"),
+        "{text}"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.github_repos_json()).unwrap()).unwrap();
+    assert_eq!(manifest["repos"][0]["slug"], "org/app");
+    assert_eq!(manifest["repos"][0]["decision"], "approved");
+}
+
+#[test]
+fn interactive_pty_resize_refuses_any_width_change_without_redraw_or_store() {
+    for cols in [40_u16, 20_u16] {
+        let h = Harness::new();
+        write_git_remote(&h.project_root, "https://github.com/org/app.git");
+        let mut cmd = h.base_cmd();
+        cmd.args(["--image", &h.image, "shell"]);
+        let mut pty =
+            Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+                .expect("spawn pty");
+        let initial = wait_selector_prompt(&mut pty);
+        let initial_len = initial.len();
+        pty.resize(Geometry { rows: 24, cols }).expect("resize pty");
+        let (status, text) = finish_selector(&mut pty, b" \x1b[B\r");
+        assert!(
+            !status.success(),
+            "width change to {cols} must refuse: {text}"
+        );
+        assert!(
+            text.contains(&format!("terminal width changed from 80 to {cols}")),
+            "{text}"
+        );
+        assert!(
+            text.contains("agent-vm config repos approve --expect org/app"),
+            "{text}"
+        );
+        assert!(
+            text.contains("agent-vm config repos decline --expect org/app"),
+            "{text}"
+        );
+        assert!(text.contains("--no-git"), "{text}");
+        assert!(!text.contains("GitHub repository decisions for"), "{text}");
+        assert!(text.contains(PASTE_DISABLE), "{text}");
+        assert!(!h.github_repos_json().exists());
+        assert!(!h.github_repos_lock().exists());
+
+        let after_resize = text.get(initial_len..).unwrap_or("");
+        assert!(
+            !after_resize.contains("\x1b[2K"),
+            "width change must not erase or redraw: {after_resize:?}"
+        );
+        // Reflow the initial frame at the new width, as a reflowing terminal
+        // does on shrink: one cursor row and one row for the slug, with no
+        // second frame from a redraw.
+        let reflowed = screen_lines(&initial, usize::from(cols));
+        assert_eq!(
+            reflowed.iter().filter(|line| line.contains('>')).count(),
+            1,
+            "{reflowed:?}"
+        );
+        assert_eq!(
+            reflowed
+                .iter()
+                .filter(|line| line.contains("org/app"))
+                .count(),
+            1,
+            "{reflowed:?}"
+        );
+        let screen = screen_lines(&format!("{initial}{after_resize}"), usize::from(cols));
+        assert_eq!(
+            screen.iter().filter(|line| line.contains('>')).count(),
+            1,
+            "{screen:?}"
+        );
+    }
+}
+
+#[test]
+fn interactive_pty_interim_height_check_refuses_without_raw_mode_or_store() {
+    let h = Harness::new();
+    let remotes: Vec<(String, String)> = (0..23)
+        .map(|index| (format!("r{index}"), format!("org/r{index}")))
+        .collect();
+    let remote_refs: Vec<(&str, &str)> = remotes
+        .iter()
+        .map(|(name, slug)| (name.as_str(), slug.as_str()))
+        .collect();
+    write_git_remotes(&h.project_root, &remote_refs);
+
+    let mut cmd = h.base_cmd();
+    cmd.args(["--image", &h.image, "shell"]);
+    let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
+        .expect("spawn pty");
+    let mut output = Vec::new();
+    let status = pty
+        .wait_for_exit(&mut output, INTERACTION)
+        .expect("height refusal exits");
+    assert!(!status.success(), "height refusal must fail closed");
+    let text = String::from_utf8_lossy(&output);
+    assert!(text.contains("terminal height 24 is too short"), "{text}");
+    assert!(text.contains("needs at least 25 rows"), "{text}");
+    assert!(text.contains("config repos approve --expect"), "{text}");
+    assert!(text.contains("config repos decline --expect"), "{text}");
+    assert!(text.contains("--no-git"), "{text}");
+    assert!(!text.contains("Selector:"), "{text}");
+    assert!(!text.contains("\x1b[2K"), "{text}");
+    assert!(!text.contains(PASTE_ENABLE), "{text}");
+    assert!(!h.github_repos_json().exists());
+    assert!(!h.github_repos_lock().exists());
 }
 
 #[test]
@@ -593,9 +1243,11 @@ fn config_repos_approve_without_expect_uses_selector_for_mixed_decisions() {
     let mut pty = Pty::spawn_controlling(&mut cmd, SELECTOR_PROMPT.as_bytes(), selector_stdio())
         .expect("spawn pty");
     wait_selector_prompt(&mut pty);
-    pty.write_all(b"\r\x1b[B\r");
-    let (status, text) = finish_summary(&mut pty, b"y\n");
+    // Tab marks a; b stays unmarked; Space marks c; Done + Enter finishes.
+    let (status, text) = finish_selector(&mut pty, b"\t\x1b[B\x1b[B \x1b[B\r");
     assert!(status.success(), "{text}");
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(text.contains(PASTE_DISABLE), "{text}");
     assert!(
         text.contains("==> approved GitHub repository org/a"),
         "{text}"
@@ -998,15 +1650,16 @@ fn interactive_launch_prompts_undecided_only_and_keeps_declined_out_of_scope() {
         "{printed}"
     );
     assert!(printed.contains("new (undecided, 1):"), "{printed}");
-    assert!(printed.contains("+ org/undecided"), "{printed}");
+    assert!(printed.contains("[ ] org/undecided"), "{printed}");
     assert!(!printed.contains("org/declined"), "{printed}");
 
-    pty.write_all(b"\r");
-    let (status, rest_str) = finish_summary(&mut pty, b"y\n");
+    let (status, rest_str) = finish_selector(&mut pty, b" \x1b[B\r");
     assert!(
         !status.success(),
         "fake runtime never completes a VM: {rest_str}"
     );
+    assert!(!rest_str.contains("[y/N]"), "{rest_str}");
+    assert!(rest_str.contains(PASTE_DISABLE), "{rest_str}");
     assert!(
         rest_str.contains("==> approved GitHub repository org/undecided"),
         "{rest_str}"
@@ -1059,8 +1712,8 @@ fn interactive_prompt_reconciles_decisions_changed_while_prompting() {
         "{}",
         stderr_of(&declined_during_prompt)
     );
-    pty.write_all(b"\r");
-    let (_, output) = finish_summary(&mut pty, b"y\n");
+    let (_, output) = finish_selector(&mut pty, b" \x1b[B\r");
+    assert!(!output.contains("[y/N]"), "{output}");
     assert!(
         output.contains("==> approved GitHub repository org/undecided"),
         "{output}"
@@ -1089,8 +1742,8 @@ fn interactive_prompt_reconciles_decisions_changed_while_prompting() {
         "{}",
         stderr_of(&revoked_during_prompt)
     );
-    pty.write_all(b"\r");
-    let (_, output) = finish_summary(&mut pty, b"y\n");
+    let (_, output) = finish_selector(&mut pty, b" \x1b[B\r");
+    assert!(!output.contains("[y/N]"), "{output}");
     assert!(
         output.contains("GitHub repository decisions changed while prompting"),
         "{output}"

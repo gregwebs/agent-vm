@@ -71,6 +71,10 @@ share the pinned Rust toolchain in `rust-toolchain.toml`.
   budget), `resources` (launch sizing, memory/CPU hysteresis, rebase, recovery
   seed), and `access_prompt` / `direct_pty` (prompt line/answer guard,
   hold/queue limits, VT parser, PTY ledger).
+- **Terminal prompts and key decoding:** `terminal_keys` (bounded
+  escape/CSI/SS3/paste decoder: exact arrows, abort-byte precedence, sequence
+  bound, paste suppression) and `github_repos::prompt` (selector cursor/mark
+  step and provenance width-fit decision).
 
 ### The trusted boundary
 
