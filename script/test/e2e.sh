@@ -776,7 +776,7 @@ CUSTOM_SCRIPT="agent-vm-e2e-258-$RUN_ID:script-provided"
 CUSTOM_USER_HOME="agent-vm-e2e-258-$RUN_ID:user-home-set"
 CUSTOM_NONSTANDARD="agent-vm-e2e-258-$RUN_ID:nonstandard-path"
 CUSTOM_STAMP="agent-vm-e2e-258-$RUN_ID:stamp-present"
-# #399: the direct-stdin `hook-read` row's image (a seed hook that reports EOF).
+# #399: the direct-stdin `seed-read` row's image (a seed hook that reports EOF).
 CUSTOM_STDIN_SEED="agent-vm-e2e-258-$RUN_ID:stdin-seed-399"
 # #505: an image whose OCI labels declare network requests. Keep these literals in
 # sync with the `network-requests-labeled` target in the fixture Dockerfile.
@@ -2982,7 +2982,6 @@ terminal_driver() {
 # overwrite another's.
 terminal_case() {
   local row="$1" proj="$2" case="$3" form="$4" evidence="$5"
-  shift 5
   local case_dir="$evidence/$row/$case-$form"
   if ! mkdir "$evidence/$row" 2>/dev/null; then
     [ -d "$evidence/$row" ] || { echo "    FAIL: could not create $evidence/$row"; return 1; }
@@ -3004,7 +3003,7 @@ terminal_case() {
     --case "$case" \
     --form "$form" \
     --evidence "$case_dir" \
-    --home "$CUSTOM_HOME" "$@"; then
+    --home "$CUSTOM_HOME"; then
     echo "    FAIL: $row/$case/$form: the driver reported a failure (evidence: $case_dir)"
     return 1
   fi
@@ -3013,28 +3012,6 @@ terminal_case() {
     return 1
   fi
   return 0
-}
-
-# A project hook that prepends a *directory containing a space* to PATH and
-# exports a marker. The bare-name executable in that directory can only be found
-# through the hook's exported PATH, so an identity case that passes here really
-# observed the post-hook effective PATH rather than the image's default one.
-terminal_hook_project() {
-  local proj="$1"
-  local bindir="$proj/bin dir"
-  mkdir -p "$bindir" || return 1
-  cat >"$bindir/hook-only-400" <<'PROG' || return 1
-#!/bin/sh
-printf 'hook-only-400 ran\n'
-PROG
-  chmod 0755 "$bindir/hook-only-400" || return 1
-  cat >"$proj/.agent-vm.runtime.sh" <<'HOOK' || return 1
-TERMINAL_HOOK=hook-exported-400
-export TERMINAL_HOOK
-PATH="$PWD/bin dir:$PATH"
-export PATH
-HOOK
-  printf '%s' "$bindir"
 }
 
 # Teardown proof for one direct-terminal row, written as a receipt before the
@@ -3073,23 +3050,16 @@ terminal_teardown_receipt() {
 # row's fixed case list in both command forms, keep the evidence, prove the row
 # left nothing behind, and clean up.
 direct_terminal_row() {
-  local row="$1" proj evidence result=0 case form hook_path="" extra=()
+  local row="$1" proj evidence result=0 case form
   local ran=0
   shift
-  # `--hook` marks the identity row: it installs the PATH/hook fixture and hands
-  # the driver the facts it must observe in the guest.
-  if [ "${1:-}" = "--hook" ]; then
-    shift
-  fi
   proj="$(custom_project "$row")" || return 1
   cp "$REPO_ROOT/script/test/fixtures/direct-terminal/guest-probe.sh" "$proj/guest-probe.sh" || return 1
-  hook_path="$(terminal_hook_project "$proj")" || return 1
-  extra=(--expect-hook hook-exported-400 --expect-hook-path "$hook_path")
   evidence="$(terminal_evidence_root)" || return 1
   for case in "$@"; do
     ran=$((ran + 1))
     for form in run separator; do
-      terminal_case "$row" "$proj" "$case" "$form" "$evidence" "${extra[@]}" || result=1
+      terminal_case "$row" "$proj" "$case" "$form" "$evidence" || result=1
     done
   done
   # A row that names nothing would otherwise pass with no evidence at all.
@@ -5445,8 +5415,7 @@ custom_image_user_home_set() {
 
 # 4. a missing selected program: the configured command is requested through the
 # real CLI tool-selection path, so the contract guard (not bash's own message)
-# must fire with the image's command name and exit 127. A shell function or
-# alias with the same name is not an executable and must not satisfy it.
+# must fire with the image's command name and exit 127.
 custom_image_missing_program() {
   local name="custom-missing" proj out
   proj="$(custom_project "$name")" || return 1
@@ -5459,21 +5428,6 @@ custom_image_missing_program() {
   assert_match "points at the image contract" "boot-image-contract" "$out" || return 1
   assert_no_match "no Docker/build/pull fallback" "docker|buildx|pulling|Installing" "$out" || return 1
   assert_single_boot_ref "missing program boots only the selected image" "$CUSTOM_MARKER" "$out" || return 1
-  assert_no_host_calls || return 1
-
-  local hookname="custom-missing-hook" hookproj
-  hookproj="$(custom_project "$hookname")" || return 1
-  cat >"$hookproj/.agent-vm.runtime.sh" <<'HOOK' || return 1
-not-installed-258() { printf 'function-body\n'; }
-alias not-installed-258='printf alias-body\n'
-HOOK
-  capture_custom_launch "$hookname" "$hookproj" --no-git --image "$CUSTOM_MARKER" missing-258 || return 1
-  assert_eq "function/alias exit status" "127" "$CAPTURE_STATUS" || return 1
-  out="$(launch_output "$hookname")"
-  assert_match "function/alias still gets the contract diagnostic" "not-installed-258" "$out" || return 1
-  assert_match "function/alias still explains no install" "does not install software" "$out" || return 1
-  assert_no_match "function/alias body never ran" "function-body|alias-body" "$out" || return 1
-  assert_single_boot_ref "missing program hook boots only the selected image" "$CUSTOM_MARKER" "$out" || return 1
   assert_no_host_calls || return 1
 }
 
@@ -5663,82 +5617,27 @@ custom_image_supplied_seeds() {
   done
 }
 
-# 8. the project runtime hook may export a PATH for a hook-only tool, and only
-# the hook can make it resolvable; a configured pathname with spaces survives
-# quoting.
-custom_image_hook_path() {
-  local name="custom-hook" proj out
+# 8. a configured pathname with spaces and quoted argv survives the guard and
+# the final exec.
+custom_image_pathname_with_spaces() {
+  local name="custom-pathname-258" proj out
   proj="$(custom_project "$name")" || return 1
-  mkdir -p "$proj/bin" || return 1
-  cat >"$proj/bin/hook-only-258" <<'PROG' || return 1
-#!/bin/sh
-printf 'hook-tool-ok uid=%s gid=%s argv=%s env=%s\n' "$(id -u)" "$(id -g)" "$*" "${HOOK_ENV_258:-unset}"
-PROG
-  chmod +x "$proj/bin/hook-only-258" || return 1
-  write_host_project_config "$proj" "$CUSTOM_HOME" >/dev/null <<'EOF' || return 1
-
-[[tools]]
-name = "hello-258"
-command = "hello-258"
-
-[[tools]]
-name = "hook-only-258"
-command = "hook-only-258"
-EOF
-  cat >"$proj/.agent-vm.runtime.sh" <<'HOOK' || return 1
-export PATH="$PWD/bin:$PATH"
-export HOOK_ENV_258=hook-exported-258
-HOOK
-
-  capture_custom_launch "$name" "$proj" --no-git --image "$CUSTOM_MARKER" hook-only-258 alpha "beta gamma" || return 1
-  require_launch_ok "$name" || return 1
-  assert_no_host_calls || return 1
-  out="$(launch_output "$name")"
-  assert_match "the hook-exported tool executed as the guest user" \
-    "hook-tool-ok uid=$(id -u) gid=$(id -g) " "$out" || return 1
-  assert_match "forwarded argv including a spaced argument" "argv=alpha beta gamma " "$out" || return 1
-  assert_match "hook-exported env reached the program" "env=hook-exported-258" "$out" || return 1
-
-  # Without the PATH export the same declaration is a missing external program:
-  # 127 and the contract diagnostic, never a shell resolution.
-  local nopath="custom-hook-nopath" noproj
-  noproj="$(custom_project "$nopath")" || return 1
-  write_host_project_config "$noproj" "$CUSTOM_HOME" >/dev/null <<'EOF' || return 1
-
-[[tools]]
-name = "hook-only-258"
-command = "hook-only-258"
-EOF
-  cat >"$noproj/.agent-vm.runtime.sh" <<'HOOK' || return 1
-export HOOK_ENV_258=hook-exported-258
-HOOK
-  capture_custom_launch "$nopath" "$noproj" --no-git --image "$CUSTOM_MARKER" hook-only-258 || return 1
-  assert_eq "without PATH export the tool is missing" "127" "$CAPTURE_STATUS" || return 1
-  out="$(launch_output "$nopath")"
-  assert_match "no-PATH: names the configured command" "hook-only-258" "$out" || return 1
-  assert_match "no-PATH: contract diagnostic" "does not install software" "$out" || return 1
-  assert_no_host_calls || return 1
-
-  # A configured pathname containing spaces and quoted argv survives the guard
-  # and the final exec.
-  local pathname="custom-hook-pathname" pproj
-  pproj="$(custom_project "$pathname")" || return 1
-  mkdir -p "$pproj/hook dir" || return 1
-  cat >"$pproj/hook dir/tool name" <<'PROG' || return 1
+  mkdir -p "$proj/tool dir" || return 1
+  cat >"$proj/tool dir/tool name" <<'PROG' || return 1
 #!/bin/sh
 printf 'pathname-tool-ok argv1=[%s] argv2=[%s]\n' "$1" "$2"
 PROG
-  chmod +x "$pproj/hook dir/tool name" || return 1
-  write_host_project_config "$pproj" "$CUSTOM_HOME" >/dev/null <<'EOF' || return 1
+  chmod +x "$proj/tool dir/tool name" || return 1
+  write_host_project_config "$proj" "$CUSTOM_HOME" >/dev/null <<'EOF' || return 1
 
 [[tools]]
 name = "pathname-258"
-command = "./hook dir/tool name"
+command = "./tool dir/tool name"
 EOF
-  capture_custom_launch "$pathname" "$pproj" --no-git --image "$CUSTOM_MARKER" pathname-258 "one two" three || return 1
-  require_launch_ok "$pathname" || return 1
+  capture_custom_launch "$name" "$proj" --no-git --image "$CUSTOM_MARKER" pathname-258 "one two" three || return 1
+  require_launch_ok "$name" || return 1
   assert_no_host_calls || return 1
-  out="$(launch_output "$pathname")"
+  out="$(launch_output "$name")"
   assert_match "pathname tool executed" "pathname-tool-ok" "$out" || return 1
   assert_match "pathname argv preserved" "argv1=\[one two\] argv2=\[three\]" "$out" || return 1
 }
@@ -8490,79 +8389,7 @@ custom_image_direct_statuses() {
   return "$result"
 }
 
-# 4. The project runtime hook is retained for direct launches: its exports
-# affect the effective PATH and executable lookup, and its status passes
-# through with the command never executed.
-custom_image_direct_hook() {
-  local form name proj out result=0
-  for form in run separator; do
-    local route=run
-    [ "$form" = separator ] && route=--
-    name="custom-direct-hook-$form"
-    proj="$(custom_project "$name")" ||
-      { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
-    mkdir -p "$proj/bin" ||
-      { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
-    cat >"$proj/bin/hooked-398" <<'HOOKED' ||
-      { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
-#!/bin/sh
-printf 'hooked-path=%s\n' "$1"
-printf 'hooked-env=%s\n' "${DIRECT_HOOK_ENV:-unset}"
-printf 'hooked=ok\n'
-HOOKED
-    chmod 0755 "$proj/bin/hooked-398" ||
-      { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
-    cat >"$proj/.agent-vm.runtime.sh" <<'HOOK' ||
-      { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
-DIRECT_HOOK_ENV=hooked
-export DIRECT_HOOK_ENV
-PATH="$PWD/bin:$PATH"
-export PATH
-HOOK
-    if ! capture_custom_direct "$name" "$proj" --no-git --image "$CUSTOM_MARKER" \
-      "$route" hooked-398 hook-arg; then
-      result=1
-    else
-      out="$(direct_stdout "$name")" || result=1
-      assert_eq "$name: hook-exported program status" "0" "$CAPTURE_STATUS" || result=1
-      assert_eq "$name: hook argv" "hooked-path=hook-arg" "$(grep '^hooked-path=' <<<"$out")" || result=1
-      assert_eq "$name: hook-exported env" "hooked-env=hooked" "$(grep '^hooked-env=' <<<"$out")" || result=1
-      assert_eq "$name: hook completion sentinel" "hooked=ok" "$(grep '^hooked=ok$' <<<"$out")" || result=1
-      # No launcher notice leaks into guest stdout.
-      assert_no_match "$name: no launcher notices on stdout" "^==>" "$out" || result=1
-    fi
-    rm -f "$proj/.agent-vm.runtime.sh" || result=1
-    direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" "$result" || result=1
-  done
-
-  # A failing hook passes its status through and the command never runs.
-  local body slug
-  for body in 'return 9' 'exit 9'; do
-    slug="$(printf '%s' "$body" | tr -c 'a-zA-Z0-9' '-')"
-    name="custom-direct-hook-fail-$slug"
-    proj="$(custom_project "$name")" ||
-      { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
-    printf '%s\n' "$body" >"$proj/.agent-vm.runtime.sh" ||
-      { direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" 1; return 1; }
-    if ! capture_custom_direct "$name" "$proj" --no-git --image "$CUSTOM_MARKER" \
-      run direct-probe-398 identity; then
-      result=1
-    else
-      assert_eq "$name: hook status passes through" "9" "$CAPTURE_STATUS" || result=1
-      assert_no_match "$name: the command never ran" "direct-probe-398=ok" \
-        "$(direct_stdout "$name")" || result=1
-      if [ "$body" = 'return 9' ]; then
-        assert_match "$name: failed-hook diagnostic" "failed \(exit 9\)" \
-          "$(launch_output "$name")" || result=1
-      fi
-    fi
-    rm -f "$proj/.agent-vm.runtime.sh" || result=1
-    direct_cleanup "$name" "$proj" "$CUSTOM_MARKER" "$result" || result=1
-  done
-  return "$result"
-}
-
-# 5. A host executable that shares the program's name is never executed: the
+# 4. A host executable that shares the program's name is never executed: the
 # direct route reaches the guest lookup. The decoy is calibrated first on the
 # exact child PATH, then reset, so "unchanged" is not vacuous.
 custom_image_direct_host_decoy() {
@@ -8611,7 +8438,7 @@ DECOY
   return "$result"
 }
 
-# 6. The nonstandard-PATH fixture, launched directly in both spellings: the
+# 5. The nonstandard-PATH fixture, launched directly in both spellings: the
 # probe and Bash resolve only under /opt/e2e-258/bin, with no fallback copy.
 custom_image_direct_nonstandard() {
   local form name proj out result=0
@@ -8642,7 +8469,7 @@ custom_image_direct_nonstandard() {
   return "$result"
 }
 
-# 7. Native zero provider provisioning. The project's catalog declares a hostile
+# 6. Native zero provider provisioning. The project's catalog declares a hostile
 # definition that *shares the direct program's name* (its own command, default
 # args, env, provider credential, transitive tool, network request and persist
 # declaration) plus a hostile configured `shell`, and a *usable* synthetic
@@ -9032,22 +8859,16 @@ custom_image_direct_stdin_binary() {
   return "$result"
 }
 
-# `hook-read`: a real image seed hook and a project hook that each read before
-# the program runs; both must see EOF, and the hook's export must survive.
-custom_image_direct_stdin_hook_read() {
-  local name=direct-stdin-hook-read form capture proj result=0 input fifo out status
+# `seed-read`: a real image seed hook reads before the program runs; it must
+# see EOF and the program must get every byte.
+custom_image_direct_stdin_seed_read() {
+  local name=direct-stdin-seed-read form capture proj result=0 input fifo out status
   proj="$(stdin_row_project "$name" "$CUSTOM_STDIN_SEED")" || return 1
-  cat >"$proj/.agent-vm.runtime.sh" <<'HOOK' || return 1
-if IFS= read -r _line; then echo "hook-read=GOT" >&2; else echo "hook-read=EOF" >&2; fi
-V=hook-value
-export V
-HOOK
   for form in run dash; do
     capture="$name-$form"
     stdin_fifo_closed "$capture" "hello-stdin" || { result=1; continue; }
     fifo="$STDIN_FIFO"
-    if stdin_capture "$capture" "$proj" "$fifo" "$form" bash -c \
-      'cat; printf "v=%s\n" "$V" >&2'; then
+    if stdin_capture "$capture" "$proj" "$fifo" "$form" cat; then
       stdin_writer_stop
       status="$CAPTURE_STATUS"
       assert_eq "$capture: guest exit status" "0" "$status" || result=1
@@ -9057,15 +8878,12 @@ HOOK
       assert_match "$capture: the image seed hook saw EOF" '^seed-read=EOF$' "$out" || result=1
       assert_no_match "$capture: the seed hook did not consume the input" \
         '^seed-read=GOT$' "$out" || result=1
-      assert_match "$capture: the project hook saw EOF" '^hook-read=EOF$' "$out" || result=1
-      assert_match "$capture: the hook's export reached the program" '^v=hook-value$' "$out" || result=1
-      stdin_form_evidence "$form" "$status" "stdout==input; seed-read=EOF; hook-read=EOF; export-hook-value" || result=1
+      stdin_form_evidence "$form" "$status" "stdout==input; seed-read=EOF" || result=1
     else
       stdin_writer_stop
       result=1
     fi
   done
-  rm -f "$proj/.agent-vm.runtime.sh" || result=1
   direct_cleanup "$name" "$proj" "$CUSTOM_STDIN_SEED" "$result" || result=1
   return "$result"
 }
@@ -9570,7 +9388,7 @@ custom_image_direct_terminal_resize() {
   direct_terminal_row "direct-terminal-resize" resize
 }
 
-# Identity, cwd, PATH, uid:gid and the project hook under a PTY.
+# Identity, cwd, PATH, and uid:gid under a PTY.
 custom_image_direct_terminal_identity() {
   direct_terminal_row "direct-terminal-identity" identity-auto
 }
@@ -9681,12 +9499,11 @@ run_check "custom-image-network-requests-labeled" custom_image_network_requests_
 run_check "custom-image-direct-both-forms" custom_image_direct_both_forms
 run_check "custom-image-direct-argv" custom_image_direct_argv
 run_check "custom-image-direct-statuses" custom_image_direct_statuses
-run_check "custom-image-direct-hook" custom_image_direct_hook
 run_check "custom-image-direct-stdin-small" custom_image_direct_stdin_small
 run_check "custom-image-direct-stdin-empty" custom_image_direct_stdin_empty
 run_check "custom-image-direct-stdin-binary" custom_image_direct_stdin_binary
 run_check "custom-image-direct-stdin-large" custom_image_direct_stdin_large
-run_check "custom-image-direct-stdin-hook-read" custom_image_direct_stdin_hook_read
+run_check "custom-image-direct-stdin-seed-read" custom_image_direct_stdin_seed_read
 run_check "custom-image-direct-stdin-early-close" custom_image_direct_stdin_early_close
 run_check "custom-image-direct-stdin-live-handshake" custom_image_direct_stdin_live_handshake
 run_check "custom-image-direct-stdin-concurrent-streams" custom_image_direct_stdin_concurrent_streams
@@ -9721,7 +9538,7 @@ run_check "custom-image-missing-program" custom_image_missing_program
 run_check "custom-image-without-bash" custom_image_without_bash
 run_check "custom-image-integrations" custom_image_integrations
 run_check "custom-image-supplied-seeds" custom_image_supplied_seeds
-run_check "custom-image-hook-path" custom_image_hook_path
+run_check "custom-image-pathname-with-spaces" custom_image_pathname_with_spaces
 run_check "custom-image-credential-injection" custom_image_credential_injection
 run_check "custom-image-nonstandard-imported" custom_image_nonstandard_imported
 run_check "custom-image-nonstandard-cold-warm" custom_image_nonstandard_cold_warm

@@ -218,7 +218,7 @@ stdin; `-T`/`--no-tty` forces streaming, even from a terminal. Both must come
 before `run` or the top-level `--`. Under a PTY the guest's output is one merged
 terminal stream and resizes are forwarded; direct commands have no detach mode, so
 `Ctrl-]` is guest input. Streamed or redirected stdin is forwarded byte-for-byte
-and host EOF closes it; setup and the project hook see EOF. Signal forwarding is
+and host EOF closes it; guest setup sees EOF. Signal forwarding is
 not implemented yet; see USAGE.md (issue #401).";
 
 /// Fixed text for a scrubbed parse error on a known-direct route: no supplied
@@ -1205,7 +1205,6 @@ mod tests {
     use crate::test_fixtures::write_executable;
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::time::Duration;
 
     /// The tools of the printed starter, for the argv tests below. Parsed via the
     /// same validated path as user input, from `agent-vm tools print`'s own
@@ -1745,9 +1744,15 @@ mod tests {
     }
 
     /// One execution of the composed production direct tail: which shell, which
-    /// program and argv, the prefix script that stands in for the hook, and the
-    /// `PATH` it runs under. Named fields, because every one of them is a string
-    /// that must not be swapped with its neighbour.
+    /// program and argv, the prefix script, and the `PATH` it runs under. Named
+    /// fields, because every one of them is a string that must not be swapped
+    /// with its neighbour.
+    ///
+    /// The prefix is arbitrary in-shell code before the guard. No shipped setup
+    /// produces it: shipped setup is the strip plus seed hooks running as child
+    /// processes, which cannot change PATH, functions, aliases, traps or `set
+    /// +h` in the bootstrap shell. The guard's clears are defense in depth
+    /// (ADR-0092).
     struct DirectTail<'a> {
         bash: &'a str,
         program: &'a str,
@@ -1758,8 +1763,8 @@ mod tests {
     }
 
     /// Execute precisely the composed production line, never the host-mutating
-    /// prelude: `render_with_setup` with `true` in place of the `/etc/resolv.conf`
-    /// strip and the caller's prefix in place of the hook body.
+    /// prelude: `render_with_setup` with `true` and the caller's prefix in place
+    /// of the setup text (which would rewrite `/etc/resolv.conf`).
     ///
     /// Both input shapes run, because #398's guard is shared by the legacy tail
     /// and the #399 reserved group: the caller names the primary shape and the
@@ -1778,9 +1783,6 @@ mod tests {
         let run = |mode: ExecutionMode| {
             let line = AgentShellLine {
                 mode,
-                // A path the host cannot have: the hook is never sourced here,
-                // and the caller's `before` stands in for it.
-                project_guest_path: "/nonexistent-agent-vm-test-project",
                 image: "unused",
                 command: program,
                 args,
@@ -2074,8 +2076,8 @@ mod tests {
                         let file = later_bin.join("probe");
                         write_executable(&file, &format!("#!/bin/sh\nprintf {body}\n"));
                     }
-                    // Hook shape: run a PATH program (hashing it), then remove or
-                    // directory-replace it with no further PATH assignment.
+                    // Prefix shape: run a PATH program (hashing it), then remove
+                    // or directory-replace it with no further PATH assignment.
                     let earlier_probe = guest_script_word(earlier_probe.to_str().unwrap());
                     let mutation = if replaced_by_directory {
                         format!("rm {earlier_probe}\nmkdir {earlier_probe}")
@@ -2163,7 +2165,6 @@ mod tests {
     fn direct_guard_clears_the_hash_before_the_lookup_and_after_the_checks() {
         let guard = AgentShellLine {
             mode: ExecutionMode::DirectPty,
-            project_guest_path: "/work",
             image: "unused",
             command: "probe --help",
             args: &[],
@@ -2202,10 +2203,10 @@ mod tests {
         );
     }
 
-    /// #602: direct path of the `DEBUG` trap control. A hook-installed trap
-    /// fires between the guard's own commands and can `hash -p` the looked-up
-    /// name after the lookup; the clear after the checks discards that entry so
-    /// `exec` runs the program the checks verified.
+    /// #602: direct path of the `DEBUG` trap control. An in-shell prefix can
+    /// install a trap that fires between the guard's own commands and `hash -p`s
+    /// the looked-up name after the lookup; the clear after the checks discards
+    /// that entry so `exec` runs the program the checks verified.
     #[test]
     fn direct_guard_clears_a_hash_a_hook_debug_trap_repopulates() {
         const CHECKED: &str = "#!/bin/sh\nprintf 'CHECKED\\n'\nexit 23\n";
@@ -2219,7 +2220,7 @@ mod tests {
             write_executable(&wrong, WRONG);
             // The trap fires on the guard's own check command: the lookup has
             // already resolved `checked-602` and the checks have not run yet.
-            // `hash -p` is the hook's way in — it names a pathname the guard
+            // `hash -p` is the trap's way in — it names a pathname the guard
             // never looked up.
             let prefix = format!(
                 "__avm_hook_trap() {{\n\
@@ -2245,108 +2246,45 @@ mod tests {
         }
     }
 
-    /// The guard sits between the project hook and the `exec`, and a failing
-    /// hook aborts the launch with its own status instead of falling through to
-    /// the program.
-    ///
-    /// Every script here is the **whole** rendered bootstrap run through
-    /// `bash -n` first. The reserved shape cut at `_hook=` keeps the group's
-    /// stray `}`, and the failing hook exits before bash ever reaches it, so the
-    /// sliced form could pass while the launcher's real line was unparseable
-    /// (#399 review). The successful hook below keeps the same run from reading a
-    /// syntax error as an expected failure.
+    /// The guard sits after all setup and immediately before `exec` in both direct
+    /// shapes, and the **whole** rendered bootstrap parses on every host bash: the
+    /// reserved shape's brace group only parses as a whole (#399 review).
     #[test]
-    fn direct_guard_follows_hook_and_hook_failure_prevents_exec() {
-        let rendered = AgentShellLine {
-            mode: ExecutionMode::DirectPty,
-            project_guest_path: "/work",
-            image: "unused",
-            command: "printf",
-            args: &[],
-        }
-        .render();
-        let line = rendered.as_str();
-        assert!(
-            line.find(STRIP_IPV6_NAMESERVERS).unwrap() < line.find(RUN_IMAGE_SEED_HOOKS).unwrap()
-        );
-        assert!(line.find("[ -t 0 ] || exec < /dev/null").unwrap() < line.find("_hook=").unwrap());
-        assert!(line.find(". \"$_hook\"").unwrap() < line.find("_avm_command=").unwrap());
-        assert!(line.find("_avm_command=").unwrap() < line.find("; exec --").unwrap());
-
-        let bootstrap = Bootstrap::new();
-        let sentinel = bootstrap.path().join("program-ran");
-        let program = bootstrap.write_executable(
-            "sentinel",
-            &format!(
-                "#!/bin/sh\ntouch '{}'\nprintf 'hook-v=%s\\n' \"$HOOK_V\"\ncat\n",
-                sentinel.display()
-            ),
-        );
-        let program = program.to_str().unwrap();
-        for bash in host_bashes() {
-            for mode in [ExecutionMode::DirectStream, ExecutionMode::DirectPty] {
-                let whole = bootstrap_line(&bootstrap, mode, program, &[]);
-                let sliced = &whole[whole.find("_hook=").expect("the hook in the line")..];
-                // Only the reserved shape has a group to lose; the legacy tail
-                // is a plain sequence. This is the exact slice the pre-G3 test
-                // ran, and its stray `}` never executed.
-                if mode.reserves_stdin() {
-                    assert!(
-                        bash_syntax_error(bash, sliced).is_some(),
-                        "{bash} {mode:?}: the brace-less slice from the pre-G3 test parses, \
-                         so the syntax check below proves nothing"
-                    );
-                } else {
-                    assert_bash_syntax(bash, sliced);
-                }
-
-                for body in ["return 9", "exit 9"] {
-                    bootstrap.project_hook(body);
-                    let script = bootstrap_line(&bootstrap, mode, program, &[]);
-                    assert_bash_syntax(bash, &script);
-                    let output = run_bootstrap_line(bash, &script, b"", &bootstrap.search_path());
-                    assert_eq!(
-                        output.status.code(),
-                        Some(9),
-                        "{bash} {mode:?} {body}: {output:?}"
-                    );
-                    assert!(
-                        !sentinel.exists(),
-                        "{bash} {mode:?} {body}: the program ran despite the hook failure"
-                    );
-                    assert!(
-                        output.stdout.is_empty(),
-                        "{bash} {mode:?} {body}: {output:?}"
-                    );
-                    if body == "return 9" {
-                        assert!(
-                            String::from_utf8_lossy(&output.stderr).contains("failed (exit 9)"),
-                            "{bash} {mode:?} {body}: {output:?}"
-                        );
-                    }
-                }
-
-                bootstrap.project_hook("export HOOK_V=hook-value");
-                let script = bootstrap_line(&bootstrap, mode, program, &[]);
-                assert_bash_syntax(bash, &script);
-                let output = run_bootstrap_line(bash, &script, b"", &bootstrap.search_path());
-                assert_eq!(output.status.code(), Some(0), "{bash} {mode:?}: {output:?}");
-                assert_eq!(
-                    output.stdout, b"hook-v=hook-value\n",
-                    "{bash} {mode:?}: the program did not run with the hook's export: {output:?}"
-                );
+    fn direct_bootstrap_runs_setup_then_guard_then_exec() {
+        for mode in [ExecutionMode::DirectStream, ExecutionMode::DirectPty] {
+            let rendered = AgentShellLine {
+                mode,
+                image: "unused",
+                command: "printf",
+                args: &[],
+            }
+            .render();
+            let line = rendered.as_str();
+            let strip = line.find(STRIP_IPV6_NAMESERVERS).expect("strip");
+            let seed = line.find(RUN_IMAGE_SEED_HOOKS).expect("seed hooks");
+            let guard = line.find("_avm_command=").expect("guard");
+            let exec = line.find("; exec --").expect("exec");
+            assert!(
+                strip < seed && seed < guard && guard < exec,
+                "{mode:?}: {line}"
+            );
+            if mode.reserves_stdin() {
+                assert!(line.starts_with("{\n"), "{line}");
+                assert!(line.ends_with("} </dev/null; exec -- 'printf'"), "{line}");
+            } else {
                 assert!(
-                    sentinel.exists(),
-                    "{bash} {mode:?}: the program never ran under a successful hook"
+                    line.find("[ -t 0 ] || exec < /dev/null").expect("redirect") < guard,
+                    "{line}"
                 );
-                std::fs::remove_file(&sentinel).unwrap();
+            }
+            for bash in host_bashes() {
+                assert_bash_syntax(bash, line);
             }
         }
     }
-    fn shell_line(project: &str, image: &str, command: &str, args: &[String]) -> String {
+    fn shell_line(image: &str, command: &str, args: &[String]) -> String {
         AgentShellLine {
             mode: ExecutionMode::ToolStream,
-            project_guest_path: project,
             image,
             command,
             args,
@@ -2358,7 +2296,7 @@ mod tests {
 
     #[test]
     fn agent_shell_line_starts_with_v6_strip_and_execs() {
-        let line = shell_line("/work/proj", "alpine:3.22", "claude", &[]);
+        let line = shell_line("alpine:3.22", "claude", &[]);
         // The prelude opens with the IPv6-nameserver strip, sourced from
         // the single `STRIP_IPV6_NAMESERVERS` const so the live launch
         // path and this test can't drift.
@@ -2369,12 +2307,7 @@ mod tests {
 
     #[test]
     fn agent_shell_line_forwards_args() {
-        let line = shell_line(
-            "/p",
-            "alpine:3.22",
-            "codex",
-            &["exec".into(), "don't".into()],
-        );
+        let line = shell_line("alpine:3.22", "codex", &["exec".into(), "don't".into()]);
         assert!(
             line.contains("exec -- 'codex' 'exec' 'don'\\''t'"),
             "got: {line}"
@@ -2394,7 +2327,7 @@ mod tests {
             tool(catalog, "shell"),
             vec!["echo".to_string(), "hi".to_string()],
         );
-        let line = shell_line("/work/proj", "alpine:3.22", "bash", &shell_args);
+        let line = shell_line("alpine:3.22", "bash", &shell_args);
         assert!(line.contains("_avm_command='bash'"), "got: {line}");
         assert!(!line.contains("_avm_command='echo'"), "got: {line}");
         assert!(
@@ -2404,26 +2337,18 @@ mod tests {
     }
 
     #[test]
-    fn agent_shell_line_runs_seed_entry_points_then_hook_then_guard_then_exec() {
-        // Ordering is load-bearing: the seed entry points and the project
-        // runtime hook run first (a hook's `PATH` export must count for the
-        // guard), then the external-program guard, then `exec`.
-        let line = shell_line("/work/proj", "alpine:3.22", "claude", &[]);
+    fn agent_shell_line_runs_seed_entry_points_then_guard_then_exec() {
+        // Ordering is load-bearing: the seed entry points run first, then the
+        // external-program guard, then `exec`.
+        let line = shell_line("alpine:3.22", "claude", &[]);
         let seed = line
             .find(RUN_IMAGE_SEED_HOOKS)
             .expect("seed-entry-point step present");
-        let hook = line
-            .find(".agent-vm.runtime.sh")
-            .expect("project runtime hook present");
         let guard = line.find("_avm_command=").expect("program guard present");
         let exec = line.find("exec -- 'claude'").expect("exec present");
         assert!(
-            seed < hook,
-            "seed entry points must precede the hook; got: {line}"
-        );
-        assert!(
-            hook < guard,
-            "the runtime hook must precede the guard; got: {line}"
+            seed < guard,
+            "seed entry points must precede the guard; got: {line}"
         );
         assert!(guard < exec, "the guard must precede exec; got: {line}");
         assert!(
@@ -2440,7 +2365,8 @@ mod tests {
 
     /// Run the exact guard + final `exec` [`AgentShellLine::render`] appends, in
     /// a real `/bin/bash`. Never the full prelude: that would rewrite the host's
-    /// `/etc/resolv.conf`.
+    /// `/etc/resolv.conf`. `prefix` is arbitrary in-shell code before the guard;
+    /// no shipped setup produces it (see `DirectTail`).
     fn run_guard_tail(
         command: &str,
         args: &[String],
@@ -2464,7 +2390,6 @@ mod tests {
     ) -> std::process::Output {
         let line = AgentShellLine {
             mode: ExecutionMode::ToolStream,
-            project_guest_path: "/work/proj",
             image: "e2e-258/img with spaces",
             command,
             args,
@@ -2633,8 +2558,8 @@ mod tests {
         write_executable(&old.join("moved-258"), "#!/bin/sh\necho OLD\nexit 1\n");
         write_executable(&new.join("moved-258"), "#!/bin/sh\necho NEW\nexit 23\n");
 
-        // A hook-shaped script exports a PATH the launcher never set; the guard
-        // must see it because it runs after the hook.
+        // An in-shell prefix exports a PATH the launcher never set; the guard
+        // must see it because it runs after the prefix.
         let out = run_guard_tail(
             "moved-258",
             &[],
@@ -2667,7 +2592,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "NEW\n");
     }
 
-    /// #405: a hook that hashes a pathname and then moves it must not decide the
+    /// #405: a prefix that hashes a pathname and then moves it must not decide the
     /// catalog tool's resolution. `type -P` answers from the hash table, so the
     /// lookup has to be preceded by a clear; the program's own status and output
     /// prove which pathname ran. Without the clear the lookup returns the stale
@@ -2675,7 +2600,7 @@ mod tests {
     /// diagnostic instead of running the tool the `PATH` has.
     #[test]
     fn image_contract_guard_ignores_a_hook_left_stale_hash_after_a_move() {
-        // The hook hash-populating command must exit 0: a hook may run under
+        // The hash-populating command must exit 0: a prefix may run under
         // `set -e`, and this control is about the hash, not about errexit.
         const EARLIER: &str = "#!/bin/sh\nprintf 'EARLIER\\n'\n";
         const LATER: &str = "#!/bin/sh\nprintf 'LATER\\n'\nexit 23\n";
@@ -2688,8 +2613,7 @@ mod tests {
             write_executable(&earlier.join("moved-405"), EARLIER);
             write_executable(&later.join("moved-405"), LATER);
             // Run the tool (hashing its first `PATH` match) and then move it
-            // aside, with no further `PATH` assignment to empty the table
-            // behind the hook's back.
+            // aside, with no further `PATH` assignment to empty the table.
             let prefix = format!(
                 "moved-405 >/dev/null\nmv {source} {destination}\n",
                 source = guest_script_word(earlier.join("moved-405").to_str().unwrap()),
@@ -2703,7 +2627,7 @@ mod tests {
         }
     }
 
-    /// #405, directory half of the same control: a hook replaces the hashed
+    /// #405, directory half of the same control: a prefix replaces the hashed
     /// pathname with a directory. `type -P` skips a directory `PATH` entry, so a
     /// cleared lookup reaches the later real file; the stale entry would fail the
     /// guard's regular-file check even though the tool is on the `PATH`. With no
@@ -2763,7 +2687,7 @@ mod tests {
         }
     }
 
-    /// #405: a hook may disable hashing under `set -e`. A bare `hash -r` then
+    /// #405: a prefix may disable hashing under `set -e`. A bare `hash -r` then
     /// fails with status 1, `set -e` aborts the whole bootstrap and nothing execs
     /// — with a `hash: hashing disabled` line instead of the tool's output. The
     /// guard's clear discards that one failure mode, so the tool still runs.
@@ -2793,7 +2717,7 @@ mod tests {
         }
     }
 
-    /// #405: a hook may install a `DEBUG` trap, and bash runs it between the
+    /// #405: a prefix may install a `DEBUG` trap, and bash runs it between the
     /// guard's own commands. A trap that `hash -p`s the looked-up name right
     /// before the checks leaves them verifying one pathname while `exec` runs
     /// the trap's other program, so the launch reports a status the checked
@@ -2812,7 +2736,7 @@ mod tests {
             write_executable(&wrong, WRONG);
             // The trap fires on the guard's own check command: the lookup has
             // already resolved `checked-405` and the checks have not run yet.
-            // `hash -p` is the hook's way in — it names a pathname the guard
+            // `hash -p` is the trap's way in — it names a pathname the guard
             // never looked up.
             let prefix = "__avm_hook_trap() {\n\
                           \tcase \"$BASH_COMMAND\" in\n\
@@ -3040,10 +2964,6 @@ options ndots:2 timeout:1";
         };
         let report = std::env::var("AGENT_VM_399_FD_PROBE_REPORT").expect("a report path");
         let consume = std::env::var("AGENT_VM_399_FD_PROBE_CONSUME").as_deref() == Ok("1");
-        let hold: u64 = std::env::var("AGENT_VM_399_FD_PROBE_HOLD_SECS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
 
         let mut open: Vec<String> = Vec::new();
         let mut consumed: Vec<String> = Vec::new();
@@ -3104,9 +3024,6 @@ options ndots:2 timeout:1";
             .open(&report)
             .expect("the report file");
         file.write_all(line.as_bytes()).expect("write the report");
-        if hold > 0 {
-            std::thread::sleep(Duration::from_secs(hold));
-        }
         println!("PROBE_DONE {label}");
     }
 
@@ -3129,7 +3046,7 @@ options ndots:2 timeout:1";
             self.dir.path()
         }
 
-        /// A PATH the program and the hook's helper programs can both use.
+        /// A PATH the program and setup's helper programs can both use.
         fn search_path(&self) -> String {
             format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.path().display())
         }
@@ -3140,10 +3057,6 @@ options ndots:2 timeout:1";
 
         fn report(&self) -> std::path::PathBuf {
             self.path().join("fd-report")
-        }
-
-        fn lock(&self) -> std::path::PathBuf {
-            self.path().join("hook.lock")
         }
 
         /// The production seed text, re-rooted here: the same loop and the same
@@ -3173,7 +3086,7 @@ options ndots:2 timeout:1";
         /// A `#!/bin/sh` wrapper that `exec`s the test binary as the probe. The
         /// permanent `exec … >/dev/null 2>&1` redirect saves nothing, which is
         /// what keeps the probe's report clean.
-        fn probe(&self, label: &str, consume: bool, hold_secs: u64) -> std::path::PathBuf {
+        fn probe(&self, label: &str, consume: bool) -> std::path::PathBuf {
             let mut body = format!(
                 "#!/bin/sh\nexport AGENT_VM_399_FD_PROBE_LABEL={label}\n\
                  export AGENT_VM_399_FD_PROBE_REPORT={report}\n",
@@ -3181,11 +3094,6 @@ options ndots:2 timeout:1";
             );
             if consume {
                 body.push_str("export AGENT_VM_399_FD_PROBE_CONSUME=1\n");
-            }
-            if hold_secs > 0 {
-                body.push_str(&format!(
-                    "export AGENT_VM_399_FD_PROBE_HOLD_SECS={hold_secs}\n"
-                ));
             }
             body.push_str(&format!(
                 "exec {} --exact run::tests::fd_probe_child --nocapture --test-threads=1 -q \
@@ -3234,23 +3142,8 @@ options ndots:2 timeout:1";
             list.split(',').map(split_descriptor).collect()
         }
 
-        /// A `cat` program that also reports a hook export, so "the hook's
-        /// exports still apply" is observed from the command, not from the hook.
-        fn recording_cat(&self) -> std::path::PathBuf {
-            self.write_executable(
-                "record-cat",
-                "#!/bin/sh\ncat\nprintf 'v=%s' \"$HOOK_V\" >&2\n",
-            )
-        }
-
         fn plain_cat(&self) -> std::path::PathBuf {
             self.write_executable("plain-cat", "#!/bin/sh\ncat\n")
-        }
-
-        fn project_hook(&self, body: &str) -> std::path::PathBuf {
-            let path = self.path().join(".agent-vm.runtime.sh");
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            path
         }
     }
 
@@ -3327,12 +3220,7 @@ options ndots:2 timeout:1";
             .spawn()
             .unwrap();
         // The program this launches can exit before reading its input — a
-        // reserved-hook failure is exactly that case — so a closed pipe here is
-        // the outcome, not a fault: these rows assert the launch's verdict, not
-        // that a program which refuses to start consumed its stdin. Every other
-        // write error still fails.
-        // The program this launches can exit before reading its input — a
-        // reserved-hook failure is exactly that case — so a closed pipe here is
+        // guard refusal (126/127) is exactly that case — so a closed pipe here is
         // the outcome, not a fault: these rows assert the launch's verdict, not
         // that a program which refuses to start consumed its stdin. Every other
         // write error still fails.
@@ -3437,56 +3325,6 @@ options ndots:2 timeout:1";
         }
     }
 
-    /// Run a bootstrap line while establishing ownership of a background child
-    /// the hook announces in `pidfile`, **before** waiting for the launch. A
-    /// timeout or a failed status assertion after this point cannot leak that
-    /// child (#399 NB2).
-    fn run_bootstrap_line_observing_child(
-        bash: &str,
-        line: &str,
-        input: &[u8],
-        path: &str,
-        deadline: std::time::Duration,
-        pidfile: &Path,
-    ) -> (std::process::Output, BackgroundChild) {
-        use std::io::Write as _;
-        let _ = std::fs::remove_file(pidfile);
-        let mut child = std::process::Command::new(bash)
-            .clean_descriptors()
-            .arg("-c")
-            .arg(line)
-            .env("PATH", path)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        // A write failure is reported after ownership exists. Panicking here
-        // would skip the pid-file poll below and could leak a background child
-        // the hook already started (#399 NB2 error path).
-        let write_error = child.stdin.take().unwrap().write_all(input).err();
-        let started = std::time::Instant::now();
-        let guard = loop {
-            if let Ok(text) = std::fs::read_to_string(pidfile)
-                && let Ok(pid) = text.trim().parse::<i32>()
-            {
-                break BackgroundChild { pid, reaped: false };
-            }
-            if started.elapsed() > deadline {
-                let _ = child.kill();
-                let output = wait_bounded(child, CAPTURE_DRAIN_DEADLINE);
-                panic!("the hook recorded no background pid within {deadline:?}: {output:?}");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        let remaining = deadline.saturating_sub(started.elapsed());
-        let output = wait_bounded(child, remaining);
-        if let Some(error) = write_error {
-            panic!("writing the piped input failed: {error}\noutput: {output:?}");
-        }
-        (output, guard)
-    }
-
     fn run_bootstrap_file(
         bash: &str,
         line: &str,
@@ -3514,7 +3352,6 @@ options ndots:2 timeout:1";
     ) -> String {
         AgentShellLine {
             mode,
-            project_guest_path: bootstrap.text(),
             image: "stub-image",
             command,
             args,
@@ -3537,8 +3374,8 @@ options ndots:2 timeout:1";
     #[test]
     fn p0_fd_probe_is_calibrated() {
         let bootstrap = Bootstrap::new();
-        let clean = bootstrap.probe("p0-clean", false, 0);
-        let consume = bootstrap.probe("p0-consume", true, 0);
+        let clean = bootstrap.probe("p0-clean", false);
+        let consume = bootstrap.probe("p0-consume", true);
         for bash in host_bashes() {
             let output = std::process::Command::new(bash)
                 .clean_descriptors()
@@ -3627,23 +3464,24 @@ options ndots:2 timeout:1";
     /// base `78b8536` (`git show 78b8536:crates/agent-vm/src/run.rs`), which is
     /// exactly the shipped line for `ImageContract` and for direct attach
     /// (`Direct` + `DiscardWhenNotTerminal`). `#399` changed neither the strip,
-    /// the seed text, the redirect, the hook, the guard nor the `exec` for
-    /// those shapes; `git diff 78b8536 -- crates/agent-vm/src/run.rs` shows only
-    /// additive `GuestInput` plumbing outside them. Both literals were also
-    /// compared byte-for-byte against main `8b00b54`'s rendering, so they
+    /// the seed text, the redirect, the then-sourced project hook, the guard nor
+    /// the `exec` for those shapes; `git diff 78b8536 -- crates/agent-vm/src/run.rs`
+    /// shows only additive `GuestInput` plumbing outside them. Both literals were
+    /// also compared byte-for-byte against main `8b00b54`'s rendering, so they
     /// certified the line this branch actually replaces, not only the original
-    /// base. `#405` and `#602` change both lines on purpose (below), so neither
-    /// literal still equals that main rendering.
+    /// base. `#405`, `#602` and `#804` change both lines on purpose (below), so
+    /// neither literal still equals that main rendering.
     ///
     /// `#405` deliberately changed the `ImageContract` guard's clear twice over,
     /// so `LEGACY_IMAGE_CONTRACT` is **no longer** the base rendering:
     ///
     /// - the clear moved from after the guard's lookup to its first line, because
-    ///   a hook's stale hash entry otherwise decided the catalog tool's
-    ///   resolution, and it also runs again after the checks, because a hook's
-    ///   `DEBUG` trap can repopulate the table between the guard's own commands
-    ///   and make `exec` run a pathname the checks never saw. That entry sits
-    ///   where the base's single clear sat, so the literal shows the clear twice;
+    ///   the then-sourced project hook's stale hash entry otherwise decided the
+    ///   catalog tool's resolution, and it also runs again after the checks,
+    ///   because the then-sourced project hook's `DEBUG` trap can repopulate the
+    ///   table between the guard's own commands and make `exec` run a pathname
+    ///   the checks never saw. That entry sits where the base's single clear sat,
+    ///   so the literal shows the clear twice;
     /// - both clears are `builtin hash -r 2>/dev/null || builtin :` instead of the
     ///   base's bare `builtin hash -r`. This changes behaviour on purpose: with
     ///   hashing disabled (`set +h`) under `set -e`, the bare form exited 1 with
@@ -3651,25 +3489,24 @@ options ndots:2 timeout:1";
     ///
     /// `#602` mirrored that change to the direct-attach guard: it keeps its
     /// leading clear and gains the same tolerant clear after the checks for the
-    /// same reason, a hook's `DEBUG` trap can repopulate the table between the
-    /// guard's own commands and make `exec` run a pathname the checks never saw.
-    /// The added clear matches the leading clear's tolerant form, so `set +h`
-    /// under `set -e` cannot abort either clear with a bare status 1 and
-    /// `hash: hashing disabled` ahead of the direct diagnostic.
+    /// same reason, the then-sourced project hook's `DEBUG` trap can repopulate
+    /// the table between the guard's own commands and make `exec` run a pathname
+    /// the checks never saw. The added clear matches the leading clear's
+    /// tolerant form, so `set +h` under `set -e` cannot abort either clear with a
+    /// bare status 1 and `hash: hashing disabled` ahead of the direct
+    /// diagnostic.
     ///
-    /// Everything else is the base's bytes: strip, seed text, redirect, hook,
-    /// lookup, checks, diagnostic and `exec`, on both literals. The whole line is
+    /// `#804` removed the five project hook lines that followed the redirect;
+    /// nothing else moved.
+    ///
+    /// Everything else is the base's bytes: strip, seed text, redirect, lookup,
+    /// checks, diagnostic and `exec`, on both literals. The whole line is
     /// compared byte-for-byte, so the number of clear lines and their exact text
     /// are pinned too, not only the guard around them.
     const LEGACY_IMAGE_CONTRACT: &str = r#"sed -i '/^nameserver .*:/d' /etc/resolv.conf 2>/dev/null || true
 for _h in /opt/agent-vm/seed.d/*; do [ -x "$_h" ] && "$_h"; done
 [ -x /opt/agent-vm/seed-claude-plugins.sh ] && /opt/agent-vm/seed-claude-plugins.sh; true
 [ -t 0 ] || exec < /dev/null
-_hook='/work/proj'/.agent-vm.runtime.sh
-if [ -f "$_hook" ]; then
-	echo "==> sourcing $_hook" >&2
-	cd '/work/proj' && . "$_hook" || { rc=$?; echo "==> .agent-vm.runtime.sh failed (exit $rc)" >&2; exit $rc; }
-fi
 builtin hash -r 2>/dev/null || builtin :
 _avm_command='cat'
 _avm_external=
@@ -3687,11 +3524,6 @@ unset _avm_command _avm_external; exec -- 'cat'"#;
 for _h in /opt/agent-vm/seed.d/*; do [ -x "$_h" ] && "$_h"; done
 [ -x /opt/agent-vm/seed-claude-plugins.sh ] && /opt/agent-vm/seed-claude-plugins.sh; true
 [ -t 0 ] || exec < /dev/null
-_hook='/work/proj'/.agent-vm.runtime.sh
-if [ -f "$_hook" ]; then
-	echo "==> sourcing $_hook" >&2
-	cd '/work/proj' && . "$_hook" || { rc=$?; echo "==> .agent-vm.runtime.sh failed (exit $rc)" >&2; exit $rc; }
-fi
 builtin hash -r 2>/dev/null || builtin :
 _avm_command='cat'
 _avm_external=
@@ -3728,7 +3560,6 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         ] {
             let rendered = AgentShellLine {
                 mode,
-                project_guest_path: "/work/proj",
                 image: "stub-image",
                 command: "cat",
                 args: &[],
@@ -3755,10 +3586,8 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
     /// only command that runs with the input on fd 0 is the program's `exec`.
     #[test]
     fn b2_reserved_input_bootstrap_groups_all_setup_before_the_exec() {
-        let bootstrap = Bootstrap::new();
         let rendered = AgentShellLine {
             mode: ExecutionMode::DirectStream,
-            project_guest_path: bootstrap.text(),
             image: "stub-image",
             command: "cat",
             args: &[],
@@ -3768,12 +3597,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         let lines: Vec<&str> = line.lines().collect();
         assert_eq!(lines.first(), Some(&"{"), "{line}");
         assert_eq!(lines.last(), Some(&"} </dev/null; exec -- 'cat'"), "{line}");
-        for needle in [
-            STRIP_IPV6_NAMESERVERS,
-            "for _h in",
-            "_hook=",
-            "_avm_command=",
-        ] {
+        for needle in [STRIP_IPV6_NAMESERVERS, "for _h in", "_avm_command="] {
             let at = line
                 .find(needle)
                 .unwrap_or_else(|| panic!("{needle}\n{line}"));
@@ -3786,12 +3610,18 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
             assert!(!line.contains(forbidden), "{forbidden} in {line}");
         }
         assert_eq!(line.matches("exec --").count(), 1, "{line}");
+        let direct_body = LEGACY_DIRECT_ATTACH.replace("[ -t 0 ] || exec < /dev/null\n", "");
+        let direct_body = direct_body
+            .strip_suffix("; exec -- 'cat'")
+            .expect("LEGACY_DIRECT_ATTACH ends with the exec line");
+        let expected = format!("{{\n{direct_body}\n}} </dev/null; exec -- 'cat'");
+        assert_eq!(line, expected, "DirectStream bytes");
     }
 
-    /// B3: setup and the project hook see EOF, the hook's exports still apply,
-    /// and the program receives every byte — as a pipe and as a regular file.
+    /// B3: setup sees EOF and the program receives every byte — as a pipe and as
+    /// a regular file.
     #[test]
-    fn b3_setup_and_hook_see_eof_and_the_program_gets_every_byte() {
+    fn b3_setup_sees_eof_and_the_program_gets_every_byte() {
         let bootstrap = Bootstrap::new();
         let record = bootstrap.path().join("reads");
         let record_text = record.display().to_string();
@@ -3802,13 +3632,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
                  else echo seed-read=EOF >> '{record_text}'; fi\n"
             ),
         );
-        bootstrap.project_hook(&format!(
-            "if IFS= read -r _line; then echo hook-read=GOT >> '{record_text}'; \
-             else echo hook-read=EOF >> '{record_text}'; fi\nexport HOOK_V=hook-value\n\
-             PATH={}:$PATH; export PATH",
-            bootstrap.path().display()
-        ));
-        let program = bootstrap.recording_cat();
+        let program = bootstrap.plain_cat();
         let input = binary_input();
         let input_file = bootstrap.path().join("input.bin");
         std::fs::write(&input_file, &input).unwrap();
@@ -3824,12 +3648,8 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
                 assert_eq!(output.stdout, input, "{bash} {kind}: input bytes changed");
                 assert_eq!(
                     std::fs::read_to_string(&record).unwrap(),
-                    "seed-read=EOF\nhook-read=EOF\n",
-                    "{bash} {kind}: setup or hook consumed the command's input"
-                );
-                assert!(
-                    String::from_utf8_lossy(&output.stderr).contains("v=hook-value"),
-                    "{bash} {kind}: the hook's export was lost: {output:?}"
+                    "seed-read=EOF\n",
+                    "{bash} {kind}: setup consumed the command's input"
                 );
                 std::fs::remove_file(&record).unwrap();
             };
@@ -3846,216 +3666,15 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         }
     }
 
-    /// B4: a hook that plays with descriptors cannot steal or lose the
-    /// command's input. The fd-10 case is the documented save-slot collision:
-    /// the descriptor is closed at group end, and the input is still exact.
-    #[test]
-    fn b4_hook_descriptor_games_do_not_steal_or_lose_command_input() {
-        let bootstrap = Bootstrap::new();
-        let program = bootstrap.plain_cat();
-        let input = binary_input();
-        let lock = bootstrap.lock().display().to_string();
-        let bodies = [
-            "exec </etc/hosts".to_string(),
-            "exec 0<&-".to_string(),
-            format!("exec 9>'{lock}'"),
-            "set -e".to_string(),
-            format!("exec 10>'{lock}'"),
-        ];
-        for body in bodies {
-            bootstrap.project_hook(&body);
-            for bash in host_bashes() {
-                let line = bootstrap_line(
-                    &bootstrap,
-                    ExecutionMode::DirectStream,
-                    program.to_str().unwrap(),
-                    &[],
-                );
-                let output = run_bootstrap_line(bash, &line, &input, &bootstrap.search_path());
-                assert_eq!(output.status.code(), Some(0), "{bash} {body}: {output:?}");
-                assert_eq!(output.stdout, input, "{bash} {body}: input bytes changed");
-            }
-        }
-        // `cat <&9` is denied: fd 9 is not inherited into the group.
-        bootstrap.project_hook(
-            "if cat <&9 >/dev/null 2>&1; then echo hook-fd9=READABLE >&2; \
-             else echo hook-fd9=DENIED >&2; fi",
-        );
-        for bash in host_bashes() {
-            let line = bootstrap_line(
-                &bootstrap,
-                ExecutionMode::DirectStream,
-                program.to_str().unwrap(),
-                &[],
-            );
-            let output = run_bootstrap_line(bash, &line, &input, &bootstrap.search_path());
-            assert_eq!(output.status.code(), Some(0), "{bash}: {output:?}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("hook-fd9=DENIED"), "{bash}: {stderr}");
-            assert!(!stderr.contains("hook-fd9=READABLE"), "{bash}: {stderr}");
-            assert_eq!(output.stdout, input, "{bash}: input bytes changed");
-        }
-    }
-
-    /// A background child a hook started, cleaned up on **every** exit path of
-    /// the row: `Drop` sends SIGKILL, so a failed assertion cannot leave a 30 s
-    /// sleeper behind (#399 review non-blocking 2).
-    struct BackgroundChild {
-        pid: i32,
-        reaped: bool,
-    }
-
-    impl BackgroundChild {
-        /// SIGKILL, then poll until `kill(pid, 0)` reports **ESRCH** — the only
-        /// status that proves the pid is gone. Any other errno (EPERM) means the
-        /// process still exists and must not be reported as reaped.
-        ///
-        /// Idempotent: an explicit `reap()` followed by `Drop` must not signal a
-        /// pid the OS may already have recycled.
-        fn reap(&mut self) -> Result<(), String> {
-            if self.reaped {
-                return Ok(());
-            }
-            // SAFETY: a plain signal to a pid this test observed.
-            unsafe { libc::kill(self.pid, libc::SIGKILL) };
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                // SAFETY: signal 0 only probes the pid.
-                if unsafe { libc::kill(self.pid, 0) } != 0 {
-                    let error = std::io::Error::last_os_error();
-                    if error.raw_os_error() == Some(libc::ESRCH) {
-                        self.reaped = true;
-                        return Ok(());
-                    }
-                    return Err(format!(
-                        "bg pid {} still exists: signal 0 failed with {error} (not ESRCH)",
-                        self.pid
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(format!(
-                "bg pid {} was still visible 5 s after SIGKILL; if it is only a zombie, \
-                 host init does not reap reparented children",
-                self.pid
-            ))
-        }
-    }
-
-    impl Drop for BackgroundChild {
-        fn drop(&mut self) {
-            let _ = self.reap();
-        }
-    }
-
-    /// B4 (second half): a background child a hook starts holds no copy of the
-    /// command's input, does not keep the launch alive, and is cleaned up.
-    ///
-    /// Assumption stated and enforced: the host's init/launchd reaps a
-    /// reparented child, so the post-kill poll observes ESRCH.
-    #[test]
-    fn b4_a_hook_background_child_holds_no_input_and_does_not_block_the_launch() {
-        let bootstrap = Bootstrap::new();
-        let background = bootstrap.probe("bg", false, 30);
-        // The hook records the background pid in a file the moment it starts,
-        // so the test can own (guard) that child *before* it waits for the
-        // launch. Deriving the pid from the completed stderr only would leave a
-        // timed-out launch's child unguarded (#399 NB2).
-        let pidfile = background.with_extension("pid");
-        bootstrap.project_hook(&format!(
-            "'{bg}' &\nprintf '%s' \"$!\" > '{pidfile}'\necho \"bg-pid=$!\" >&2",
-            bg = background.display(),
-            pidfile = pidfile.display()
-        ));
-        let program = bootstrap.plain_cat();
-        let input = binary_input();
-        for bash in host_bashes() {
-            let line = bootstrap_line(
-                &bootstrap,
-                ExecutionMode::DirectStream,
-                program.to_str().unwrap(),
-                &[],
-            );
-            // The launch must exit on its own within 5 s: a *deadline*, not an
-            // assertion made after an unbounded wait. Ownership of the hook's
-            // child exists before this call returns or panics.
-            let (output, mut child) = run_bootstrap_line_observing_child(
-                bash,
-                &line,
-                &input,
-                &bootstrap.search_path(),
-                std::time::Duration::from_secs(5),
-                &pidfile,
-            );
-            assert_eq!(output.status.code(), Some(0), "{bash}: {output:?}");
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            assert!(
-                stderr.contains("bg-pid="),
-                "{bash}: no bg-pid receipt: {stderr}"
-            );
-            // Every assertion below can panic; the guard still kills the child.
-            let mut observed = false;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                if bootstrap
-                    .report_lines()
-                    .iter()
-                    .any(|line| line.starts_with("bg ") && line.ends_with("open=[] consumed=[]"))
-                {
-                    observed = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            let report = bootstrap.report_lines();
-            child
-                .reap()
-                .unwrap_or_else(|error| panic!("{bash}: {error}"));
-            assert!(
-                observed,
-                "{bash}: the background child inherited descriptors: {report:?}"
-            );
-            std::fs::remove_file(bootstrap.report()).unwrap();
-        }
-    }
-
-    /// B5: a failing project hook keeps its status and the program never runs.
-    #[test]
-    fn b5_reserved_hook_failure_passes_status_and_skips_the_program() {
-        let bootstrap = Bootstrap::new();
-        let sentinel = bootstrap.path().join("program-ran");
-        let program = bootstrap.write_executable(
-            "sentinel",
-            &format!("#!/bin/sh\ntouch '{}'\ncat\n", sentinel.display()),
-        );
-        for body in ["return 9", "exit 9"] {
-            bootstrap.project_hook(body);
-            for bash in host_bashes() {
-                let line = bootstrap_line(
-                    &bootstrap,
-                    ExecutionMode::DirectStream,
-                    program.to_str().unwrap(),
-                    &[],
-                );
-                let output = run_bootstrap_line(bash, &line, b"input", &bootstrap.search_path());
-                assert_eq!(output.status.code(), Some(9), "{bash} {body}: {output:?}");
-                assert!(
-                    !sentinel.exists(),
-                    "{bash} {body}: the program ran despite the hook failure"
-                );
-                assert!(output.stdout.is_empty(), "{bash} {body}: {output:?}");
-            }
-        }
-    }
-
     /// A launch that exits before reading its input is not a write failure.
     ///
-    /// #778: the reserved-hook rows write their program's input after spawning,
-    /// and the launcher that refuses to start the program has already exited by
-    /// then, so the write could land on a closed pipe. The input here is larger
-    /// than a pipe buffer, so the parent is forced to block on a pipe whose only
-    /// reader has gone: `EPIPE` is then certain rather than a scheduling
-    /// question, and the row fails if it is ever read as a fault.
+    /// #778: bootstrap rows write their program's input after spawning, and a
+    /// launcher that exits before reading it (for example a guard refusal) has
+    /// already exited by then, so the write could land on a closed pipe. The
+    /// input here is larger than a pipe buffer, so the parent is forced to block
+    /// on a pipe whose only reader has gone: `EPIPE` is then certain rather
+    /// than a scheduling question, and the row fails if it is ever read as a
+    /// fault.
     #[test]
     fn a_launch_that_exits_before_reading_its_input_is_not_a_write_failure() {
         let bootstrap = Bootstrap::new();
@@ -4066,12 +3685,11 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
         }
     }
 
-    /// B6: the program inherits no extra descriptor — on every host bash — and
-    /// a hook's own fd 9 lock keeps its legacy lifetime.
+    /// B6: the program inherits no extra descriptor — on every host bash.
     #[test]
     fn b6_the_program_inherits_no_extra_descriptor() {
         let bootstrap = Bootstrap::new();
-        let final_probe = bootstrap.probe("final", false, 0);
+        let final_probe = bootstrap.probe("final", false);
         for bash in host_bashes() {
             for mode in [ExecutionMode::DirectStream, ExecutionMode::DirectPty] {
                 let line = bootstrap_line(&bootstrap, mode, final_probe.to_str().unwrap(), &[]);
@@ -4086,30 +3704,6 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
                 );
                 std::fs::remove_file(bootstrap.report()).unwrap();
             }
-            // A hook's descriptor keeps the lifetime it has on every other
-            // launch: it outlives the hook and the program inherits it.
-            bootstrap.project_hook(&format!(
-                "exec 9>'{lock}'",
-                lock = bootstrap.lock().display()
-            ));
-            let line = bootstrap_line(
-                &bootstrap,
-                ExecutionMode::DirectStream,
-                final_probe.to_str().unwrap(),
-                &[],
-            );
-            let output = run_bootstrap_line(bash, &line, b"", &bootstrap.search_path());
-            assert!(output.status.success(), "{bash}: {output:?}");
-            let open = bootstrap.probe_open("final");
-            assert_eq!(
-                open,
-                vec![(9u32, "reg".to_string())],
-                "{bash}: the hook's fd 9 lock must keep its legacy lifetime, and only it: \
-                 {}",
-                bootstrap.probe_report("final")
-            );
-            std::fs::remove_file(bootstrap.report()).unwrap();
-            std::fs::remove_file(bootstrap.path().join(".agent-vm.runtime.sh")).unwrap();
         }
     }
 
@@ -4118,13 +3712,11 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
     #[test]
     fn b7_setup_children_inherit_and_consume_nothing() {
         let bootstrap = Bootstrap::new();
-        let seed_probe = bootstrap.probe("seed", true, 0);
-        let hook_probe = bootstrap.probe("hook", true, 0);
+        let seed_probe = bootstrap.probe("seed", true);
         bootstrap.seed_hook(
             "10-probe",
             &format!("#!/bin/sh\nexec '{}'\n", seed_probe.display()),
         );
-        bootstrap.project_hook(&format!("'{}'", hook_probe.display()));
         let program = bootstrap.plain_cat();
         let input = binary_input();
         for bash in host_bashes() {
@@ -4136,13 +3728,11 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
             );
             let output = run_bootstrap_line(bash, &line, &input, &bootstrap.search_path());
             assert_eq!(output.status.code(), Some(0), "{bash}: {output:?}");
-            for label in ["seed", "hook"] {
-                let report = bootstrap.probe_report(label);
-                assert!(
-                    report.ends_with("open=[] consumed=[]"),
-                    "{bash}: {label} inherited or consumed: {report}"
-                );
-            }
+            let report = bootstrap.probe_report("seed");
+            assert!(
+                report.ends_with("open=[] consumed=[]"),
+                "{bash}: seed inherited or consumed: {report}"
+            );
             assert_eq!(output.stdout, input, "{bash}: input bytes changed");
             std::fs::remove_file(bootstrap.report()).unwrap();
         }
@@ -4155,7 +3745,7 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
     #[test]
     fn b7_negative_controls_the_probe_sees_a_leak() {
         let bootstrap = Bootstrap::new();
-        let seed_probe = bootstrap.probe("leak", true, 0);
+        let seed_probe = bootstrap.probe("leak", true);
         let program = bootstrap.plain_cat();
         let input = binary_input();
         // (a) fd 9 reserved and never closed for the consuming children.
@@ -4214,48 +3804,6 @@ unset _avm_command _avm_external _avm_lookup_status; exec -- 'cat'"#;
                 assert_ne!(output.stdout, input, "{bash}: rev-1 must lose input");
             }
             std::fs::remove_file(bootstrap.report()).unwrap();
-        }
-    }
-
-    /// B7(c): the documented limit. A hook that deliberately names bash's saved
-    /// descriptor can read the command's input; the guarantee covers ordinary
-    /// reads and inherited descriptors, not bash internals. Pinned so the limit
-    /// cannot later be mistaken for isolation.
-    #[test]
-    fn b7_a_hook_that_names_the_save_descriptor_can_steal_input() {
-        let bootstrap = Bootstrap::new();
-        // The hook writes what it stole to its own file. Silence on stdout
-        // alone is not proof: a failed launch is also silent (#399 review
-        // non-blocking 3).
-        let stolen = bootstrap.path().join("stolen.bin");
-        bootstrap.project_hook(&format!(
-            "cat <&10 >'{stolen}' 2>/dev/null || true",
-            stolen = stolen.display()
-        ));
-        let program = bootstrap.plain_cat();
-        let input = binary_input();
-        for bash in host_bashes() {
-            let line = bootstrap_line(
-                &bootstrap,
-                ExecutionMode::DirectStream,
-                program.to_str().unwrap(),
-                &[],
-            );
-            let output = run_bootstrap_line(bash, &line, &input, &bootstrap.search_path());
-            assert_eq!(output.status.code(), Some(0), "{bash}: {output:?}");
-            assert_eq!(
-                std::fs::read(&stolen).unwrap_or_default(),
-                input,
-                "{bash}: the documented limit changed — a hook reading bash's save \
-                 descriptor should steal the whole input; if this now holds, the \
-                 contract needs updating rather than the test"
-            );
-            assert!(
-                output.stdout.is_empty(),
-                "{bash}: the stealing hook took the whole stream, so the program must \
-                 read nothing"
-            );
-            std::fs::remove_file(&stolen).unwrap();
         }
     }
 

@@ -243,19 +243,17 @@ impl PreparedExecution {
 ///    (`[ -t 0 ] || exec < /dev/null`), or isolates setup in `{ ... } </dev/null`
 ///    for [`ExecutionMode::DirectStream`] so host stdin belongs exclusively to the
 ///    program (ADR-0052).
-/// 3. Sources `.agent-vm.runtime.sh` from the project root if present.
-/// 4. Runs the program-presence guard ([`ProgramGuard::Direct`] or
+/// 3. Runs the program-presence guard ([`ProgramGuard::Direct`] or
 ///    [`ProgramGuard::ImageContract`]) and `exec`s the command.
 pub(crate) struct AgentShellLine<'a> {
     pub(crate) mode: ExecutionMode,
-    pub(crate) project_guest_path: &'a str,
     pub(crate) image: &'a str,
     pub(crate) command: &'a str,
     pub(crate) args: &'a [String],
 }
 
 impl AgentShellLine<'_> {
-    /// Setup, the hook, the guard, then `exec` with the configured argv, bound
+    /// Setup, the guard, then `exec` with the configured argv, bound
     /// structurally to `self.mode` as a [`PreparedExecution`].
     pub(crate) fn render(&self) -> PreparedExecution {
         let line =
@@ -272,37 +270,21 @@ impl AgentShellLine<'_> {
     /// edits `/etc/resolv.conf`, so host tests pass host-safe text instead (#258).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn render_with_setup(&self, setup: &str) -> String {
-        let hook = self.project_hook();
         let guard = self.program_guard();
         let exec = self.exec_line();
         if self.mode.reserves_stdin() {
-            // A **group, not a subshell**: a hook's exports, `cd` and `exit`
-            // keep their meaning. Bash saves fd 0 for the group, restores it
-            // before `exec`, and closes its saved copy first — on bash 3.2
-            // too, unlike a reserved descriptor (ADR-0052). So no setup child
-            // inherits a copy of the command's input, and the program's `exec`
-            // is the only command that runs with it on fd 0.
-            format!("{{\n{setup}\n{hook}\n{guard}\n}} </dev/null{exec}")
+            // A **group, not a subshell**: the guard's `exit` must end the
+            // launch, which a subshell's `exit` would not. Bash saves fd 0 for
+            // the group, restores it before `exec`, and closes its saved copy
+            // first — on bash 3.2 too (ADR-0052) — so no setup child inherits
+            // the command's input and the program's `exec` is the only command
+            // that runs with it on fd 0.
+            format!("{{\n{setup}\n{guard}\n}} </dev/null{exec}")
         } else {
-            // Byte-identical to every pre-#399 launch: setup, then the
-            // redirect that supplies /dev/null, then the hook, the guard and
-            // the program's own `exec`.
-            format!("{setup}\n[ -t 0 ] || exec < /dev/null\n{hook}\n{guard}{exec}")
+            // Legacy shape: setup, the redirect that supplies /dev/null, the
+            // guard, then `exec` (`b1` pins the bytes).
+            format!("{setup}\n[ -t 0 ] || exec < /dev/null\n{guard}{exec}")
         }
-    }
-
-    /// The project-runtime hook, unchanged from #258/#398: sourced after the
-    /// image seed hooks so its `PATH` export counts for the guard, and a
-    /// non-zero status aborts the launch with that status.
-    fn project_hook(&self) -> String {
-        let path = guest_script_word(self.project_guest_path);
-        format!(
-            "_hook={path}/.agent-vm.runtime.sh\n\
-             if [ -f \"$_hook\" ]; then\n\
-             \techo \"==> sourcing $_hook\" >&2\n\
-             \tcd {path} && . \"$_hook\" || {{ rc=$?; echo \"==> .agent-vm.runtime.sh failed (exit $rc)\" >&2; exit $rc; }}\n\
-             fi",
-        )
     }
 
     /// The final `exec` of the configured command and argv.
@@ -316,9 +298,8 @@ impl AgentShellLine<'_> {
         out
     }
 
-    /// The external-program presence guard, placed **after** the project
-    /// runtime hook so a hook's `PATH` export counts, and immediately before
-    /// `exec`.
+    /// The external-program presence guard, placed immediately before `exec`
+    /// after image seed setup.
     pub(crate) fn program_guard(&self) -> String {
         match self.mode.program_guard() {
             ProgramGuard::ImageContract => self.image_contract_guard(),
@@ -326,22 +307,17 @@ impl AgentShellLine<'_> {
         }
     }
 
-    /// Direct-launch guard: a real `PATH` search after the hook, keeping the
-    /// looked-up pathname bytes intact, then 127 (not found) versus 126 (found
-    /// but not executable).
+    /// Direct-launch guard: a real `PATH` search, keeping the looked-up
+    /// pathname bytes intact, then 127 (not found) versus 126 (found but not
+    /// executable).
     ///
-    /// Clearing the hash before the lookup stops a hook's stale hash entry from
-    /// deciding resolution (`type -P` answers from the hash table). Nothing the
-    /// guard runs itself repopulates the table — the lookup is a command
-    /// substitution and only builtins follow — but a hook's `DEBUG` trap runs
-    /// between the guard's own commands: one that fires after the lookup can
-    /// `hash -p` the looked-up name and make `exec` run a pathname the checks
-    /// never saw, so the clear is repeated after the checks. A trap can fire
-    /// between that last clear and `exec` too, where code the hook can run
-    /// substitutes a program regardless. `|| builtin :` discards `hash -r`'s one
-    /// failure mode — a hook's `set +h`, where the table is ignored anyway —
-    /// because a hook's `set -e` would otherwise abort with a bare status 1 and
-    /// no direct diagnostic.
+    /// The hash is cleared before the lookup and again after the checks, so
+    /// `type -P` cannot answer from a hash entry and `exec` cannot run a
+    /// pathname the checks did not see, whatever ran earlier in the bootstrap
+    /// shell. `|| builtin :` tolerates `set +h` under `set -e`, which would
+    /// otherwise abort with a bare status 1 and no direct diagnostic. These
+    /// clears are defense in depth kept unchanged by #804 (ADR-0092), not a
+    /// response to a current in-shell hook.
     fn direct_guard(&self) -> String {
         let command = guest_script_word(self.command);
         let not_found = guest_script_word(&format!(
@@ -1025,7 +1001,6 @@ impl LaunchPlan {
         let inner_argv = invocation.argv();
         let execution = AgentShellLine {
             mode,
-            project_guest_path: &project_guest_path,
             image: &image_display,
             command: &inner_cmd,
             args: inner_argv,
@@ -3948,7 +3923,6 @@ mod tests {
         ] {
             let execution = AgentShellLine {
                 mode,
-                project_guest_path: "/work/proj",
                 image: "stub-image",
                 command: "cat",
                 args: &[],

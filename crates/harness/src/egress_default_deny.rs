@@ -6,7 +6,7 @@
 //! * the **plan inventory** — `egress-default-deny.sh --print-plan` is run and
 //!   joined against an inventory this module writes out itself. Deriving it from
 //!   the case table would let a deleted case disappear from both the builder and
-//!   its expectation in the same edit, so the 85 (case, variant) pairs are
+//!   its expectation in the same edit, so the 81 (case, variant) pairs are
 //!   spelled here, in two independent groups (guest cases and the admin objects).
 //! * the **guard removal mutations** — each script the contract depends on is
 //!   deleted from one guard list in a scratch copy of `ci-contracts.sh`, and that
@@ -40,8 +40,7 @@ const BASE_ENV: [&str; 7] = [
 /// The guest cases the plan must contain, in this module's own words.
 fn expected_guest() -> Vec<(&'static str, &'static str)> {
     let mut expected: Vec<(&'static str, &'static str)> = "NR1 NR2 NR3 P0 LC1 HC1 I1 D1 D1f L1 \
-         H1 I1a LH1 AD1 TP1 PA1 PA1x PA2 UP1 UP2 CI1 PX1 PX2 PX3 FL0 FL1 FL2 CR1c CR1 IN1 IN2 \
-         HK1c HK1 HK2c HK2 CL1"
+         H1 I1a LH1 AD1 TP1 PA1 PA1x PA2 UP1 UP2 CI1 PX1 PX2 PX3 FL0 FL1 FL2 CR1c CR1 IN1 IN2 CL1"
         .split_whitespace()
         .map(|case| (case, "ipv4"))
         .collect();
@@ -119,7 +118,7 @@ pub fn plan_inventory(repo_root: &Path) -> Result<(), String> {
         observed.len(),
         expected.len()
     );
-    assert_eq!(expected.len(), 85, "the independent inventory is 85 cases");
+    assert_eq!(expected.len(), 81, "the independent inventory is 81 cases");
     let observed_set: std::collections::BTreeSet<(&str, &str)> = observed.iter().copied().collect();
     let expected_set: std::collections::BTreeSet<(&str, &str)> = expected.iter().copied().collect();
     assert_eq!(observed_set, expected_set, "the plan's case set changed");

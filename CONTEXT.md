@@ -50,7 +50,7 @@ _Avoid_: calling it a heuristic.
 
 ### Reserved input
 
-Exclusive ownership of streamed host stdin by a direct command: guest setup and `.agent-vm.runtime.sh` see `/dev/null` so the program receives the full input stream and EOF.
+Exclusive ownership of streamed host stdin by a direct command: guest setup sees `/dev/null` so the program receives the full input stream and EOF.
 
 _Avoid_: "stdin passthrough".
 

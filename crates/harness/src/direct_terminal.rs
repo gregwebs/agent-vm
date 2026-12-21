@@ -1016,11 +1016,11 @@ pub fn ported_rows() -> Vec<&'static str> {
 
 /// The facts a guest report carries, so a value containing spaces is one value
 /// and a line carrying two facts is two facts.
-const REPORT_KEYS: [&str; 8] = ["tty0", "tty1", "tty2", "UID", "GID", "PWD", "PATH", "HOOK"];
+const REPORT_KEYS: [&str; 7] = ["tty0", "tty1", "tty2", "UID", "GID", "PWD", "PATH"];
 
 /// Every `KEY=VALUE` fact in a guest report. A value runs to the next known key
-/// or the end of the line: a PATH the project hook prepended may contain spaces,
-/// and splitting those on whitespace would silently compare a truncated value.
+/// or the end of the line: a PATH may contain spaces, and splitting those on
+/// whitespace would silently compare a truncated value.
 pub fn parse_report(text: &str) -> BTreeMap<String, String> {
     let mut report = BTreeMap::new();
     for line in text.split('\n') {
@@ -2055,8 +2055,6 @@ pub struct Invocation {
     state_root: PathBuf,
     evidence: PathBuf,
     home: Option<PathBuf>,
-    expect_hook: Option<String>,
-    expect_hook_path: Option<String>,
     no_ambient_tty_check: bool,
     /// The launcher is a stand-in, so the `access` checks are recorded as skipped
     /// rather than run against a session it does not have.
@@ -2142,8 +2140,6 @@ impl Invocation {
             state_root,
             evidence,
             home: args.home.clone(),
-            expect_hook: args.expect_hook.clone(),
-            expect_hook_path: args.expect_hook_path.clone(),
             no_ambient_tty_check: args.no_ambient_tty_check,
             standin: args.standin,
             case,
@@ -2466,25 +2462,6 @@ fn observe(
             }
             if session.stdout_is_redirected() {
                 require_stdout_envelope(&label, &out_text, err == ErrChannel::MergedIntoStdout)?;
-            }
-            if let Some(expected) = invocation.expect_hook.as_deref() {
-                require(
-                    identity.get("HOOK").map(String::as_str) == Some(expected),
-                    || format!("{label}: the project hook export did not apply: {identity:?}"),
-                )?;
-            }
-            if let Some(expected) = invocation.expect_hook_path.as_deref() {
-                require(
-                    identity
-                        .get("PATH")
-                        .is_some_and(|path| path.contains(expected)),
-                    || {
-                        format!(
-                            "{label}: the hook's PATH export did not apply: {:?}",
-                            identity.get("PATH")
-                        )
-                    },
-                )?;
             }
             // SAFETY: `getuid`/`getgid` only read the process's own credentials.
             let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -2825,16 +2802,15 @@ fn channel_name(channel: Channel) -> &'static str {
 ///
 /// A **streamed** stdout channel is the guest's own fd 1, so anything else there
 /// — a launcher notice or another channel's bytes — fails. A **merged PTY**
-/// stream is the guest's stdout *and* stderr, so the guest bootstrap's own
-/// `==> ` notices are expected there; nothing else is.
+/// stream is the guest's stdout *and* stderr, so the guest's stderr marker is
+/// expected there; nothing else is.
 fn require_stdout_envelope(label: &str, text: &str, merged: bool) -> Result<(), String> {
-    const PREFIXES: [&str; 9] = [
+    const PREFIXES: [&str; 8] = [
         "IDENTITY tty0=",
         "UID=",
         "GID=",
         "PWD=",
         "PATH=",
-        "HOOK=",
         "OUT marker",
         "ERR marker",
         "IDENTITY-DONE",
@@ -2856,8 +2832,7 @@ fn require_stdout_envelope(label: &str, text: &str, merged: bool) -> Result<(), 
     })?;
     for line in &lines {
         require(
-            PREFIXES.iter().any(|prefix| line.starts_with(prefix))
-                || (merged && line.starts_with("==> ")),
+            PREFIXES.iter().any(|prefix| line.starts_with(prefix)),
             || format!("{label}: unexpected bytes on the guest stdout channel: {line:?}"),
         )?;
     }
@@ -2905,12 +2880,6 @@ pub struct DirectTerminalArgs {
     /// A private guest HOME for this case.
     #[arg(long, value_name = "PATH")]
     home: Option<PathBuf>,
-    /// The project hook's export value the guest must report.
-    #[arg(long = "expect-hook", value_name = "VALUE")]
-    expect_hook: Option<String>,
-    /// A PATH fragment the hook adds and the guest must report.
-    #[arg(long = "expect-hook-path", value_name = "FRAGMENT")]
-    expect_hook_path: Option<String>,
     /// Skip the detached-terminal precondition. A control's own escape hatch.
     #[arg(long = "no-ambient-tty-check")]
     no_ambient_tty_check: bool,
@@ -3051,8 +3020,7 @@ mod tests {
     #[test]
     fn a_guest_report_keeps_its_values_whole() {
         let report = parse_report(
-            "IDENTITY tty0=1 tty1=1 tty2=1\r\nUID=501 GID=20\r\nPATH=/bin dir:/usr/bin\r\n\
-             HOOK=absent\r\n",
+            "IDENTITY tty0=1 tty1=1 tty2=1\r\nUID=501 GID=20\r\nPATH=/bin dir:/usr/bin\r\n",
         );
         assert_eq!(report.get("tty1").map(String::as_str), Some("1"));
         assert_eq!(report.get("UID").map(String::as_str), Some("501"));
@@ -3078,8 +3046,6 @@ mod tests {
             form: Form::Run,
             evidence: Some(PathBuf::from("/evidence")),
             home: None,
-            expect_hook: None,
-            expect_hook_path: None,
             no_ambient_tty_check: true,
             standin: false,
             self_test: false,

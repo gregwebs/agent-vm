@@ -4,6 +4,8 @@
 
 Accepted.
 
+Amended by [ADR-0092](0092-remove-project-runtime-hook.md): the project hook is removed and "Accepted bootstrap limits" is retired.
+
 ## Context
 
 Direct launches (`agent-vm run PROGRAM` and `agent-vm -- PROGRAM`) run a guest
