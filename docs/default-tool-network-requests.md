@@ -34,9 +34,21 @@ mcp-proxy.anthropic.com               daily-cloudcode-pa.sandbox.googleapis.com
 | Codex 0.159.3 | `api.openai.com`, `auth.openai.com`, `chatgpt.com` | API-key inference, OAuth refresh, ChatGPT subscription inference | `openai/codex` tag `rust-v0.159.3` (`model-provider-info/src/lib.rs`, `login/src/auth/manager.rs`) |
 | OpenCode 1.18.34 | `api.openai.com`, `auth.openai.com`, `chatgpt.com`, `models.opencode.ai` | OpenAI inference/OAuth and credential-free model catalog refresh | `anomalyco/opencode` tag `v1.18.34` (`plugin/openai/codex.ts`, `core/src/models-dev.ts`) |
 | Pi 1.3.0 / 1.4.0 (+ `pi-antigravity` 0.11.0) | `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.sandbox.googleapis.com`, `oauth2.googleapis.com`, `pi.dev` (plus `claude` and `codex` via `tools`) | Antigravity inference/quota/refresh and 4-hour `/api/models/` catalog refresh; inherits Claude and Codex hosts via `tools = ["claude", "codex"]` | `pi-coding-agent` `remote-catalog-provider.js`; `pi-antigravity` `client.ts` & `oauth.ts`; `agent-vm-images` `images/tools/pi/` |
-| Antigravity CLI (`agy`) 1.5.25 | `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `oauth2.googleapis.com`, `www.googleapis.com` | Agent backend, Google token endpoint, OAuth userinfo (excludes `accounts.google.com` host browser login and optional telemetry hosts `play.googleapis.com`, `aicode.googleapis.com`, `www.gstatic.com`) | `org.agent-vm.network-requests.agent.agy` image label; audited `agent-vm-standard:local` |
+| Antigravity CLI (`agy`) 1.5.25 | `cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `oauth2.googleapis.com`, `www.googleapis.com` | Agent backend, Google token endpoint, OAuth userinfo (excludes `accounts.google.com` host browser login) | `org.agent-vm.network-requests.agent.agy` image label; audited `agent-vm-standard:local` |
 | Copilot 1.0.90 | *(omitted)* | Incomplete endpoint evidence; tracked in [#340](https://github.com/gregwebs/agent-vm/issues/340) | [GitHub Copilot allowlist reference](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference) |
 | `dsh`, `shell` | *(omitted)* | Multi-provider / general shell with no universal provider endpoint | `default-tools.toml` |
+
+### `agy` ignored destinations
+
+The following names are **not** network requests. `agy` dials them but does not
+need them, so `ignore_egress` records their refusals without granting egress.
+
+| Name | Witness |
+|---|---|
+| `aicode.googleapis.com` | Live run, `agent-vm-standard:local` (1.5.25), #895 flow |
+| `lh3.googleusercontent.com` | Live run, `agent-vm-standard:local` (1.5.25), #895 flow |
+| `play.googleapis.com` | Live run, `agent-vm-standard:local` (1.5.25), #895 flow; unauthenticated minute logged DNS denial COUNT 34 |
+| `www.gstatic.com` | Live run, `agent-vm-standard:local` (1.5.25), #895 flow |
 
 ## Maintenance and acceptance
 

@@ -252,12 +252,17 @@ persist = []
 # the `antigravity.google` callback in the *host* browser, so the guest never
 # dials them. Evidence: docs/default-tool-network-requests.md (I).
 #
+# `ignore_egress` names four hosts agy dials but does not need. It grants
+# nothing: keep them out of `network_requests` rather than widen egress to quiet
+# their refusals.
+#
 # `herdr_agent` is herdr's canonical label for Antigravity (`agy`; herdr also
 # accepts `antigravity` and `antigravity-cli`).
 [[tools]]
 name = "agy"
 herdr_agent = "agy"
 network_requests = ["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "oauth2.googleapis.com", "www.googleapis.com"]
+ignore_egress = ["aicode.googleapis.com", "lh3.googleusercontent.com", "play.googleapis.com", "www.gstatic.com"]
 command = "agy"
 args = ["--dangerously-skip-permissions", "--gemini_dir=/agent-vm-state/home/.gemini"]
 credentials = ["antigravity"]
