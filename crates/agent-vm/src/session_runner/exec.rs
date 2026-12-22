@@ -112,9 +112,7 @@ pub(crate) trait Created: crate::teardown::ExecTeardown {
     /// Inspection errors are returned, not treated as an absent config.
     /// `None` is only used when the created handle exposes no local config; the
     /// runner then falls back to the launch config it was given.
-    fn config_env(
-        &self,
-    ) -> impl std::future::Future<Output = anyhow::Result<Option<Vec<(String, String)>>>> + Send;
+    async fn config_env(&self) -> anyhow::Result<Option<Vec<(String, String)>>>;
 
     /// Start the per-launch resource monitor (ADR-0070 D2).
     fn monitor(
@@ -227,22 +225,17 @@ impl Created for microsandbox::Sandbox {
         live.follow(self);
     }
 
-    fn config_env(
-        &self,
-    ) -> impl std::future::Future<Output = anyhow::Result<Option<Vec<(String, String)>>>> + Send
-    {
-        async move {
-            let inspection = self.config().await.map_err(anyhow::Error::new)?;
-            let Some(spec) = inspection.local_spec() else {
-                return Ok(None);
-            };
-            Ok(Some(
-                spec.env
-                    .iter()
-                    .map(|entry| (entry.key.clone(), entry.value.clone()))
-                    .collect(),
-            ))
-        }
+    async fn config_env(&self) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        let inspection = self.config().await.map_err(anyhow::Error::new)?;
+        let Some(spec) = inspection.local_spec() else {
+            return Ok(None);
+        };
+        Ok(Some(
+            spec.env
+                .iter()
+                .map(|entry| (entry.key.clone(), entry.value.clone()))
+                .collect(),
+        ))
     }
 
     fn monitor(

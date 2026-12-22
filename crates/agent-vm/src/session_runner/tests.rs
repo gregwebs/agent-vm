@@ -535,6 +535,80 @@ async fn start_propagates_created_config_inspection_errors() {
         "missing inspection cause: {message}"
     );
     assert_eq!(observed(&fx.state.launch), ["follow", "monitor", "config"]);
+    assert_eq!(observed(&fx.lifecycle), ORDINARY);
+    assert!(
+        message.contains("(full logs: /logs/probe)"),
+        "failure must identify the log directory: {message}"
+    );
+}
+
+#[tokio::test]
+async fn run_created_cleans_up_after_created_config_inspection_error() {
+    let mut fx = fixture().await;
+    fx.arm_default();
+    fx.state.config_fails.store(true, Ordering::SeqCst);
+    let state = Arc::clone(&fx.state);
+    let logs = move || {
+        note(&state.launch, "logs");
+        "/logs/probe".to_owned()
+    };
+
+    let mut prepared = Prepared::new(
+        ExecutionMode::DirectStream,
+        FlagValue::Off,
+        &fx.session.project_dir,
+    );
+    let mut notices = LaunchNotices::new(NoticeRecorder::default());
+    let mut stdout = StubSink::default();
+    let mut stderr = StubSink::default();
+    let host = host(
+        &mut stdout,
+        &mut stderr,
+        None,
+        Terminal::MustNotRun,
+        Supervise::MustNotRun,
+    );
+    let error = run_created(
+        Ok::<_, anyhow::Error>(FakeCreated::new(Arc::clone(&fx.state))),
+        |error| panic!("a successful create must never be translated: {error:#}"),
+        &fx.live,
+        &fx.ceiling,
+        &fx.state.config,
+        logs,
+        prepared.launch(&fx.session),
+        &mut notices,
+        host,
+    )
+    .await
+    .expect_err("config inspection failure must fail the launch");
+
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("reading created sandbox configuration"),
+        "missing start context: {message}"
+    );
+    assert!(
+        message.contains("injected created-config inspection failure"),
+        "missing inspection cause: {message}"
+    );
+    assert!(
+        message.contains("(full logs: /logs/probe)"),
+        "failure must identify the log directory: {message}"
+    );
+    assert_eq!(
+        observed(&fx.state.launch),
+        ["follow", "monitor", "logs", "config"],
+        "the runner observes the created sandbox before the failing config read"
+    );
+    assert_eq!(
+        observed(&fx.lifecycle),
+        ORDINARY,
+        "a config read failure after create must tear the sandbox down through the ordinary lifecycle"
+    );
+    assert!(
+        fx.state.requests().is_empty(),
+        "no exec request may be issued after the failed config read"
+    );
 }
 
 #[tokio::test]

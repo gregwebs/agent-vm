@@ -2992,7 +2992,11 @@ mod tests {
         assert_eq!(adapter.pull_count(), 1);
 
         let reference = target.reference();
-        let metadata = acquisition.cache.read_image_metadata(reference).unwrap().unwrap();
+        let metadata = acquisition
+            .cache
+            .read_image_metadata(reference)
+            .unwrap()
+            .unwrap();
         acquisition
             .cache
             .write_image_metadata_with_provenance_async(
@@ -3011,7 +3015,11 @@ mod tests {
             .acquire(&target, &label, AcquireMode::CachedOnly)
             .await
             .unwrap();
-        assert_eq!(adapter.pull_count(), 1, "warm cache must not contact the registry");
+        assert_eq!(
+            adapter.pull_count(),
+            1,
+            "warm cache must not contact the registry"
+        );
         assert_eq!(
             acquisition.read_pull_auth(reference),
             Some(CacheAuthProvenance::Authenticated),

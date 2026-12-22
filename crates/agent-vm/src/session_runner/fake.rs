@@ -548,26 +548,21 @@ impl Created for FakeCreated {
         note(&self.state.launch, "follow");
     }
 
-    fn config_env(
-        &self,
-    ) -> impl std::future::Future<Output = anyhow::Result<Option<Vec<(String, String)>>>> + Send
-    {
+    async fn config_env(&self) -> anyhow::Result<Option<Vec<(String, String)>>> {
         let state = Arc::clone(&self.state);
-        async move {
-            note(&state.launch, "config");
-            if state.config_fails.load(Ordering::SeqCst) {
-                anyhow::bail!("injected created-config inspection failure");
-            }
-            Ok(Some(
-                state
-                    .config
-                    .spec
-                    .env
-                    .iter()
-                    .map(|entry| (entry.key.clone(), entry.value.clone()))
-                    .collect(),
-            ))
+        note(&state.launch, "config");
+        if state.config_fails.load(Ordering::SeqCst) {
+            anyhow::bail!("injected created-config inspection failure");
         }
+        Ok(Some(
+            state
+                .config
+                .spec
+                .env
+                .iter()
+                .map(|entry| (entry.key.clone(), entry.value.clone()))
+                .collect(),
+        ))
     }
 
     fn monitor(&self, ceiling: &ResourceCeiling) -> crate::resources::ResourceMonitor {

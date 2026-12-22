@@ -389,10 +389,13 @@ impl<'a, S: Created + 'a> SessionRunner<'a, S> {
         let log_dir = logs();
         // The created sandbox's persisted config carries the acquired image's OCI
         // env defaults; the pre-create clone (`config`) lacks them.
-        let resolved_env = sandbox
-            .config_env()
-            .await
-            .context("reading created sandbox configuration")?;
+        let resolved_env = match sandbox.config_env().await {
+            Ok(env) => env,
+            Err(error) => {
+                let error = error.context("reading created sandbox configuration");
+                return Err(finish_failed_exec(&teardown, error, &log_dir).await);
+            }
+        };
         let exec_path = resolved_env.map(|env| {
             resolved_exec_path_entries(
                 env.iter()
