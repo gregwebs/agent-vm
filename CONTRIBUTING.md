@@ -169,6 +169,8 @@ Release checklist:
 
 ## Submodule merges
 
+To bring `vendor/microsandbox` up to a new upstream release, follow the checklist in [docs/operations/microsandbox-fork.md](docs/operations/microsandbox-fork.md) ([ADR-0093](docs/adr/0093-prefer-upstream-mechanisms-over-fork-patches.md)).
+
 Both `vendor/microsandbox` and `vendor/agent-vm-images` are submodules. When a worktree modifies both a submodule and the superproject, merge the submodule first so the superproject merge resolves cleanly:
 
 1. If working in a separate worktree, push the submodule branch to the main checkout's module store first:

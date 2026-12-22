@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted.
+Accepted. The release-adoption clause is superseded by
+[ADR-0093](0093-prefer-upstream-mechanisms-over-fork-patches.md).
 
 ## Context
 

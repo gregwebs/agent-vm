@@ -306,6 +306,12 @@ A non-secret stand-in placed in guest env or config for a built-in provider (rep
 
 _Avoid_: unqualified "placeholder", "fake token".
 
+### Placeholder passthrough
+
+Forwarding a placeholder unchanged, never substituted, to a destination listed as accepting it, instead of a credential refusal. Scoped by destination host, not by where in the request the placeholder appears.
+
+_Avoid_: "location-scoped refusal" (the rejected upstream alternative).
+
 ### Credential refusal
 
 A `403` (`secret_policy_denied`) proxy refusal when a guest sends a placeholder to an unauthorized destination or when its host secret cannot be read.
