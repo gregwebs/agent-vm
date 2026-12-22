@@ -104,6 +104,16 @@ pub(crate) trait Created: crate::teardown::ExecTeardown {
     /// Hand the created sandbox's refusal feed to this session (ADR-0064).
     fn follow(&self, live: &crate::session_control::LiveSession);
 
+    /// The created sandbox's effective guest environment, read once for the exec
+    /// `PATH`.
+    ///
+    /// Production reads the persisted config back from the SDK inspection API
+    /// after create, so image OCI `ENV` defaults (including `PATH`) are present.
+    /// `None` is only used by callers whose created handle cannot expose config;
+    /// the runner then falls back to the launch config it was given.
+    fn config_env(&self)
+    -> impl std::future::Future<Output = Option<Vec<(String, String)>>> + Send;
+
     /// Start the per-launch resource monitor (ADR-0070 D2).
     fn monitor(
         &self,
@@ -213,6 +223,21 @@ impl Created for microsandbox::Sandbox {
 
     fn follow(&self, live: &crate::session_control::LiveSession) {
         live.follow(self);
+    }
+
+    fn config_env(
+        &self,
+    ) -> impl std::future::Future<Output = Option<Vec<(String, String)>>> + Send {
+        async move {
+            let inspection = self.config().await.ok()?;
+            let spec = inspection.local_spec()?;
+            Some(
+                spec.env
+                    .iter()
+                    .map(|entry| (entry.key.clone(), entry.value.clone()))
+                    .collect(),
+            )
+        }
     }
 
     fn monitor(

@@ -1328,6 +1328,12 @@ impl NativeAcquisition {
     /// materialized layers, fsmeta and VMDK), its identities agree, its
     /// acquired digest is strict, and its raw config is host Linux.
     ///
+    /// Native `pull_cached` hides authenticated and unknown-provenance entries
+    /// so an unauthenticated path cannot serve a private image without its
+    /// credentials. This fork is the operator-owned cache: `complete_metadata`
+    /// reads the same entry directly and validates the materialized artifacts,
+    /// so a warm `Authenticated`/`Unknown` image stays reusable offline.
+    ///
     /// A failure answers `Ok(None)` so the caller acquires from the registry:
     /// today's launch behaviour on an unusable cached entry. A corrupt receipt
     /// is *not* this case and stays a hard error.
@@ -1348,7 +1354,7 @@ impl NativeAcquisition {
             Err(_) => return Ok(None),
         };
         let Some((result, metadata)) = cached else {
-            return Ok(None);
+            return self.complete_metadata(reference);
         };
         if result.manifest_digest.to_string() != metadata.manifest_digest
             || ValidatedDigest::parse(&metadata.manifest_digest).is_err()
@@ -2956,6 +2962,60 @@ mod tests {
             std::fs::read(&path).unwrap(),
             before,
             "the source key is never rewritten by a read-back"
+        );
+    }
+
+    /// An operator-owned cache entry recorded as Authenticated stays reusable
+    /// offline through `CachedOnly`, without a registry pull or provenance
+    /// downgrade.
+    #[tokio::test]
+    async fn authenticated_warm_private_cache_is_usable_offline() {
+        use crate::image_acquire::test_adapter::{FixtureImage, MemoryImageAdapter, PullStep};
+
+        let directory = tempfile::tempdir().unwrap();
+        let adapter = MemoryImageAdapter::new();
+        let fixture = FixtureImage::from_marker("private-warm");
+        let text = "localhost:5000/private:warm";
+        adapter.queue(text, [PullStep::Serve(fixture)]);
+        let acquisition = NativeAcquisition {
+            cache: GlobalCache::new(directory.path()).unwrap(),
+            cache_dir: directory.path().to_path_buf(),
+            registry_host: "localhost:5000".to_string(),
+            adapter: adapter.clone(),
+        };
+        let target = OciTarget::parse(text).unwrap();
+        let label = crate::boot_image::ImageLabel::for_tests(text);
+        acquisition
+            .acquire(&target, &label, AcquireMode::ResolveCurrent)
+            .await
+            .unwrap();
+        assert_eq!(adapter.pull_count(), 1);
+
+        let reference = target.reference();
+        let metadata = acquisition.cache.read_image_metadata(reference).unwrap().unwrap();
+        acquisition
+            .cache
+            .write_image_metadata_with_provenance_async(
+                reference,
+                &metadata,
+                CacheAuthProvenance::Authenticated,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            acquisition.read_pull_auth(reference),
+            Some(CacheAuthProvenance::Authenticated)
+        );
+
+        acquisition
+            .acquire(&target, &label, AcquireMode::CachedOnly)
+            .await
+            .unwrap();
+        assert_eq!(adapter.pull_count(), 1, "warm cache must not contact the registry");
+        assert_eq!(
+            acquisition.read_pull_auth(reference),
+            Some(CacheAuthProvenance::Authenticated),
+            "cache reuse must preserve recorded provenance"
         );
     }
 

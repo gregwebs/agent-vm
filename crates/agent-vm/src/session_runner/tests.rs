@@ -288,7 +288,7 @@ impl Fixture {
         self.joined = Some(joined);
     }
 
-    fn start(&self) -> SessionRunner<'_, FakeCreated> {
+    async fn start(&self) -> SessionRunner<'_, FakeCreated> {
         let state = Arc::clone(&self.state);
         SessionRunner::start(
             &self.sandbox,
@@ -300,6 +300,7 @@ impl Fixture {
                 "/logs/probe".to_owned()
             },
         )
+        .await
     }
 }
 
@@ -462,7 +463,7 @@ fn assert_direct_status(error: &anyhow::Error, direct: bool) {
     assert_eq!(DIRECT_LAUNCHER_FAILURE_EXIT, 125);
 }
 
-// ── H: start is synchronous, owns this monitor, and touches no guest ──────────
+// ── H: start owns this monitor before awaiting config and touches no guest ───
 
 #[tokio::test]
 async fn start_owns_this_monitor_before_logs_and_drop_aborts_it() {
@@ -473,11 +474,11 @@ async fn start_owns_this_monitor_before_logs_and_drop_aborts_it() {
         "before start the adapter must have seen nothing"
     );
 
-    let runner = fx.start();
+    let runner = fx.start().await;
     assert_eq!(
         observed(&fx.state.launch),
-        ["follow", "monitor", "logs", "execution"],
-        "start follows, hands over the monitor, then reads the log and execution"
+        ["follow", "monitor", "logs", "config", "execution"],
+        "start follows, hands over the monitor, then logs and reads the created config"
     );
     assert!(
         fx.state.requests().is_empty(),
@@ -507,6 +508,22 @@ async fn start_owns_this_monitor_before_logs_and_drop_aborts_it() {
     assert!(
         fx.socket.exists(),
         "an unrun runner must not remove the sandbox or its socket"
+    );
+}
+
+#[tokio::test]
+async fn start_prefers_created_image_path_over_precreate_config() {
+    let mut fx = fixture().await;
+    fx.arm_default();
+    let precreate = sandbox_config_with_env(vec![("PATH", "/precreate/bin")]);
+    let runner = SessionRunner::start(&fx.sandbox, &precreate, &fx.live, &fx.ceiling, || {
+        "/logs/probe".to_owned()
+    })
+    .await;
+
+    assert_eq!(
+        runner.exec_path, "/opt/fake/bin:/usr/bin",
+        "the created sandbox's image-resolved PATH must win over the pre-create config"
     );
 }
 
@@ -586,8 +603,8 @@ async fn a_created_sandbox_reaches_the_runner_first() {
         "the handoff runs the session it was given"
     );
     assert_eq!(
-        &observed(&fx.state.launch)[..4],
-        ["follow", "monitor", "logs", "execution"],
+        &observed(&fx.state.launch)[..5],
+        ["follow", "monitor", "logs", "config", "execution"],
         "the created sandbox's first observation is the runner taking it"
     );
     assert_eq!(observed(&fx.lifecycle), ORDINARY);
@@ -721,7 +738,7 @@ async fn a_missing_project_joins_then_tears_down(mode: ExecutionMode) {
     *fx.state.exec.lock().expect("the exec script") = Some(ExecScript::Events);
 
     let launch = prepared.launch(&fx.session);
-    let run = fx.start().run(launch, &mut notices, host);
+    let run = fx.start().await.run(launch, &mut notices, host);
     tokio::pin!(run);
     assert!(
         futures::poll!(&mut run).is_pending(),
@@ -864,7 +881,7 @@ async fn a_drained_refusal_is_persisted_at_remove() {
         },
     );
     let launch = prepared.launch(&fx.session);
-    let lifecycle = fx.start().run(launch, &mut notices, host);
+    let lifecycle = fx.start().await.run(launch, &mut notices, host);
     let mut events = stream_events(b"out", b"err");
     events.push(microsandbox::sandbox::exec::ExecEvent::Exited { code: 7 });
     let driver = async {
@@ -905,6 +922,7 @@ async fn missing_project_joins_before_legacy_stop_then_finishes() {
     let mut stderr = StubSink::default();
     let error = fx
         .start()
+        .await
         .run(
             prepared.launch(&fx.session),
             &mut notices,
@@ -1069,7 +1087,7 @@ async fn one_mode(mode: ExecutionMode) -> super::fake::Request {
     let mut stderr = StubSink::default();
     let host = host(&mut stdout, &mut stderr, host_input, terminal, supervise);
     let launch = prepared.launch(&fx.session);
-    let lifecycle = fx.start().run(launch, &mut notices, host);
+    let lifecycle = fx.start().await.run(launch, &mut notices, host);
     let driver = async {
         if let Some(mut receipts) = receipts {
             if matches!(mode, ExecutionMode::DirectStream) {
@@ -1208,7 +1226,7 @@ async fn a_supplied_wait_ends(mode: ExecutionMode, wait: Result<i32, (&'static s
         supervise,
     );
     let launch = prepared.launch(&fx.session);
-    let lifecycle = fx.start().run(launch, &mut notices, host);
+    let lifecycle = fx.start().await.run(launch, &mut notices, host);
     let driver = async {
         if let Some(receipts) = receipts.as_mut() {
             drive_guest(&fx.state, receipts, b"in", vec![]).await;
@@ -1313,7 +1331,7 @@ async fn an_exec_error(mode: ExecutionMode, script: ExecScript, expect: &[&str])
         // Nothing to drive: the exec fails before a handle exists.
         drop(tx);
     };
-    let (result, ()) = tokio::join!(fx.start().run(launch, &mut notices, host), driver);
+    let (result, ()) = tokio::join!(fx.start().await.run(launch, &mut notices, host), driver);
     let error = result.expect_err("an exec failure is a launcher failure");
     let text = format!("{error:#}");
     for needle in expect {
@@ -1416,6 +1434,7 @@ async fn a_pty_terminal_fault() {
     );
     let error = fx
         .start()
+        .await
         .run(prepared.launch(&fx.session), &mut notices, host)
         .await
         .expect_err("a terminal setup fault is a launcher failure");
@@ -1533,7 +1552,7 @@ async fn a_signalled_session(
         }
         let _ = &arrivals_tx;
     };
-    let (result, ()) = tokio::join!(fx.start().run(launch, &mut notices, host), driver);
+    let (result, ()) = tokio::join!(fx.start().await.run(launch, &mut notices, host), driver);
     Signalled {
         result,
         lifecycle: observed(&fx.lifecycle),
@@ -1827,7 +1846,7 @@ async fn notices_for(
         supervise,
     );
     let launch = prepared.launch(&fx.session);
-    let runner = fx.start();
+    let runner = fx.start().await;
     if mode == ExecutionMode::ToolAttach {
         *fx.state.attach.lock().expect("the attach script") = Some(Ok(0));
     } else {
@@ -2040,6 +2059,7 @@ async fn a_live_failure(
     let launch = prepared.launch(&fx.session);
     let error = fx
         .start()
+        .await
         .run(launch, &mut notices, host)
         .await
         .expect_err("a live failure is a launcher failure");
@@ -2116,7 +2136,7 @@ async fn a_post_exec_failure(mode: ExecutionMode, needle: &str, profile: bool, c
         supervise,
     );
     let launch = prepared.launch(&fx.session);
-    let runner = fx.start();
+    let runner = fx.start().await;
     let driver = async {
         if mode != ExecutionMode::ToolAttach {
             // Only the guest's own end reaches the post-exec live steps.
@@ -2707,7 +2727,7 @@ async fn runner_pty_child() {
         }
     };
     let launch = prepared.launch(&fx.session);
-    let (result, ()) = tokio::join!(fx.start().run(launch, &mut notices, host), driver);
+    let (result, ()) = tokio::join!(fx.start().await.run(launch, &mut notices, host), driver);
 
     match case {
         PtyCase::PromptThenGuestExit => assert_eq!(

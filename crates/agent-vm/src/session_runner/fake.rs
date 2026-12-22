@@ -545,6 +545,24 @@ impl Created for FakeCreated {
         note(&self.state.launch, "follow");
     }
 
+    fn config_env(
+        &self,
+    ) -> impl std::future::Future<Output = Option<Vec<(String, String)>>> + Send {
+        let state = Arc::clone(&self.state);
+        async move {
+            note(&state.launch, "config");
+            Some(
+                state
+                    .config
+                    .spec
+                    .env
+                    .iter()
+                    .map(|entry| (entry.key.clone(), entry.value.clone()))
+                    .collect(),
+            )
+        }
+    }
+
     fn monitor(&self, ceiling: &ResourceCeiling) -> crate::resources::ResourceMonitor {
         assert!(
             std::ptr::eq(ceiling, Arc::as_ptr(&self.state.ceiling)),
