@@ -577,6 +577,14 @@ credentials:
         }
     }
 
+    fn pinned_path(path: PathBuf) -> PathBuf {
+        let parent = path.parent().expect("secret path parent");
+        let file_name = path.file_name().expect("secret path name");
+        fs::canonicalize(parent)
+            .expect("canonicalize secret parent")
+            .join(file_name)
+    }
+
     fn assert_tree_lacks(dir: &Path, needles: &[&str]) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -1302,7 +1310,7 @@ credentials:
         );
         assert_eq!(
             file_path(&config, "MSB_AGENT_VM_ANTHROPIC_UNUSED"),
-            anthropic_token_path(&state)
+            pinned_path(anthropic_token_path(&state))
         );
         assert_eq!(
             exact_hosts(&config, OPENAI_ACCESS_PLACEHOLDER),
@@ -1314,7 +1322,7 @@ credentials:
         );
         assert_eq!(
             file_path(&config, "MSB_AGENT_VM_OPENAI_UNUSED"),
-            openai_token_path(&state)
+            pinned_path(openai_token_path(&state))
         );
         assert_eq!(
             exact_hosts(&config, OPENCODE_OPENAI_ACCESS_PLACEHOLDER),
@@ -1322,7 +1330,7 @@ credentials:
         );
         assert_eq!(
             file_path(&config, "MSB_AGENT_VM_OPENCODE_OPENAI_UNUSED"),
-            opencode_openai_token_path(&state)
+            pinned_path(opencode_openai_token_path(&state))
         );
         assert_eq!(
             exact_hosts(&config, COPILOT_TOKEN_PLACEHOLDER),
@@ -1333,7 +1341,7 @@ credentials:
         );
         assert_eq!(
             file_path(&config, "MSB_AGENT_VM_COPILOT_UNUSED"),
-            copilot_token_path(&state)
+            pinned_path(copilot_token_path(&state))
         );
         assert_eq!(
             exact_hosts(&config, ANTIGRAVITY_ACCESS_PLACEHOLDER),
@@ -1346,7 +1354,7 @@ credentials:
         );
         assert_eq!(
             file_path(&config, "MSB_AGENT_VM_ANTIGRAVITY_UNUSED"),
-            antigravity_token_path(&state)
+            pinned_path(antigravity_token_path(&state))
         );
         let zai = OPENCODE_API_PROVIDERS[0];
         assert_eq!(
@@ -1355,7 +1363,7 @@ credentials:
         );
         assert_eq!(
             file_path(&config, &zai.env_var()),
-            opencode_api_token_path(&state, zai)
+            pinned_path(opencode_api_token_path(&state, zai))
         );
         assert_eq!(config.secrets.header_credentials.len(), 1);
         let header = &config.secrets.header_credentials[0];
