@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::super::ignore::{IgnoreTransport, ignore_with_transport};
+use super::super::unignore::unignore_with_transport;
 use super::super::*;
 use super::{entry, snapshot};
 use crate::ignores::store::{FILE, LOCK_FILE, view_at_for_tests};
@@ -14,7 +15,9 @@ use crate::ignores::{Ignored, IgnoredName, RecordId};
 use crate::project::ProjectDir;
 use crate::refusal::log::SessionsDir;
 use crate::refusal::{Destination, RefusalEntry, RefusalId, SessionId, SessionSnapshot};
-use crate::session_control::{DirectoryObservation, LogObservation, SessionIgnoreAnswer};
+use crate::session_control::{
+    DirectoryObservation, LogObservation, SessionIgnoreAnswer, SessionUnignoreAnswer,
+};
 
 const SID: &str = "aaaaaaaa";
 const OTHER_SID: &str = "bbbbbbbb";
@@ -113,13 +116,19 @@ impl Fixture {
 
     fn reset_store(&self) {
         let _ = std::fs::remove_file(self.store_file());
-        let _ = std::fs::remove_file(self.store_dir.join(LOCK_FILE));
+        let lock = self.store_dir.join(LOCK_FILE);
+        if lock.is_dir() {
+            let _ = std::fs::remove_dir_all(lock);
+        } else {
+            let _ = std::fs::remove_file(lock);
+        }
     }
 }
 
 #[derive(Default)]
 struct FakeIgnoreTransport {
     answers: RefCell<VecDeque<anyhow::Result<SessionIgnoreAnswer>>>,
+    unignore_answers: RefCell<VecDeque<anyhow::Result<SessionUnignoreAnswer>>>,
     calls: RefCell<Vec<(String, String, String)>>,
     on_ask: RefCell<Option<Box<dyn FnMut()>>>,
 }
@@ -128,6 +137,12 @@ impl FakeIgnoreTransport {
     fn with_answer(answer: anyhow::Result<SessionIgnoreAnswer>) -> Self {
         let transport = Self::default();
         transport.answers.borrow_mut().push_back(answer);
+        transport
+    }
+
+    fn with_unignore_answer(answer: anyhow::Result<SessionUnignoreAnswer>) -> Self {
+        let transport = Self::default();
+        transport.unignore_answers.borrow_mut().push_back(answer);
         transport
     }
 
@@ -156,6 +171,26 @@ impl IgnoreTransport for FakeIgnoreTransport {
             .borrow_mut()
             .pop_front()
             .expect("unexpected ignore call")
+    }
+
+    fn unignore(
+        &self,
+        _path: &Path,
+        name: &IgnoredName,
+        record: &RecordId,
+    ) -> anyhow::Result<SessionUnignoreAnswer> {
+        self.calls.borrow_mut().push((
+            String::new(),
+            name.as_str().to_owned(),
+            record.as_str().to_owned(),
+        ));
+        if let Some(hook) = self.on_ask.borrow_mut().as_mut() {
+            hook();
+        }
+        self.unignore_answers
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected unignore call")
     }
 }
 
@@ -976,4 +1011,585 @@ fn ignore_stops_before_changing_anything() {
     assert!(before_called);
     assert_eq!(transport.calls(), 0);
     check_sentinel();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnignoreAnswerKind {
+    Removed,
+    AlreadyRemoved,
+    NotIgnored,
+    Superseded,
+    Declared,
+    Project,
+    Ending,
+    Older,
+    Newer,
+    Unsupported,
+    Unreachable,
+    Unknown,
+    Error,
+}
+
+fn unignore_answer_for(kind: UnignoreAnswerKind) -> anyhow::Result<SessionUnignoreAnswer> {
+    use crate::ignores::SessionUnignoreResult as Result;
+    use crate::session_control::SessionUnignoreAnswer as Answer;
+    let destination = || "quiet.example".to_owned();
+    let record = || "00000001".to_owned();
+    match kind {
+        UnignoreAnswerKind::Removed => Ok(Answer::Reached(Result::Removed {
+            destination: destination(),
+            record_id: record(),
+            removed_record_id: "00000002".into(),
+            generation: 1,
+        })),
+        UnignoreAnswerKind::AlreadyRemoved => Ok(Answer::Reached(Result::AlreadyRemoved {
+            destination: destination(),
+            record_id: record(),
+            generation: 1,
+        })),
+        UnignoreAnswerKind::NotIgnored => Ok(Answer::Reached(Result::NotIgnored {
+            destination: destination(),
+            generation: 1,
+        })),
+        UnignoreAnswerKind::Superseded => Ok(Answer::Reached(Result::Superseded {
+            destination: destination(),
+            record_id: "0000000a".into(),
+            generation: 1,
+        })),
+        UnignoreAnswerKind::Declared => Ok(Answer::Reached(Result::Declared {
+            destination: destination(),
+            tool: "agy".into(),
+            source: "session".into(),
+        })),
+        UnignoreAnswerKind::Project => Ok(Answer::Reached(Result::Project {
+            destination: destination(),
+            record_id: record(),
+        })),
+        UnignoreAnswerKind::Ending => Ok(Answer::Reached(Result::Ending {
+            destination: destination(),
+        })),
+        UnignoreAnswerKind::Older => Ok(Answer::Older),
+        UnignoreAnswerKind::Newer => Ok(Answer::Newer),
+        UnignoreAnswerKind::Unsupported => Ok(Answer::Unsupported),
+        UnignoreAnswerKind::Unreachable => Ok(Answer::Unreachable),
+        UnignoreAnswerKind::Unknown => Ok(Answer::Unknown),
+        UnignoreAnswerKind::Error => Err(anyhow::anyhow!("transport down")),
+    }
+}
+
+const UNIGNORE_ANSWER_KINDS: [UnignoreAnswerKind; 13] = [
+    UnignoreAnswerKind::Removed,
+    UnignoreAnswerKind::AlreadyRemoved,
+    UnignoreAnswerKind::NotIgnored,
+    UnignoreAnswerKind::Superseded,
+    UnignoreAnswerKind::Declared,
+    UnignoreAnswerKind::Project,
+    UnignoreAnswerKind::Ending,
+    UnignoreAnswerKind::Older,
+    UnignoreAnswerKind::Newer,
+    UnignoreAnswerKind::Unsupported,
+    UnignoreAnswerKind::Unreachable,
+    UnignoreAnswerKind::Unknown,
+    UnignoreAnswerKind::Error,
+];
+
+#[derive(Clone, Copy, Debug)]
+enum UnignoreCase {
+    Unavailable,
+    NoActive,
+    Listed(&'static str),
+    Answer(UnignoreAnswerKind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedUnignore {
+    Unavailable,
+    NoActive,
+    Ended,
+    CannotConfirm,
+    Answered(UnignoreAnswerKind),
+    Failed,
+}
+
+impl UnignoreCase {
+    fn expected_session(self) -> ExpectedUnignore {
+        match self {
+            Self::Unavailable => ExpectedUnignore::Unavailable,
+            Self::NoActive => ExpectedUnignore::NoActive,
+            Self::Listed("ended") => ExpectedUnignore::Ended,
+            Self::Listed(_) => ExpectedUnignore::CannotConfirm,
+            Self::Answer(UnignoreAnswerKind::Error) => ExpectedUnignore::Failed,
+            Self::Answer(kind) => ExpectedUnignore::Answered(kind),
+        }
+    }
+
+    fn expect_calls(self) -> usize {
+        match self {
+            Self::Answer(_) => 1,
+            _ => 0,
+        }
+    }
+
+    fn expect_before(self) -> bool {
+        !matches!(self, Self::Unavailable | Self::NoActive)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreCase {
+    Removed,
+    Absent,
+    Err,
+}
+
+const STORE_CASES: [StoreCase; 3] = [StoreCase::Removed, StoreCase::Absent, StoreCase::Err];
+
+fn store_view(
+    fixture: &Fixture,
+    store: StoreCase,
+    name: &IgnoredName,
+) -> crate::ignores::ProjectIgnoreView {
+    fixture.reset_store();
+    if store == StoreCase::Removed {
+        let view = fixture.view();
+        view.handle()
+            .record_path(
+                fixture.project_id.as_str(),
+                fixture.project.path(),
+                name,
+                &RecordId::generate(),
+                NOW,
+            )
+            .unwrap();
+    }
+    let view = fixture.view();
+    if store == StoreCase::Err {
+        std::fs::create_dir(fixture.store_dir.join(LOCK_FILE)).unwrap();
+    }
+    view
+}
+
+fn check_unignore_project(
+    fixture: &Fixture,
+    name: &IgnoredName,
+    store: StoreCase,
+    with_project: bool,
+    project: Option<
+        Result<crate::ignores::store::ForgetOutcome, crate::ignores::store::WriteError>,
+    >,
+    marker: &str,
+) {
+    let view = fixture.view();
+    if !with_project {
+        assert!(project.is_none(), "project must not be attempted; {marker}");
+        if store == StoreCase::Removed {
+            assert!(
+                view.get(name).is_some(),
+                "project record must survive; {marker}"
+            );
+        } else {
+            assert!(
+                view.get(name).is_none(),
+                "project must stay empty; {marker}"
+            );
+        }
+        return;
+    }
+    let result = project.unwrap_or_else(|| panic!("expected project attempt; {marker}"));
+    match store {
+        StoreCase::Removed => {
+            assert!(
+                matches!(result, Ok(crate::ignores::store::ForgetOutcome::Removed(_))),
+                "expected Removed, got {result:?}; {marker}"
+            );
+            assert!(
+                view.get(name).is_none(),
+                "project record must be gone; {marker}"
+            );
+        }
+        StoreCase::Absent => {
+            assert!(
+                matches!(result, Ok(crate::ignores::store::ForgetOutcome::Unchanged)),
+                "expected Unchanged, got {result:?}; {marker}"
+            );
+            assert!(
+                view.get(name).is_none(),
+                "project must stay empty; {marker}"
+            );
+        }
+        StoreCase::Err => {
+            assert!(
+                result.is_err(),
+                "expected store failure, got {result:?}; {marker}"
+            );
+            assert!(
+                view.get(name).is_none(),
+                "failed store must stay unchanged; {marker}"
+            );
+        }
+    }
+}
+
+fn run_unignore_case(
+    fixture: &Fixture,
+    name: &IgnoredName,
+    case: UnignoreCase,
+    with_project: bool,
+    store: StoreCase,
+    marker: &str,
+) {
+    let view = store_view(fixture, store, name);
+    let error = anyhow::anyhow!("sessions directory unavailable");
+    let (discovery, roster, dir, transport) = match case {
+        UnignoreCase::Unavailable => {
+            let discovery = Discovery::absent();
+            let roster = SessionRoster::of(&discovery, 0);
+            (
+                discovery,
+                roster,
+                Some(&fixture.sessions),
+                FakeIgnoreTransport::default(),
+            )
+        }
+        UnignoreCase::NoActive => {
+            let discovery = Discovery::absent();
+            let roster = SessionRoster::of(&discovery, 0);
+            (
+                discovery,
+                roster,
+                Some(&fixture.sessions),
+                FakeIgnoreTransport::default(),
+            )
+        }
+        UnignoreCase::Listed(state) => {
+            let (discovery, dir) = if state == "running_no_dir" {
+                (discovery_for("running", None), None)
+            } else {
+                (discovery_for(state, None), Some(&fixture.sessions))
+            };
+            let roster = SessionRoster::of(&discovery, 0);
+            (discovery, roster, dir, FakeIgnoreTransport::default())
+        }
+        UnignoreCase::Answer(kind) => {
+            let discovery = discovery_for("running", None);
+            let roster = SessionRoster::of(&discovery, 0);
+            (
+                discovery,
+                roster,
+                Some(&fixture.sessions),
+                FakeIgnoreTransport::with_unignore_answer(unignore_answer_for(kind)),
+            )
+        }
+    };
+    let sid = SessionId::parse(SID).unwrap();
+    let sessions = match case {
+        UnignoreCase::Unavailable => UnignoreSessions::Unavailable(&error),
+        UnignoreCase::Listed(_) => UnignoreSessions::Listed {
+            dir,
+            roster: &roster,
+            discovery: &discovery,
+            wanted: Some(&sid),
+        },
+        _ => UnignoreSessions::Listed {
+            dir,
+            roster: &roster,
+            discovery: &discovery,
+            wanted: None,
+        },
+    };
+    let scope = if with_project {
+        UnignoreScope::Both(sessions)
+    } else {
+        UnignoreScope::SessionOnly(sessions)
+    };
+    let request = UnignoreRequest {
+        project: &fixture.project,
+        project_ignores: &view,
+        name,
+        scope,
+    };
+    let mut before_called = false;
+    let report = unignore_with_transport(
+        request,
+        &mut |_| {
+            before_called = true;
+            Ok(())
+        },
+        &transport,
+    )
+    .unwrap();
+    assert_eq!(before_called, case.expect_before(), "before hook; {marker}");
+    assert_eq!(
+        transport.calls(),
+        case.expect_calls(),
+        "socket calls; {marker}"
+    );
+    let UnignoreOutcome::Attempted { session, project } = report.outcome else {
+        panic!("expected Attempted; {marker}");
+    };
+    match (case.expected_session(), session) {
+        (ExpectedUnignore::Unavailable, Some(SessionUnignore::SessionsUnavailable(actual))) => {
+            assert!(
+                std::ptr::eq(actual, &error),
+                "unavailable must carry the error; {marker}"
+            );
+        }
+        (ExpectedUnignore::NoActive, Some(SessionUnignore::NoActiveSession)) => {}
+        (
+            ExpectedUnignore::Ended,
+            Some(SessionUnignore::Targeted {
+                result: TargetedUnignore::Ended,
+                ..
+            }),
+        ) => {}
+        (
+            ExpectedUnignore::CannotConfirm,
+            Some(SessionUnignore::Targeted {
+                result: TargetedUnignore::CannotConfirm,
+                ..
+            }),
+        ) => {}
+        (
+            ExpectedUnignore::Answered(kind),
+            Some(SessionUnignore::Targeted {
+                result: TargetedUnignore::Answered { answer, .. },
+                ..
+            }),
+        ) => {
+            assert_eq!(
+                answer,
+                unignore_answer_for(kind).unwrap(),
+                "answer; {marker}"
+            );
+        }
+        (
+            ExpectedUnignore::Failed,
+            Some(SessionUnignore::Targeted {
+                result: TargetedUnignore::Failed { error, .. },
+                ..
+            }),
+        ) => {
+            assert!(
+                error.to_string().contains("transport down"),
+                "failed error; {marker}"
+            );
+        }
+        (expected, actual) => panic!("expected {expected:?}, got {actual:?}; {marker}"),
+    }
+    check_unignore_project(fixture, name, store, with_project, project, marker);
+}
+
+#[test]
+fn unignore_attempts_both_halves() {
+    let fixture = Fixture::new();
+    let name = IgnoredName::parse("quiet.example").unwrap();
+    let mut cases = vec![
+        UnignoreCase::Unavailable,
+        UnignoreCase::NoActive,
+        UnignoreCase::Listed("ended"),
+    ];
+    for state in [
+        "running_no_dir",
+        "not_responding",
+        "running_no_socket",
+        "ended_unclean",
+    ] {
+        cases.push(UnignoreCase::Listed(state));
+    }
+    for kind in UNIGNORE_ANSWER_KINDS {
+        cases.push(UnignoreCase::Answer(kind));
+    }
+    assert_eq!(cases.len(), 20);
+    for case in cases {
+        for with_project in [true, false] {
+            for store in STORE_CASES {
+                let mut marker = format!("{case:?} project {with_project} store {store:?}");
+                if case.expected_session() == ExpectedUnignore::CannotConfirm {
+                    marker.push_str(" row:unignore-skips-project-after-session-failure");
+                }
+                run_unignore_case(&fixture, &name, case, with_project, store, &marker);
+            }
+        }
+    }
+}
+
+#[test]
+fn unignore_project_only_contacts_no_session() {
+    let fixture = Fixture::new();
+    let name = IgnoredName::parse("quiet.example").unwrap();
+    for store in STORE_CASES {
+        let view = store_view(&fixture, store, &name);
+        let transport = FakeIgnoreTransport::default();
+        let mut before_called = false;
+        let request = UnignoreRequest {
+            project: &fixture.project,
+            project_ignores: &view,
+            name: &name,
+            scope: UnignoreScope::ProjectOnly,
+        };
+        let report = unignore_with_transport(
+            request,
+            &mut |_| {
+                before_called = true;
+                Ok(())
+            },
+            &transport,
+        )
+        .unwrap();
+        let marker = format!("store {store:?}");
+        assert!(
+            report.siblings.is_none(),
+            "project-only has no siblings; {marker}"
+        );
+        let UnignoreOutcome::Attempted { session, project } = report.outcome else {
+            panic!("expected Attempted; {marker}");
+        };
+        assert!(
+            session.is_none(),
+            "project-only contacts no session; {marker}"
+        );
+        assert!(!before_called, "before must not run; {marker}");
+        assert_eq!(transport.calls(), 0, "no socket calls; {marker}");
+        check_unignore_project(&fixture, &name, store, true, project, &marker);
+    }
+}
+
+#[test]
+fn an_unclear_unignore_attempts_neither_half() {
+    let fixture = Fixture::new();
+    let name = IgnoredName::parse("quiet.example").unwrap();
+    let unknown = SessionId::parse("cccccccc").unwrap();
+    let other_id = SessionId::parse(OTHER_SID).unwrap();
+    let sid = SessionId::parse(SID).unwrap();
+
+    let mut two_active = discovery_for("running", None);
+    two_active.live.push(snapshot_for(
+        OTHER_SID,
+        "running",
+        vec![host_entry(RID, None)],
+    ));
+    let mut active_and_unlogged = discovery_for("running", None);
+    active_and_unlogged.unresponsive.push(other_id.clone());
+
+    enum ExpectedUnclear {
+        Unknown(SessionId),
+        Ambiguous(Vec<(SessionId, SessionState)>),
+    }
+    let patterns: Vec<(&str, Discovery, Option<SessionId>, ExpectedUnclear)> = vec![
+        (
+            "unknown ID",
+            discovery_for("running", None),
+            Some(unknown.clone()),
+            ExpectedUnclear::Unknown(unknown.clone()),
+        ),
+        (
+            "two active",
+            two_active,
+            None,
+            ExpectedUnclear::Ambiguous(vec![
+                (sid.clone(), SessionState::Running),
+                (other_id.clone(), SessionState::Running),
+            ]),
+        ),
+        (
+            "active plus unlogged not-responding",
+            active_and_unlogged,
+            None,
+            ExpectedUnclear::Ambiguous(vec![
+                (sid.clone(), SessionState::Running),
+                (other_id.clone(), SessionState::NotResponding),
+            ]),
+        ),
+    ];
+
+    for (label, discovery, wanted, expected_unclear) in patterns {
+        let roster = SessionRoster::of(&discovery, 0);
+        let view = store_view(&fixture, StoreCase::Removed, &name);
+        let bytes_before = std::fs::read(fixture.store_file()).unwrap();
+        let transport = FakeIgnoreTransport::default();
+        let mut before_called = false;
+        let request = UnignoreRequest {
+            project: &fixture.project,
+            project_ignores: &view,
+            name: &name,
+            scope: UnignoreScope::Both(UnignoreSessions::Listed {
+                dir: Some(&fixture.sessions),
+                roster: &roster,
+                discovery: &discovery,
+                wanted: wanted.as_ref(),
+            }),
+        };
+        let report = unignore_with_transport(
+            request,
+            &mut |_| {
+                before_called = true;
+                Ok(())
+            },
+            &transport,
+        )
+        .unwrap();
+        let marker = label;
+        assert!(!before_called, "before not called; {marker}");
+        assert_eq!(transport.calls(), 0, "no socket calls; {marker}");
+        assert!(report.siblings.is_none(), "no siblings; {marker}");
+        match (expected_unclear, report.outcome) {
+            (
+                ExpectedUnclear::Unknown(expected),
+                UnignoreOutcome::Unclear(UnclearTarget::UnknownSession { given }),
+            ) => {
+                assert_eq!(given, expected, "unknown session; {marker}");
+            }
+            (
+                ExpectedUnclear::Ambiguous(expected),
+                UnignoreOutcome::Unclear(UnclearTarget::Ambiguous { active }),
+            ) => {
+                let actual: Vec<(SessionId, SessionState)> =
+                    active.into_iter().map(|s| (s.id, s.state)).collect();
+                assert_eq!(actual, expected, "ambiguous active set; {marker}");
+            }
+            (_, other) => panic!("expected Unclear, got {other:?}; {marker}"),
+        }
+        assert_eq!(
+            std::fs::read(fixture.store_file()).unwrap(),
+            bytes_before,
+            "store unchanged; {marker}"
+        );
+    }
+
+    // Failing `before` stops both halves and leaves the store untouched.
+    let discovery = discovery_for("running", None);
+    let roster = SessionRoster::of(&discovery, 0);
+    let view = store_view(&fixture, StoreCase::Removed, &name);
+    let bytes_before = std::fs::read(fixture.store_file()).unwrap();
+    let transport = FakeIgnoreTransport::default();
+    let mut before_calls = 0;
+    let request = UnignoreRequest {
+        project: &fixture.project,
+        project_ignores: &view,
+        name: &name,
+        scope: UnignoreScope::Both(UnignoreSessions::Listed {
+            dir: Some(&fixture.sessions),
+            roster: &roster,
+            discovery: &discovery,
+            wanted: None,
+        }),
+    };
+    let error = unignore_with_transport(
+        request,
+        &mut |_| {
+            before_calls += 1;
+            anyhow::bail!("before failed")
+        },
+        &transport,
+    )
+    .err()
+    .expect("failing before must return an error");
+    assert!(error.to_string().contains("before failed"));
+    assert_eq!(before_calls, 1);
+    assert_eq!(transport.calls(), 0);
+    assert_eq!(
+        std::fs::read(fixture.store_file()).unwrap(),
+        bytes_before,
+        "failing before leaves store unchanged"
+    );
 }

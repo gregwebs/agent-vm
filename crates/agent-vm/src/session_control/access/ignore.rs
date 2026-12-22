@@ -17,7 +17,7 @@ use crate::ignores::{
 use crate::project::ProjectDir;
 use crate::refusal::log::SessionsDir;
 use crate::refusal::{RefusalEntry, RefusalId, SessionId};
-use crate::session_control::SessionIgnoreAnswer;
+use crate::session_control::{SessionIgnoreAnswer, SessionUnignoreAnswer};
 
 pub(crate) struct IgnoreRequest<'a> {
     pub(crate) dir: Option<&'a SessionsDir>,
@@ -115,6 +115,13 @@ pub(super) trait IgnoreTransport {
         name: &IgnoredName,
         record: &RecordId,
     ) -> anyhow::Result<SessionIgnoreAnswer>;
+
+    fn unignore(
+        &self,
+        path: &Path,
+        name: &IgnoredName,
+        record: &RecordId,
+    ) -> anyhow::Result<SessionUnignoreAnswer>;
 }
 
 pub(super) struct SessionControlTransport;
@@ -128,6 +135,15 @@ impl IgnoreTransport for SessionControlTransport {
         record: &RecordId,
     ) -> anyhow::Result<SessionIgnoreAnswer> {
         crate::session_control::ignore_destination(path, refusal, name, record)
+    }
+
+    fn unignore(
+        &self,
+        path: &Path,
+        name: &IgnoredName,
+        record: &RecordId,
+    ) -> anyhow::Result<SessionUnignoreAnswer> {
+        crate::session_control::unignore_destination(path, name, record)
     }
 }
 

@@ -562,6 +562,7 @@ pub(crate) type BeforeChange<'a> = &'a mut dyn FnMut(&SiblingContext) -> anyhow:
 pub(crate) mod allow;
 pub(crate) mod ignore;
 pub(crate) mod revoke;
+pub(crate) mod unignore;
 pub(crate) use allow::{AllowOutcome, AllowReport, AllowRequest, GrantLiveOutcome, allow};
 pub(crate) use ignore::{
     AcceptedIgnore, IgnoreNotAccepted, IgnoreOutcome, IgnoreRequest, IgnoreScope, ignore,
@@ -574,6 +575,10 @@ pub(crate) use revoke::{
 #[cfg(test)]
 pub(crate) use revoke::{
     prepare_durable_revoke_at_state_root, set_prepare_after_open_hook_for_tests,
+};
+pub(crate) use unignore::{
+    SessionUnignore, TargetedUnignore, UnclearTarget, UnignoreOutcome, UnignoreRequest,
+    UnignoreScope, UnignoreSessions, unignore,
 };
 
 #[cfg(test)]
