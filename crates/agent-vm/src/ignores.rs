@@ -41,7 +41,7 @@ pub(crate) const MAX_IGNORES: usize = 64;
 /// `,"ignored":{"tool":"` (20) + a 64-byte label of escaped quote/backslash bytes
 /// (128) + `","count":` (10) + 20 digits + `}` (1). A marked row has no
 /// credential fields, so this is the whole difference between a row with a mark
-/// and the same row without one. Session marks are never encoded in a raw row, so
+/// and the same row without one. Session ignores are never encoded in a raw row, so
 /// no production guard measures in terms of this constant: path 3 bounds the raw
 /// candidate by `MAX_ENCODED_ENTRY_BYTES` alone. The tests assert the number
 /// against a real encode rather than trusting the arithmetic.

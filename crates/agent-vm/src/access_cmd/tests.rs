@@ -6136,7 +6136,7 @@ async fn session_ignore_unignore_transaction_leaves_authority_unchanged() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn project_ignore_store_write_failure_names_path_once_and_keeps_session_mark() {
+async fn project_ignore_store_write_failure_names_path_once_and_keeps_session_ignore() {
     let root = tempfile::tempdir().unwrap();
     let live = start_live(root.path()).await;
     let id = ingest_sni_denial(&live, "store-failure.example");
@@ -6151,7 +6151,7 @@ async fn project_ignore_store_write_failure_names_path_once_and_keeps_session_ma
     let project_ignores = crate::ignores::store::view_at_for_tests(&store_dir, &project_id);
     assert!(project_ignores.notice().is_none());
     // After a healthy/absent read, make the lock path a directory so the write
-    // fails while the launcher has already accepted the session mark.
+    // fails while the launcher has already accepted the session ignore.
     std::fs::create_dir(store_dir.join(crate::ignores::store::LOCK_FILE)).unwrap();
 
     let args = Args {
@@ -6188,7 +6188,7 @@ async fn project_ignore_store_write_failure_names_path_once_and_keeps_session_ma
             .snapshot()
             .ignore_cutoffs
             .contains_key(&name),
-        "the accepted session mark persists despite the store failure"
+        "the accepted session ignore persists despite the store failure"
     );
     assert!(
         !store_file.exists(),
@@ -6256,6 +6256,58 @@ fn ignore_store_dir(root: &Path) -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     dir
+}
+
+fn seed_project_ignore(root: &Path, destination: &str) -> std::path::PathBuf {
+    use crate::ignores::store::Handle;
+    use crate::ignores::{IgnoredName, RecordId};
+    let store_dir = ignore_store_dir(root);
+    let project = live_project(root);
+    let project_id = crate::image_pin::ProjectId::of(&project);
+    let name = IgnoredName::parse(destination).unwrap();
+    Handle::at_for_tests(&store_dir)
+        .record_path(
+            project_id.as_str(),
+            project.path(),
+            &name,
+            &RecordId::generate(),
+            NOW,
+        )
+        .unwrap();
+    store_dir
+}
+
+fn project_ignore_view(root: &Path, store_dir: &Path) -> crate::ignores::ProjectIgnoreView {
+    let project = live_project(root);
+    let project_id = crate::image_pin::ProjectId::of(&project);
+    crate::ignores::store::view_at_for_tests(store_dir, &project_id)
+}
+
+fn project_ignore_present(root: &Path, store_dir: &Path, destination: &str) -> bool {
+    let name = crate::ignores::IgnoredName::parse(destination).unwrap();
+    project_ignore_view(root, store_dir)
+        .records()
+        .any(|record| record.destination() == &name)
+}
+
+fn unignore_args(destination: &str, session_only: bool, session: Option<&str>) -> AccessSubcommand {
+    AccessSubcommand::Unignore(UnignoreArgs {
+        destination: destination.to_owned(),
+        project: false,
+        session_only,
+        session: session.map(str::to_owned),
+    })
+}
+
+fn spawn_silent_socket(dir: &SessionsDir, id: &str) -> tokio::task::JoinHandle<()> {
+    let id = SessionId::parse(id).unwrap();
+    let listener = tokio::net::UnixListener::bind(dir.socket_path(&id)).unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6374,7 +6426,7 @@ async fn ignore_commands_report_declared_and_ending_without_changing_authority()
     .await;
     assert_eq!(status, 1, "{err}");
     assert!(
-        err.contains("is ending and cannot change its ignores; nothing changed"),
+        err.contains("is ending and cannot change its ignores; the session is unchanged"),
         "{err}"
     );
     live.finish().await;
@@ -6487,7 +6539,8 @@ async fn project_owned_ignore_is_reported_and_removed_without_unignoring_the_liv
     .await;
     assert_eq!(status, 1, "{err}");
     assert!(
-        err.contains("owned by the project ignore store") && err.contains("relaunch"),
+        err.contains("owned by the project ignore store")
+            && err.contains("remove the record with --project, then relaunch"),
         "{err}"
     );
     live.finish().await;
@@ -6554,6 +6607,34 @@ async fn session_ignore_retries_are_idempotent_and_leave_allowances_bytes_identi
     assert_eq!(status, 0, "{out}{err}");
     assert!(out.contains("is not ignored in session"), "{out}");
 
+    let store_dir = seed_project_ignore(root.path(), "quiet.example");
+    assert!(project_ignore_present(
+        root.path(),
+        &store_dir,
+        "quiet.example"
+    ));
+    let project_ignores = project_ignore_view(root.path(), &store_dir);
+    let (status, out, err) = run_command_with_project_ignores(
+        root.path(),
+        unignore_args("quiet.example", false, None),
+        project_ignores,
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        !out.contains("no project ignore for quiet.example is recorded"),
+        "{out}"
+    );
+    assert!(
+        out.contains("removed project ignore quiet.example"),
+        "{out}"
+    );
+    assert!(!project_ignore_present(
+        root.path(),
+        &store_dir,
+        "quiet.example"
+    ));
+
     assert_eq!(
         std::fs::read(&allowances_file).unwrap(),
         before_bytes,
@@ -6608,7 +6689,7 @@ async fn damaged_project_store_is_named_once_untouched_and_blocks_project_writes
             .snapshot()
             .ignore_cutoffs
             .contains_key(&name),
-        "the accepted session mark persists after the store failure"
+        "the accepted session ignore persists after the store failure"
     );
     assert!(err.contains("could not record the project ignore"), "{err}");
     assert_eq!(
@@ -6663,6 +6744,536 @@ async fn damaged_project_store_is_named_once_untouched_and_blocks_project_writes
     assert_eq!(std::fs::read(&file).unwrap(), corrupt);
     live2.finish().await;
     live.finish().await;
+}
+
+fn write_session_in_state(
+    root: &Path,
+    state: &str,
+    id: &str,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let dir = session_dir(root);
+    let mut snap = snapshot(id, NOW - 10_000, Vec::new());
+    let silent = match state {
+        "ended" => {
+            snap.info.socket = false;
+            snap.ended_ms = Some(NOW - 1_000);
+            None
+        }
+        "ended_unclean" => {
+            snap.info.socket = false;
+            None
+        }
+        "no_socket" => {
+            snap.info.socket = false;
+            snap.heartbeat_ms = Some(NOW - 1_000);
+            None
+        }
+        "not_responding" => {
+            snap.info.socket = true;
+            Some(spawn_silent_socket(&dir, id))
+        }
+        _ => unreachable!(),
+    };
+    dir.write(&snap, NOW).unwrap();
+    silent
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unignore_attempts_the_project_record_when_the_session_cannot_confirm() {
+    for state in ["ended", "ended_unclean", "no_socket", "not_responding"] {
+        let root = tempfile::tempdir().unwrap();
+        let id = "00000001";
+        let silent = write_session_in_state(root.path(), state, id);
+        let store_dir = seed_project_ignore(root.path(), "quiet.example");
+        let view = project_ignore_view(root.path(), &store_dir);
+        let (status, out, err) = run_command_with_project_ignores(
+            root.path(),
+            unignore_args("quiet.example", false, Some(id)),
+            view,
+        )
+        .await;
+        let text = format!("{out}{err}");
+        let expected = if state == "ended" { 0 } else { 1 };
+        assert_eq!(status, expected, "{state}: {text}");
+        if state == "ended" {
+            assert!(out.contains("has ended"), "{state}: {out}");
+            assert!(err.is_empty(), "{state}: {err}");
+        } else {
+            assert!(err.contains("cannot confirm"), "{state}: {err}");
+            assert!(err.contains("the session is unchanged"), "{state}: {err}");
+            assert!(!out.contains("cannot confirm"), "{state}: {out}");
+            assert!(!out.contains("the session is unchanged"), "{state}: {out}");
+        }
+        assert!(!text.contains("nothing changed"), "{state}: {text}");
+        assert!(
+            !project_ignore_present(root.path(), &store_dir, "quiet.example"),
+            "{state}: the project record must be deleted"
+        );
+        if let Some(task) = silent {
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unignore_session_only_never_touches_the_project_record() {
+    for state in ["ended", "ended_unclean", "no_socket", "not_responding"] {
+        let root = tempfile::tempdir().unwrap();
+        let id = "00000001";
+        let silent = write_session_in_state(root.path(), state, id);
+        let store_dir = seed_project_ignore(root.path(), "quiet.example");
+        let store_file = store_dir.join(crate::ignores::store::FILE);
+        let before = std::fs::read(&store_file).unwrap();
+        let view = project_ignore_view(root.path(), &store_dir);
+        let (status, out, err) = run_command_with_project_ignores(
+            root.path(),
+            unignore_args("quiet.example", true, Some(id)),
+            view,
+        )
+        .await;
+        let text = format!("{out}{err}");
+        let expected = if state == "ended" { 0 } else { 1 };
+        assert_eq!(status, expected, "{state}: {text}");
+        if state == "ended" {
+            assert!(err.is_empty(), "{state}: {err}");
+        } else {
+            assert!(err.contains("cannot confirm"), "{state}: {err}");
+            assert!(err.contains("the session is unchanged"), "{state}: {err}");
+            assert!(!out.contains("cannot confirm"), "{state}: {out}");
+        }
+        assert!(!text.contains("nothing changed"), "{state}: {text}");
+        assert_eq!(std::fs::read(&store_file).unwrap(), before, "{state}");
+        assert!(
+            project_ignore_present(root.path(), &store_dir, "quiet.example"),
+            "{state}: the project record must be kept"
+        );
+        if let Some(task) = silent {
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unignore_names_sibling_sessions_before_and_after() {
+    let root = tempfile::tempdir().unwrap();
+    let target = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let sibling = start_fixture(root.path(), Some(Arc::new(Updater::default()).handle())).await;
+    let row = ingest_sni_denial(&target, "quiet.example");
+    let sid = target.id().as_str().to_owned();
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Ignore(IgnoreArgs {
+            id: row,
+            project: false,
+            session: Some(sid.clone()),
+        }),
+        &live_view(root.path()),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Unignore(UnignoreArgs {
+            destination: "quiet.example".to_owned(),
+            project: false,
+            session_only: true,
+            session: Some(sid),
+        }),
+        &live_view(root.path()),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    let sibling_id = sibling.id().as_str();
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|line| line.contains("sibling sessions"))
+        .collect();
+    assert_eq!(lines.len(), 2, "named before and after: {out}");
+    assert!(
+        lines[0].starts_with("sibling sessions (not targeted; unchanged until relaunch): ")
+            && lines[0].contains(&format!("{sibling_id} (running)")),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].starts_with("sibling sessions still unchanged until relaunch (session ignore is ")
+            && lines[1].contains(&format!("{sibling_id} (running)")),
+        "{lines:?}"
+    );
+    assert!(
+        sibling
+            .refusals()
+            .unwrap()
+            .snapshot()
+            .ignore_cutoffs
+            .is_empty(),
+        "the sibling's session ignores are untouched"
+    );
+    target.finish().await;
+    sibling.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unignore_of_a_declared_name_still_removes_the_project_record() {
+    let root = tempfile::tempdir().unwrap();
+    let live = start_live_ignoring(root.path(), &[("declared.example", "agy")]).await;
+    let _ = ingest_sni_denial(&live, "declared.example");
+    let sid = live.id().as_str().to_owned();
+    let store_dir = seed_project_ignore(root.path(), "declared.example");
+    let view = project_ignore_view(root.path(), &store_dir);
+    let (status, out, err) = run_command_with_project_ignores(
+        root.path(),
+        unignore_args("declared.example", false, Some(&sid)),
+        view,
+    )
+    .await;
+    let text = format!("{out}{err}");
+    assert_eq!(status, 1, "{text}");
+    assert!(text.contains("declared by tool agy"), "{text}");
+    assert!(!text.contains("nothing changed"), "{text}");
+    assert!(
+        !project_ignore_present(root.path(), &store_dir, "declared.example"),
+        "the project record must be deleted"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unignore_reports_a_store_failure_beside_a_removed_session_ignore() {
+    let root = tempfile::tempdir().unwrap();
+    let live = start_live(root.path()).await;
+    let id = ingest_sni_denial(&live, "store-failure.example");
+    let sid = live.id().as_str().to_owned();
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Ignore(IgnoreArgs {
+            id,
+            project: false,
+            session: Some(sid.clone()),
+        }),
+        &empty_view(),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    let store_dir = seed_project_ignore(root.path(), "store-failure.example");
+    let lock = store_dir.join(crate::ignores::store::LOCK_FILE);
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let view = project_ignore_view(root.path(), &store_dir);
+    let (status, out, err) = run_command_with_project_ignores(
+        root.path(),
+        unignore_args("store-failure.example", false, Some(&sid)),
+        view,
+    )
+    .await;
+    let text = format!("{out}{err}");
+    assert_eq!(status, 1, "{text}");
+    assert!(
+        out.contains("unignored store-failure.example for session"),
+        "{text}"
+    );
+    assert!(
+        err.contains("could not delete the project ignore"),
+        "{text}"
+    );
+    assert!(!text.contains("nothing changed"), "{text}");
+    assert!(
+        project_ignore_present(root.path(), &store_dir, "store-failure.example"),
+        "the project record must be kept on store failure"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unignore_reports_a_failed_connect_as_session_unchanged() {
+    let id = SessionId::parse("00000001").unwrap();
+    for session_only in [false, true] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = report_unignore_answer(
+            &mut out,
+            &mut err,
+            &id,
+            SessionState::Running,
+            "quiet.example",
+            "record",
+            crate::session_control::SessionUnignoreAnswer::Unreachable,
+            session_only,
+        )
+        .unwrap();
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let err = String::from_utf8(err).unwrap();
+        assert!(
+            err.contains("connecting failed; the session is unchanged"),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unclear_unignore_changes_neither_half() {
+    let root = tempfile::tempdir().unwrap();
+    let live = start_live(root.path()).await;
+    let id = ingest_sni_denial(&live, "kept.example");
+    let sid = live.id().as_str().to_owned();
+    let name = crate::ignores::IgnoredName::parse("kept.example").unwrap();
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Ignore(IgnoreArgs {
+            id,
+            project: false,
+            session: Some(sid.clone()),
+        }),
+        &empty_view(),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+
+    let dir = session_dir(root.path());
+    let mut second = snapshot("0000000b", NOW - 10_000, Vec::new());
+    second.info.socket = false;
+    second.heartbeat_ms = Some(NOW - 1_000);
+    dir.write(&second, NOW).unwrap();
+
+    let store_dir = seed_project_ignore(root.path(), "kept.example");
+    let store_file = store_dir.join(crate::ignores::store::FILE);
+    let before = std::fs::read(&store_file).unwrap();
+    let cases: [(&str, Option<&str>, &str); 4] = [
+        ("http://bad", None, "takes a hostname"),
+        ("kept.example", Some("nope"), "8-hex session ID"),
+        ("kept.example", Some("deadbeef"), "no session deadbeef"),
+        ("kept.example", None, "more than one session is active"),
+    ];
+    for (destination, session, expected) in cases {
+        let view = project_ignore_view(root.path(), &store_dir);
+        let (status, out, err) = run_command_with_project_ignores(
+            root.path(),
+            unignore_args(destination, false, session),
+            view,
+        )
+        .await;
+        let text = format!("{out}{err}");
+        assert_eq!(status, 1, "{destination} {session:?}: {text}");
+        assert!(text.contains(expected), "{destination} {session:?}: {text}");
+        if expected == "more than one session is active" {
+            assert!(text.contains(&sid) && text.contains("0000000b"), "{text}");
+        }
+        assert_eq!(std::fs::read(&store_file).unwrap(), before);
+        assert!(project_ignore_present(
+            root.path(),
+            &store_dir,
+            "kept.example"
+        ));
+    }
+
+    let (status, out, err) =
+        run_command(root.path(), ignores_request(Some(&sid)), &empty_view()).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        out.contains("kept.example") && out.contains("session"),
+        "{out}"
+    );
+    assert!(
+        live.refusals()
+            .unwrap()
+            .snapshot()
+            .ignore_cutoffs
+            .contains_key(&name),
+        "the live session ignore survives"
+    );
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unignore_without_an_active_session_removes_the_project_record() {
+    for ended_unclean in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        if ended_unclean {
+            let dir = session_dir(root.path());
+            let mut snap = snapshot("00000001", NOW - 10_000, Vec::new());
+            snap.info.socket = false;
+            dir.write(&snap, NOW).unwrap();
+        }
+        let store_dir = seed_project_ignore(root.path(), "quiet.example");
+        let view = project_ignore_view(root.path(), &store_dir);
+        let (status, out, err) = run_command_with_project_ignores(
+            root.path(),
+            unignore_args("quiet.example", false, None),
+            view,
+        )
+        .await;
+        let text = format!("{out}{err}");
+        assert_eq!(status, 0, "{text}");
+        assert!(err.is_empty(), "{text}");
+        assert!(
+            out.contains(
+                "no active session was found, so no session ignore for quiet.example was removed"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("removed project ignore quiet.example"),
+            "{out}"
+        );
+        assert!(!text.contains("nothing changed"), "{text}");
+        assert!(!project_ignore_present(
+            root.path(),
+            &store_dir,
+            "quiet.example"
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unignore_finds_a_session_that_is_not_responding_and_missing_from_the_log() {
+    for damaged in [false, true] {
+        for (session_only, session, record_kept) in [
+            (false, None, false),
+            (false, Some("00000009"), false),
+            (true, Some("00000009"), true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = session_dir(root.path());
+            if damaged {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::write(dir.record(), "{not json").unwrap();
+                std::fs::set_permissions(dir.record(), std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+            let silent = spawn_silent_socket(&dir, "00000009");
+            let store_dir = seed_project_ignore(root.path(), "quiet.example");
+            let store_file = store_dir.join(crate::ignores::store::FILE);
+            let before = std::fs::read(&store_file).unwrap();
+            let view = project_ignore_view(root.path(), &store_dir);
+            let (status, out, err) = run_command_with_project_ignores(
+                root.path(),
+                unignore_args("quiet.example", session_only, session),
+                view,
+            )
+            .await;
+            let text = format!("{out}{err}");
+            assert_eq!(
+                status, 1,
+                "damaged={damaged} session_only={session_only}: {text}"
+            );
+            assert!(
+                err.contains("session 00000009 (not responding) cannot confirm"),
+                "damaged={damaged} session_only={session_only}: {err}"
+            );
+            assert!(err.contains("the session is unchanged"), "{err}");
+            assert!(!out.contains("cannot confirm"), "{out}");
+            assert!(!text.contains("nothing changed"), "{text}");
+            if record_kept {
+                assert_eq!(std::fs::read(&store_file).unwrap(), before);
+                assert!(project_ignore_present(
+                    root.path(),
+                    &store_dir,
+                    "quiet.example"
+                ));
+            } else {
+                assert!(!project_ignore_present(
+                    root.path(),
+                    &store_dir,
+                    "quiet.example"
+                ));
+            }
+            silent.abort();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unignore_counts_a_not_responding_session_missing_from_the_log_as_active() {
+    let root = tempfile::tempdir().unwrap();
+    let live = start_live(root.path()).await;
+    let id = ingest_sni_denial(&live, "kept.example");
+    let sid = live.id().as_str().to_owned();
+    let (status, out, err) = run_command(
+        root.path(),
+        AccessSubcommand::Ignore(IgnoreArgs {
+            id,
+            project: false,
+            session: Some(sid.clone()),
+        }),
+        &empty_view(),
+    )
+    .await;
+    assert_eq!(status, 0, "{out}{err}");
+    let dir = session_dir(root.path());
+    let silent = spawn_silent_socket(&dir, "00000009");
+    let store_dir = seed_project_ignore(root.path(), "kept.example");
+    let store_file = store_dir.join(crate::ignores::store::FILE);
+    let before = std::fs::read(&store_file).unwrap();
+    let view = project_ignore_view(root.path(), &store_dir);
+    let (status, out, err) = run_command_with_project_ignores(
+        root.path(),
+        unignore_args("kept.example", false, None),
+        view,
+    )
+    .await;
+    let text = format!("{out}{err}");
+    assert_eq!(status, 1, "{text}");
+    assert!(text.contains("more than one session is active"), "{text}");
+    assert!(text.contains(&sid) && text.contains("00000009"), "{text}");
+    assert_eq!(std::fs::read(&store_file).unwrap(), before);
+    assert!(project_ignore_present(
+        root.path(),
+        &store_dir,
+        "kept.example"
+    ));
+    let (status, out, err) =
+        run_command(root.path(), ignores_request(Some(&sid)), &empty_view()).await;
+    assert_eq!(status, 0, "{out}{err}");
+    assert!(
+        out.contains("kept.example") && out.contains("session"),
+        "{out}"
+    );
+    silent.abort();
+    live.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unignore_with_a_damaged_log_reports_only_what_it_found() {
+    for named in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = session_dir(root.path());
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(dir.record(), "{not json").unwrap();
+        std::fs::set_permissions(dir.record(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let store_dir = seed_project_ignore(root.path(), "quiet.example");
+        let store_file = store_dir.join(crate::ignores::store::FILE);
+        let before = std::fs::read(&store_file).unwrap();
+        let view = project_ignore_view(root.path(), &store_dir);
+        let session = named.then_some("00000001");
+        let (status, out, err) = run_command_with_project_ignores(
+            root.path(),
+            unignore_args("quiet.example", false, session),
+            view,
+        )
+        .await;
+        let text = format!("{out}{err}");
+        assert!(err.contains("warning:"), "{text}");
+        if named {
+            assert_eq!(status, 1, "{text}");
+            assert!(err.contains("no session 00000001"), "{text}");
+            assert_eq!(std::fs::read(&store_file).unwrap(), before);
+            assert!(project_ignore_present(
+                root.path(),
+                &store_dir,
+                "quiet.example"
+            ));
+        } else {
+            assert_eq!(status, 0, "{text}");
+            assert!(out.contains("no active session was found"), "{text}");
+            assert!(!project_ignore_present(
+                root.path(),
+                &store_dir,
+                "quiet.example"
+            ));
+        }
+        assert!(!text.contains("nothing changed"), "{text}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

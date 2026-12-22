@@ -68,7 +68,7 @@ Running bare `agent-vm` prints help and exits.
 | `access egress [--session ID]` | Show what a running session may currently reach |
 | `access ignores [--session ID]` | List ignored destinations adopted by running sessions (tool, project, or session) |
 | `access ignore <ID> [--session ID] [--project]` | Suppress announcements for one refused destination (session memory, or project store with `--project`) |
-| `access unignore <DEST> [--session ID] [--project\|--session-only]` | Remove a session ignore mark and/or project ignore record |
+| `access unignore <DEST> [--session ID] [--project\|--session-only]` | Remove session ignore and/or project ignore record |
 | `access revoke <DEST> [--project] [--session-only] [--session ID]` | Revoke an allowance |
 | `config show` | Print effective configuration for this project (offline) |
 | `config diff [SOURCE...]` | Show unapproved changes in pinned sources or `:dockerfile` (offline) |
@@ -485,7 +485,7 @@ agent-vm access allow <ID> --project       # allow for this project
 agent-vm access egress                     # view current session's effective egress
 agent-vm access ignores                    # view ignored hostnames
 agent-vm access ignore <ID> [--project]    # suppress announcements without allowing egress
-agent-vm access unignore <DEST>            # remove session/project ignore marks
+agent-vm access unignore <DEST>            # remove session and project ignores
 agent-vm access revoke <DEST>              # revoke an allowance
 ```
 

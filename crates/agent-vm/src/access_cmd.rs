@@ -21,9 +21,9 @@ use crate::refusal::log::SessionsDir;
 use crate::refusal::{RefusalEntry, RefusalId, SessionId};
 use crate::session::ProjectSession;
 use crate::session_control::access::{
-    AllowOffer, AllowOutcome, AllowReport, AllowRequest, CannotConfirmKind, DurableDelete,
-    DurableRevokeRequest, GrantLiveOutcome, OfferRefusal, RecordedNote, RefusalAction,
-    RevokeOutcome, RevokeProtocol, RevokeRefusal, RevokeRequest, RevokeRoute,
+    AllowOffer, AllowOutcome, AllowReport, AllowRequest, Candidate, CannotConfirmKind,
+    DurableDelete, DurableRevokeRequest, GrantLiveOutcome, OfferRefusal, RecordedNote,
+    RefusalAction, RevokeOutcome, RevokeProtocol, RevokeRefusal, RevokeRequest, RevokeRoute,
     SessionOnlyRevokeRequest, SessionRef, SessionRoster, SessionRow as Row, SessionState,
     SiblingAction, SiblingContext,
 };
@@ -122,13 +122,13 @@ pub(crate) struct IgnoreArgs {
 pub(crate) struct UnignoreArgs {
     /// The destination hostname to unignore
     pub(crate) destination: String,
-    /// Remove the project record (and the session mark unless --session-only)
+    /// Remove only the project record; contacts no session
     #[arg(long, conflicts_with = "session_only")]
     pub(crate) project: bool,
-    /// Remove only this session's in-memory mark; leave the project store alone
+    /// Remove only the session ignore
     #[arg(long, conflicts_with = "project")]
     pub(crate) session_only: bool,
-    /// Which session, when more than one is active
+    /// Which session, when more than one is active; with --project, only its syntax is checked
     #[arg(long, value_name = "ID")]
     pub(crate) session: Option<String>,
 }
@@ -175,7 +175,14 @@ pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Re
     }
     let project = project?;
     let route = command_route(&args);
-    let dir = open_sessions_for_route(&project, &route)?;
+    let (dir, sessions_error) = match open_sessions_for_route(&project, &route) {
+        Ok(dir) => (dir, None),
+        // The project half does not need this directory (ADR-0088).
+        Err(error) if matches!(args.command, Some(AccessSubcommand::Unignore(_))) => {
+            (None, Some(error))
+        }
+        Err(error) => return Err(error),
+    };
     let allowances = match args.command {
         Some(
             AccessSubcommand::Ignores(_)
@@ -196,20 +203,28 @@ pub(crate) fn run(args: Args, project: Result<crate::project::ProjectDir>) -> Re
         crate::ignores::ProjectIgnoreView::empty()
     };
     let now_ms = crate::refusal::feed::now_ms();
-    let ctx = CommandContext::with_directory(&project, dir.as_ref(), &allowances, now_ms, route)?
-        .with_project_ignores(project_ignores);
+    let mut ctx =
+        CommandContext::with_directory(&project, dir.as_ref(), &allowances, now_ms, route)?
+            .with_project_ignores(project_ignores);
+    if let Some(error) = sessions_error {
+        ctx = ctx.with_sessions_error(error);
+    }
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
     run_in(ctx, &args, &mut out, &mut err)
 }
 
 fn opens_eagerly(route: &CommandRoute) -> bool {
-    !matches!(route, CommandRoute::Revoke(RevokeRoute::Durable(_)))
+    !matches!(
+        route,
+        CommandRoute::Revoke(RevokeRoute::Durable(_)) | CommandRoute::UnignoreProject
+    )
 }
 
 /// The one production eager-open decision: every route opens the legacy
 /// sessions directory once except durable revoke, which prepares its own
-/// project-bound observation.
+/// project-bound observation, and `unignore --project`, which contacts no
+/// session.
 fn open_sessions_for_route(
     project: &crate::project::ProjectDir,
     route: &CommandRoute,
@@ -240,6 +255,8 @@ pub(crate) enum CommandRoute {
     Revoke(RevokeRoute),
     Ignores,
     Egress,
+    /// `unignore --project`: the project record alone, so no session is discovered.
+    UnignoreProject,
     Other,
 }
 
@@ -257,6 +274,7 @@ pub(crate) fn command_route(args: &Args) -> CommandRoute {
         }
         Some(AccessSubcommand::Ignores(_)) => CommandRoute::Ignores,
         Some(AccessSubcommand::Egress(_)) => CommandRoute::Egress,
+        Some(AccessSubcommand::Unignore(args)) if args.project => CommandRoute::UnignoreProject,
         Some(
             AccessSubcommand::Allow(_)
             | AccessSubcommand::Allowances(_)
@@ -274,6 +292,7 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) now_ms: i64,
     pub(crate) route: CommandRoute,
     pub(crate) project_ignores: crate::ignores::ProjectIgnoreView,
+    pub(crate) sessions_error: Option<anyhow::Error>,
     #[cfg(test)]
     pub(crate) state_root: Option<&'a std::path::Path>,
 }
@@ -296,6 +315,7 @@ impl<'a> CommandContext<'a> {
             now_ms,
             route,
             project_ignores: crate::ignores::ProjectIgnoreView::empty(),
+            sessions_error: None,
             #[cfg(test)]
             state_root: None,
         })
@@ -306,6 +326,11 @@ impl<'a> CommandContext<'a> {
         project_ignores: crate::ignores::ProjectIgnoreView,
     ) -> Self {
         self.project_ignores = project_ignores;
+        self
+    }
+
+    pub(crate) fn with_sessions_error(mut self, sessions_error: anyhow::Error) -> Self {
+        self.sessions_error = Some(sessions_error);
         self
     }
 
@@ -447,6 +472,12 @@ pub(crate) fn run_in(
             let roster = SessionRoster::of(&discovery, now_ms);
             return run_revoke_session_only_entry(&ctx, args, &roster, out, err);
         }
+        CommandRoute::UnignoreProject => {
+            let Some(AccessSubcommand::Unignore(unignore)) = &args.command else {
+                anyhow::bail!("unignore-project route without an unignore command");
+            };
+            return run_unignore_project(&ctx, unignore, out, err);
+        }
         CommandRoute::Ignores => {
             let discovery = match ctx.dir {
                 Some(dir) => crate::session_control::discover_ignores(dir, now_ms),
@@ -508,7 +539,8 @@ pub(crate) fn run_in(
             return run_ignore(&ctx, &sessions, ignore, out, err);
         }
         Some(AccessSubcommand::Unignore(unignore)) => {
-            return run_unignore(&ctx, &sessions, unignore, out, err);
+            let candidates = roster.candidates(&discovery);
+            return run_unignore(&ctx, &candidates, &sessions, unignore, out, err);
         }
         Some(AccessSubcommand::Egress(_))
         | Some(AccessSubcommand::Ignores(_))
@@ -1048,19 +1080,49 @@ fn report_declared_fallback(out: &mut impl std::io::Write, name: &str, tool: &st
     Ok(0)
 }
 
-fn report_older_launcher(err: &mut impl std::io::Write, sid: &str) -> Result<i32> {
+const NOTHING_CHANGED: &str = "nothing changed";
+const SESSION_UNCHANGED: &str = "the session is unchanged";
+
+/// What a refused change left untouched; `ignore` never writes the project
+/// record without acceptance, while `unignore` names its session half.
+#[derive(Clone, Copy)]
+enum Unchanged {
+    Everything,
+    Session,
+}
+
+impl Unchanged {
+    fn clause(self) -> &'static str {
+        match self {
+            Unchanged::Everything => NOTHING_CHANGED,
+            Unchanged::Session => SESSION_UNCHANGED,
+        }
+    }
+}
+
+fn report_older_launcher(
+    err: &mut impl std::io::Write,
+    sid: &str,
+    unchanged: Unchanged,
+) -> Result<i32> {
     writeln!(
         err,
-        "session {sid} is running an older agent-vm that cannot change session ignores; relaunch it with this agent-vm; nothing changed"
+        "session {sid} is running an older agent-vm that cannot change session ignores; relaunch it with this agent-vm; {}",
+        unchanged.clause()
     )
     .context("writing the older reply")?;
     Ok(1)
 }
 
-fn report_incompatible_launcher(err: &mut impl std::io::Write, sid: &str) -> Result<i32> {
+fn report_incompatible_launcher(
+    err: &mut impl std::io::Write,
+    sid: &str,
+    unchanged: Unchanged,
+) -> Result<i32> {
     writeln!(
         err,
-        "session {sid} is running a newer or incompatible agent-vm; update this agent-vm to change its ignores; nothing changed"
+        "session {sid} is running a newer or incompatible agent-vm; update this agent-vm to change its ignores; {}",
+        unchanged.clause()
     )
     .context("writing the incompatible reply")?;
     Ok(1)
@@ -1070,11 +1132,13 @@ fn report_unreachable_session(
     err: &mut impl std::io::Write,
     sid: &str,
     state: SessionState,
+    unchanged: Unchanged,
 ) -> Result<i32> {
     writeln!(
         err,
-        "could not reach session {sid} ({}): connecting failed; nothing changed",
-        state.label()
+        "could not reach session {sid} ({}): connecting failed; {}",
+        state.label(),
+        unchanged.clause()
     )
     .context("writing the unreachable reply")?;
     Ok(1)
@@ -1200,9 +1264,11 @@ fn report_ignore_answer(
             .context("writing the ending reply")?;
             Ok(1)
         }
-        Answer::Older => report_older_launcher(err, &sid),
-        Answer::Newer | Answer::Unsupported => report_incompatible_launcher(err, &sid),
-        Answer::Unreachable => report_unreachable_session(err, &sid, state),
+        Answer::Older => report_older_launcher(err, &sid, Unchanged::Everything),
+        Answer::Newer | Answer::Unsupported => {
+            report_incompatible_launcher(err, &sid, Unchanged::Everything)
+        }
+        Answer::Unreachable => report_unreachable_session(err, &sid, state, Unchanged::Everything),
         Answer::Unknown => report_unknown_session(err, &sid, record_id),
     }
 }
@@ -1667,6 +1733,7 @@ fn run_ignore_project(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report_unignore_answer(
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
@@ -1675,6 +1742,7 @@ fn report_unignore_answer(
     name: &str,
     record_id: &str,
     answer: crate::session_control::SessionUnignoreAnswer,
+    session_only: bool,
 ) -> Result<i32> {
     use crate::ignores::SessionUnignoreResult;
     use crate::session_control::SessionUnignoreAnswer as Answer;
@@ -1693,43 +1761,54 @@ fn report_unignore_answer(
         Answer::Reached(SessionUnignoreResult::AlreadyRemoved { record_id, .. }) => {
             writeln!(
                 out,
-                "unignored {name_text} for session {sid} was already applied by this request ({}); nothing changed",
-                escape(&record_id)
+                "unignored {name_text} for session {sid} was already applied by this request ({}); {}",
+                escape(&record_id),
+                Unchanged::Session.clause()
             )
             .context("writing the unignore reply")?;
             Ok(0)
         }
         Answer::Reached(SessionUnignoreResult::NotIgnored { .. }) => {
-            writeln!(
-                out,
-                "{name_text} is not ignored in session {sid}; nothing changed"
-            )
-            .context("writing the not-ignored reply")?;
+            writeln!(out, "{name_text} is not ignored in session {sid}")
+                .context("writing the not-ignored reply")?;
             Ok(0)
         }
         Answer::Reached(SessionUnignoreResult::Declared { tool, source, .. }) => {
             writeln!(
                 err,
-                "{name_text} is declared by tool {} in {source}; remove it from that tool's ignore_egress there; nothing changed",
-                escape(&tool)
+                "{name_text} is declared by tool {} in {source}; remove it from that tool's ignore_egress there; {}",
+                escape(&tool),
+                Unchanged::Session.clause()
             )
             .context("writing the declared unignore reply")?;
             Ok(1)
         }
         Answer::Reached(SessionUnignoreResult::Project { record_id, .. }) => {
-            writeln!(
-                err,
-                "{name_text} is owned by the project ignore store (record {}); remove it with --project or relaunch; nothing changed",
-                escape(&record_id)
-            )
-            .context("writing the project unignore reply")?;
-            Ok(1)
+            if session_only {
+                writeln!(
+                    err,
+                    "{name_text} is owned by the project ignore store (record {}); remove the record with --project, then relaunch; {}",
+                    escape(&record_id),
+                    Unchanged::Session.clause()
+                )
+                .context("writing the project unignore refusal")?;
+                Ok(1)
+            } else {
+                writeln!(
+                    out,
+                    "{name_text} is ignored for session {sid} by the project store (record {}); the running session keeps it until relaunch",
+                    escape(&record_id)
+                )
+                .context("writing the project-owned unignore reply")?;
+                Ok(0)
+            }
         }
         Answer::Reached(SessionUnignoreResult::Superseded { record_id, .. }) => {
             writeln!(
                 err,
-                "{name_text}: record {} is no longer current in session {sid}; nothing changed",
-                escape(&record_id)
+                "{name_text}: record {} is no longer current in session {sid}; {}",
+                escape(&record_id),
+                Unchanged::Session.clause()
             )
             .context("writing the superseded reply")?;
             Ok(1)
@@ -1737,30 +1816,130 @@ fn report_unignore_answer(
         Answer::Reached(SessionUnignoreResult::Ending { .. }) => {
             writeln!(
                 err,
-                "session {sid} is ending and cannot change its ignores; nothing changed"
+                "session {sid} is ending and cannot change its ignores; {}",
+                Unchanged::Session.clause()
             )
             .context("writing the ending reply")?;
             Ok(1)
         }
-        Answer::Older => report_older_launcher(err, &sid),
-        Answer::Newer | Answer::Unsupported => report_incompatible_launcher(err, &sid),
-        Answer::Unreachable => report_unreachable_session(err, &sid, state),
+        Answer::Older => report_older_launcher(err, &sid, Unchanged::Session),
+        Answer::Newer | Answer::Unsupported => {
+            report_incompatible_launcher(err, &sid, Unchanged::Session)
+        }
+        Answer::Unreachable => report_unreachable_session(err, &sid, state, Unchanged::Session),
         Answer::Unknown => report_unknown_session(err, &sid, record_id),
     }
+}
+
+fn parse_unignore(
+    args: &UnignoreArgs,
+    err: &mut impl std::io::Write,
+) -> Result<std::result::Result<(crate::ignores::IgnoredName, Option<SessionId>), i32>> {
+    let Ok(wanted) = parse_session_flag(args.session.as_deref(), err)? else {
+        return Ok(Err(1));
+    };
+    let name = match crate::ignores::IgnoredName::parse(&args.destination) {
+        Ok(name) => name,
+        Err(reason) => {
+            writeln!(
+                err,
+                "`<DESTINATION>` takes a hostname (no scheme or port): {reason}"
+            )
+            .context("writing the destination error")?;
+            return Ok(Err(1));
+        }
+    };
+    Ok(Ok((name, wanted)))
+}
+
+fn run_unignore_project(
+    ctx: &CommandContext<'_>,
+    args: &UnignoreArgs,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    let Ok((name, _wanted)) = parse_unignore(args, err)? else {
+        return Ok(1);
+    };
+    unignore_project_store(ctx, &name, out, err)
+}
+
+fn unignore_in_session(
+    dir: Option<&SessionsDir>,
+    target: &Candidate,
+    name: &crate::ignores::IgnoredName,
+    session_only: bool,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    match target.state {
+        SessionState::Ended => {
+            writeln!(
+                out,
+                "session {} has ended, so no session ignore for {} remains",
+                escape(target.id.as_str()),
+                escape(name.as_str())
+            )
+            .context("writing the ended-session unignore")?;
+            Ok(0)
+        }
+        SessionState::NotResponding
+        | SessionState::RunningNoSocket
+        | SessionState::EndedUnclean => report_unconfirmed_session(err, &target.id, target.state),
+        SessionState::Running => {
+            let Some(path) = socket_of(dir, &target.id) else {
+                return report_unconfirmed_session(err, &target.id, target.state);
+            };
+            let record_id = crate::ignores::RecordId::generate();
+            let record_text = record_id.as_str().to_owned();
+            match crate::session_control::unignore_destination(&path, name, &record_id) {
+                Ok(answer) => report_unignore_answer(
+                    out,
+                    err,
+                    &target.id,
+                    target.state,
+                    name.as_str(),
+                    &record_text,
+                    answer,
+                    session_only,
+                ),
+                Err(error) => {
+                    writeln!(
+                        err,
+                        "could not confirm session {}'s ignores: {}; the change may have been applied; re-run the command (a fresh record is safe) (record {})",
+                        escape(target.id.as_str()),
+                        escape(&format!("{error:#}")),
+                        escape(&record_text)
+                    )
+                    .context("writing the unknown reply")?;
+                    Ok(1)
+                }
+            }
+        }
+    }
+}
+
+fn report_unconfirmed_session(
+    err: &mut impl std::io::Write,
+    id: &SessionId,
+    state: SessionState,
+) -> Result<i32> {
+    writeln!(
+        err,
+        "{} cannot confirm a live change; {}",
+        describe_session(id, state),
+        Unchanged::Session.clause()
+    )
+    .context("writing the unconfirmed message")?;
+    Ok(1)
 }
 
 fn unignore_project_store(
     ctx: &CommandContext<'_>,
     name: &crate::ignores::IgnoredName,
-    explicit_project: bool,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
-    if ctx.project_ignores.state() == crate::ignores::ProjectIgnoreViewState::NotConfigured
-        && !explicit_project
-    {
-        return Ok(0);
-    }
     let project_id = project_id_text(ctx);
     emit_project_ignores_notice(&ctx.project_ignores, err)?;
     match ctx.project_ignores.handle().forget(&project_id, name) {
@@ -1777,7 +1956,7 @@ fn unignore_project_store(
         Ok(crate::ignores::store::ForgetOutcome::Unchanged) => {
             writeln!(
                 out,
-                "no project ignore for {} is recorded; nothing changed",
+                "no project ignore for {} is recorded",
                 escape(name.as_str())
             )
             .context("writing the absent project ignore")?;
@@ -1794,51 +1973,36 @@ fn unignore_project_store(
 
 fn run_unignore(
     ctx: &CommandContext<'_>,
+    candidates: &[Candidate],
     sessions: &[Row],
     args: &UnignoreArgs,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
-    let Ok(wanted) = parse_session_flag(args.session.as_deref(), err)? else {
+    let Ok((name, wanted)) = parse_unignore(args, err)? else {
         return Ok(1);
     };
-    let name = match crate::ignores::IgnoredName::parse(&args.destination) {
-        Ok(name) => name,
-        Err(reason) => {
-            writeln!(
-                err,
-                "`<DESTINATION>` takes a hostname (no scheme or port): {reason}"
-            )
-            .context("writing the destination error")?;
-            return Ok(1);
-        }
-    };
-    let touch_project = !args.session_only;
-    let touch_session = !args.project;
-    let mut code = 0;
-    let mut target_id: Option<SessionId> = None;
-    if touch_session {
-        let active: Vec<&Row> = sessions
-            .iter()
-            .filter(|row| row.state.is_active())
-            .collect();
-        let target: Option<&Row> = match &wanted {
-            Some(wanted) => match sessions.iter().find(|row| row.snapshot.info.id == *wanted) {
-                Some(row) => Some(row),
-                None => {
-                    writeln!(
-                        err,
-                        "no session {} in this project's running sessions or refusal log",
-                        escape(wanted.as_str())
-                    )
-                    .context("writing the unknown-session message")?;
-                    return Ok(1);
-                }
-            },
-            None if active.len() > 1 => {
+    let target: Option<&Candidate> = match &wanted {
+        // Nothing was listed, so no ID can be called unknown.
+        _ if ctx.sessions_error.is_some() => None,
+        Some(wanted) => match candidates.iter().find(|candidate| candidate.id == *wanted) {
+            Some(candidate) => Some(candidate),
+            None => return unknown_session(err, wanted),
+        },
+        None => {
+            let active: Vec<&Candidate> = candidates
+                .iter()
+                .filter(|candidate| candidate.is_active())
+                .collect();
+            if active.len() > 1 {
                 let named: Vec<String> = active
                     .iter()
-                    .map(|row| named_session(&row.as_ref()))
+                    .map(|candidate| {
+                        named_session(&SessionRef {
+                            id: candidate.id.clone(),
+                            state: candidate.state,
+                        })
+                    })
                     .collect();
                 writeln!(
                     err,
@@ -1848,168 +2012,48 @@ fn run_unignore(
                 .context("writing the ambiguous-target message")?;
                 return Ok(1);
             }
-            None => active.first().copied(),
-        };
-        match target {
-            None => {
-                if touch_project {
-                    writeln!(
-                        out,
-                        "no session is active, so {} was not unignored from any session; nothing changed in any session",
-                        escape(name.as_str())
-                    )
-                    .context("writing the offline unignore")?;
-                } else {
-                    writeln!(
-                        out,
-                        "no session is active, so {} was not unignored from any session; the project ignore store is unchanged",
-                        escape(name.as_str())
-                    )
-                    .context("writing the offline session-only unignore")?;
-                    return Ok(0);
-                }
-            }
-            Some(target) => {
-                let id = target.snapshot.info.id.clone();
-                target_id = Some(id.clone());
-                print_siblings_before(out, sessions, Some(&id))?;
-                let record_id = crate::ignores::RecordId::generate();
-                let record_text = record_id.as_str().to_owned();
-                match target.state {
-                    SessionState::Running => match socket_of(ctx.dir, &id) {
-                        Some(path) => {
-                            match crate::session_control::unignore_destination(
-                                &path, &name, &record_id,
-                            ) {
-                                Ok(answer) => match answer {
-                                    crate::session_control::SessionUnignoreAnswer::Reached(
-                                        crate::ignores::SessionUnignoreResult::Project {
-                                            record_id,
-                                            ..
-                                        },
-                                    ) => {
-                                        if touch_project {
-                                            writeln!(
-                                                out,
-                                                "{} is ignored for session {} by the project store (record {}); the running session keeps it until relaunch",
-                                                escape(name.as_str()),
-                                                escape(id.as_str()),
-                                                escape(&record_id)
-                                            )
-                                            .context("writing the project-owned unignore reply")?;
-                                        } else {
-                                            writeln!(
-                                                err,
-                                                "{} is owned by the project ignore store (record {}); remove it with --project or relaunch; nothing changed",
-                                                escape(name.as_str()),
-                                                escape(&record_id)
-                                            )
-                                            .context("writing the project-owned unignore refusal")?;
-                                            code = 1;
-                                        }
-                                    }
-                                    other => {
-                                        let session_code = report_unignore_answer(
-                                            out,
-                                            err,
-                                            &id,
-                                            target.state,
-                                            name.as_str(),
-                                            &record_text,
-                                            other,
-                                        )?;
-                                        if session_code != 0 {
-                                            code = session_code;
-                                            if !touch_project {
-                                                print_siblings_after(
-                                                    out,
-                                                    sessions,
-                                                    Some(&id),
-                                                    "session ignore is target-only",
-                                                )?;
-                                                return Ok(code);
-                                            }
-                                            // A declared or refused session answer still
-                                            // leaves the project store alone: the
-                                            // declared config owns the name and a
-                                            // superseded/ending session answered
-                                            // definitively.
-                                            print_siblings_after(
-                                                out,
-                                                sessions,
-                                                Some(&id),
-                                                "session ignore is target-only",
-                                            )?;
-                                            return Ok(code);
-                                        }
-                                    }
-                                },
-                                Err(error) => {
-                                    writeln!(
-                                        err,
-                                        "could not confirm session {}'s ignores: {}; the change may have been applied; re-run the command (a fresh record is safe) (record {})",
-                                        escape(id.as_str()),
-                                        escape(&format!("{error:#}")),
-                                        escape(&record_text)
-                                    )
-                                    .context("writing the unknown reply")?;
-                                    if !touch_project {
-                                        print_siblings_after(
-                                            out,
-                                            sessions,
-                                            Some(&id),
-                                            "session ignore is target-only",
-                                        )?;
-                                        return Ok(1);
-                                    }
-                                    code = 1;
-                                    // The project store is an independent
-                                    // record; leave it untouched when the
-                                    // live outcome is unknown.
-                                    print_siblings_after(
-                                        out,
-                                        sessions,
-                                        Some(&id),
-                                        "session ignore is target-only",
-                                    )?;
-                                    return Ok(code);
-                                }
-                            }
-                        }
-                        None => {
-                            writeln!(
-                                err,
-                                "{} cannot confirm a live change; nothing changed",
-                                describe_session(&id, target.state)
-                            )
-                            .context("writing the no-socket message")?;
-                            code = 1;
-                        }
-                    },
-                    SessionState::NotResponding
-                    | SessionState::RunningNoSocket
-                    | SessionState::Ended
-                    | SessionState::EndedUnclean => {
-                        writeln!(
-                            err,
-                            "{} cannot confirm a live change; nothing changed",
-                            describe_session(&id, target.state)
-                        )
-                        .context("writing the unconfirmed message")?;
-                        code = 1;
-                    }
-                }
-            }
+            active.first().copied()
         }
+    };
+    // The halves are independent (ADR-0088): from here neither outcome may skip the other.
+    let session_code = match (&ctx.sessions_error, target) {
+        (Some(error), _) => {
+            let detail = crate::one_line::text(&format!("{error:#}"));
+            writeln!(
+                err,
+                "could not check this project's sessions: {detail}; no session was changed"
+            )
+            .context("writing the sessions-directory error")?;
+            1
+        }
+        (None, Some(target)) => {
+            print_siblings_before(out, sessions, Some(&target.id))?;
+            unignore_in_session(ctx.dir, target, &name, args.session_only, out, err)?
+        }
+        (None, None) => {
+            writeln!(
+                out,
+                "no active session was found, so no session ignore for {} was removed",
+                escape(name.as_str())
+            )
+            .context("writing the offline unignore")?;
+            0
+        }
+    };
+    let project_code = if args.session_only {
+        0
+    } else {
+        unignore_project_store(ctx, &name, out, err)?
+    };
+    if let Some(target) = target {
+        print_siblings_after(
+            out,
+            sessions,
+            Some(&target.id),
+            "session ignore is target-only",
+        )?;
     }
-    if touch_project {
-        let project_code = unignore_project_store(ctx, &name, args.project, out, err)?;
-        code = code.max(project_code);
-    }
-    if let Some(id) = &target_id {
-        print_siblings_after(out, sessions, Some(id), "session ignore is target-only")?;
-    }
-    Ok(code)
+    Ok(session_code.max(project_code))
 }
 
 /// `agent-vm access allow <ID> [--project] [--session <SID>]`.

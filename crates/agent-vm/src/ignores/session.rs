@@ -237,7 +237,7 @@ impl SessionIgnores {
         self.observed_record(name, id).is_some()
     }
 
-    /// Whether an attempt's own Name-lane facts match an active session mark.
+    /// Whether an attempt's own Name-lane facts match an active session ignore.
     /// Plain HTTP (`LaneKey::Other`) attempts never match and stay announced.
     pub(crate) fn ignores_attempt(
         &self,
