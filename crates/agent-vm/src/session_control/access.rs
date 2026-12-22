@@ -544,6 +544,8 @@ pub(crate) fn refusal_action(
 pub(crate) enum SiblingAction {
     AllowSession,
     AllowProject,
+    SessionIgnore,
+    ProjectIgnoreRecorded,
     RevokeLive,
     RevokeNotTargeted,
     RevokeOffline,
@@ -558,8 +560,12 @@ pub(crate) struct SiblingContext {
 pub(crate) type BeforeChange<'a> = &'a mut dyn FnMut(&SiblingContext) -> anyhow::Result<()>;
 
 pub(crate) mod allow;
+pub(crate) mod ignore;
 pub(crate) mod revoke;
 pub(crate) use allow::{AllowOutcome, AllowReport, AllowRequest, GrantLiveOutcome, allow};
+pub(crate) use ignore::{
+    AcceptedIgnore, IgnoreNotAccepted, IgnoreOutcome, IgnoreRequest, IgnoreScope, ignore,
+};
 pub(crate) use revoke::prepare_durable_revoke;
 pub(crate) use revoke::{
     CannotConfirmKind, DurableDelete, DurableRevokeRequest, PreparedDurable, RevokeOutcome,

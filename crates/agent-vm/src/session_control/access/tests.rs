@@ -4,6 +4,8 @@ use super::super::{DirectoryObservation, LogObservation};
 use super::*;
 use crate::refusal::{Destination, EntryKey, Kind, SessionInfo};
 
+mod ignores;
+
 fn snapshot(
     id: &str,
     ended_ms: Option<i64>,

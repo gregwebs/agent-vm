@@ -7889,6 +7889,30 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"row:direct-delete-authorization-ignored"#],
             anchors: 1,
         },
+        Row {
+            name: r#"ignore-recorded-without-acceptance"#,
+            path: r#"crates/agent-vm/src/session_control/access/ignore.rs"#,
+            old: r#"        Err(reason) => IgnoreOutcome::NotAccepted {
+            id: request.id,
+            session,
+            name,
+            reason,
+        },"#,
+            new: r#"        Err(reason) => {
+            let _ = record_in_project(&request, &name);
+            IgnoreOutcome::NotAccepted {
+                id: request.id,
+                session,
+                name,
+                reason,
+            }
+        }"#,
+            run: Run::AgentBin(
+                r#"session_control::access::tests::ignores::ignore_records_the_project_only_after_acceptance"#,
+            ),
+            markers: &[r#"row:ignore-recorded-without-acceptance"#],
+            anchors: 1,
+        },
         // #813: the harness's own clock must outlast the bound that ends a byte
         // case. Lowering it makes the fixture end a stall as a wire verdict, so
         // the ordering test fails instead of waiting for the harness's kill.
