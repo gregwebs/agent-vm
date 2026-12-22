@@ -1,4 +1,289 @@
 {
+  "init_provenance": {
+    "kind": "builtin"
+  },
+  "command_provenance": {
+    "configured": null,
+    "defaults": null
+  },
+  "environment_provenance": {
+    "env": {
+      "CODEX_HOME": {
+        "digest": [
+          125,
+          245,
+          172,
+          163,
+          220,
+          194,
+          11,
+          187,
+          210,
+          125,
+          255,
+          165,
+          249,
+          139,
+          98,
+          177,
+          15,
+          252,
+          52,
+          161,
+          31,
+          222,
+          195,
+          35,
+          151,
+          3,
+          126,
+          67,
+          179,
+          84,
+          7,
+          191
+        ],
+        "origin": "literal"
+      },
+      "HOME": {
+        "digest": [
+          63,
+          217,
+          245,
+          231,
+          46,
+          97,
+          228,
+          140,
+          2,
+          99,
+          146,
+          211,
+          0,
+          60,
+          80,
+          244,
+          106,
+          80,
+          189,
+          226,
+          237,
+          56,
+          93,
+          214,
+          13,
+          45,
+          80,
+          195,
+          197,
+          123,
+          100,
+          6
+        ],
+        "origin": "literal"
+      },
+      "IS_SANDBOX": {
+        "digest": [
+          107,
+          134,
+          178,
+          115,
+          255,
+          52,
+          252,
+          225,
+          157,
+          107,
+          128,
+          78,
+          255,
+          90,
+          63,
+          87,
+          71,
+          173,
+          164,
+          234,
+          162,
+          47,
+          29,
+          73,
+          192,
+          30,
+          82,
+          221,
+          183,
+          135,
+          91,
+          75
+        ],
+        "origin": "literal"
+      },
+      "LANG": {
+        "digest": [
+          153,
+          254,
+          210,
+          213,
+          72,
+          194,
+          235,
+          16,
+          34,
+          244,
+          6,
+          127,
+          151,
+          254,
+          131,
+          138,
+          44,
+          62,
+          166,
+          14,
+          224,
+          224,
+          245,
+          48,
+          134,
+          120,
+          133,
+          5,
+          195,
+          171,
+          171,
+          173
+        ],
+        "origin": "literal"
+      },
+      "LOGNAME": {
+        "digest": [
+          174,
+          64,
+          12,
+          241,
+          102,
+          74,
+          59,
+          150,
+          188,
+          14,
+          246,
+          148,
+          191,
+          200,
+          125,
+          61,
+          39,
+          116,
+          106,
+          28,
+          15,
+          35,
+          76,
+          39,
+          92,
+          232,
+          254,
+          68,
+          140,
+          173,
+          133,
+          134
+        ],
+        "origin": "literal"
+      },
+      "USER": {
+        "digest": [
+          174,
+          64,
+          12,
+          241,
+          102,
+          74,
+          59,
+          150,
+          188,
+          14,
+          246,
+          148,
+          191,
+          200,
+          125,
+          61,
+          39,
+          116,
+          106,
+          28,
+          15,
+          35,
+          76,
+          39,
+          92,
+          232,
+          254,
+          68,
+          140,
+          173,
+          133,
+          134
+        ],
+        "origin": "literal"
+      }
+    },
+    "init_env": {}
+  },
+  "field_presence": {
+    "thp": "madvise",
+    "empty_vsock": true,
+    "default_guest_clock": true,
+    "absent_network": [
+      "max_connections",
+      "max_inbound_tcp_connections",
+      "max_udp_connections",
+      "tcp_accept_queue_size",
+      "rate_limiter",
+      "outbound_proxy"
+    ],
+    "default_mount_ownership": [
+      {
+        "kind": "bind",
+        "guest": "/agent-vm-state"
+      },
+      {
+        "kind": "bind",
+        "guest": "$PROJECT"
+      },
+      {
+        "kind": "bind",
+        "guest": "$HOME"
+      }
+    ],
+    "nested_network": [
+      {
+        "kind": "http_deny_message"
+      },
+      {
+        "kind": "http_network_deny_message"
+      },
+      {
+        "kind": "secret_violation_action",
+        "guest_env": "MSB_AGENT_VM_ANTHROPIC_UNUSED"
+      },
+      {
+        "kind": "secret_violation_action",
+        "guest_env": "MSB_AGENT_VM_OPENAI_UNUSED"
+      },
+      {
+        "kind": "secret_header_fields",
+        "guest_env": "MSB_AGENT_VM_ANTHROPIC_UNUSED"
+      },
+      {
+        "kind": "secret_header_fields",
+        "guest_env": "MSB_AGENT_VM_OPENAI_UNUSED"
+      }
+    ]
+  },
   "name": "agent-vm-normalized",
   "image": {
     "Oci": {
@@ -323,6 +608,41 @@
     },
     "strict": true,
     "secrets": {
+      "passthrough_hosts": [
+        {
+          "exact": "api.anthropic.com"
+        },
+        {
+          "exact": "api.openai.com"
+        },
+        {
+          "exact": "auth.openai.com"
+        },
+        {
+          "exact": "chatgpt.com"
+        },
+        {
+          "exact": "cloudcode-pa.googleapis.com"
+        },
+        {
+          "exact": "daily-cloudcode-pa.googleapis.com"
+        },
+        {
+          "exact": "daily-cloudcode-pa.sandbox.googleapis.com"
+        },
+        {
+          "exact": "mcp-proxy.anthropic.com"
+        },
+        {
+          "exact": "oauth2.googleapis.com"
+        },
+        {
+          "exact": "pi.dev"
+        },
+        {
+          "exact": "platform.claude.com"
+        }
+      ],
       "secrets": [
         {
           "env_var": "MSB_AGENT_VM_ANTHROPIC_UNUSED",

@@ -290,10 +290,16 @@ impl Fixture {
 
     fn start(&self) -> SessionRunner<'_, FakeCreated> {
         let state = Arc::clone(&self.state);
-        SessionRunner::start(&self.sandbox, &self.live, &self.ceiling, move || {
-            note(&state.launch, "logs");
-            "/logs/probe".to_owned()
-        })
+        SessionRunner::start(
+            &self.sandbox,
+            &self.state.config,
+            &self.live,
+            &self.ceiling,
+            move || {
+                note(&state.launch, "logs");
+                "/logs/probe".to_owned()
+            },
+        )
     }
 }
 
@@ -470,8 +476,8 @@ async fn start_owns_this_monitor_before_logs_and_drop_aborts_it() {
     let runner = fx.start();
     assert_eq!(
         observed(&fx.state.launch),
-        ["follow", "monitor", "logs", "config", "execution"],
-        "start follows, hands over the monitor, then reads the log, config and execution"
+        ["follow", "monitor", "logs", "execution"],
+        "start follows, hands over the monitor, then reads the log and execution"
     );
     assert!(
         fx.state.requests().is_empty(),
@@ -481,14 +487,6 @@ async fn start_owns_this_monitor_before_logs_and_drop_aborts_it() {
         observed(&fx.lifecycle).is_empty(),
         "no lifecycle operation may run before the session does: {:?}",
         observed(&fx.lifecycle)
-    );
-    assert_eq!(
-        observed(&fx.state.launch)
-            .iter()
-            .filter(|step| **step == "config")
-            .count(),
-        1,
-        "the exec PATH is read from one config read"
     );
 
     // The runner is dropped unrun while the raw fixture is still alive: the
@@ -569,6 +567,7 @@ async fn a_created_sandbox_reaches_the_runner_first() {
         |error| panic!("a successful create must never be translated: {error:#}"),
         &fx.live,
         &fx.ceiling,
+        &fx.state.config,
         logs,
         prepared.launch(&fx.session),
         &mut notices,
@@ -587,8 +586,8 @@ async fn a_created_sandbox_reaches_the_runner_first() {
         "the handoff runs the session it was given"
     );
     assert_eq!(
-        &observed(&fx.state.launch)[..5],
-        ["follow", "monitor", "logs", "config", "execution"],
+        &observed(&fx.state.launch)[..4],
+        ["follow", "monitor", "logs", "execution"],
         "the created sandbox's first observation is the runner taking it"
     );
     assert_eq!(observed(&fx.lifecycle), ORDINARY);
@@ -635,6 +634,7 @@ async fn a_failed_create_reaches_no_runner() {
         |error| error.context("booting a sandbox from"),
         &fx.live,
         &fx.ceiling,
+        &fx.state.config,
         logs,
         prepared.launch(&fx.session),
         &mut notices,

@@ -479,10 +479,11 @@ fn archive_at(h: &Harness, name: &str, marker: &str) -> image_archive::Written {
 
 /// The image reference the SDK was handed, read from the opt-in config dump.
 fn sdk_image(out: &Output) -> String {
+    const MARKER: &str = "[debug] sandbox config JSON: ";
     let text = stderr(out);
     let start = text
-        .find("{\n  \"name\"")
-        .or_else(|| text.find("{\"name\""))
+        .find(MARKER)
+        .map(|idx| idx + MARKER.len())
         .unwrap_or_else(|| panic!("no debug config JSON in:\n{text}"));
     // The dump is followed by further tracing, so stop at the first complete
     // JSON value instead of guessing where it ends.

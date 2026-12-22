@@ -42,10 +42,27 @@ use super::{AllowanceScope, ProjectAllowance, ProjectRecord, SessionAllowance};
 
 /// The runtime's policy-replacement call, as the launcher holds it.
 pub(crate) type PolicyUpdater = Arc<
-    dyn Fn(microsandbox::NetworkPolicy) -> BoxFuture<'static, microsandbox::MicrosandboxResult<u64>>
+    dyn Fn(
+            microsandbox::sandbox::NetworkPolicyUpdate,
+        ) -> BoxFuture<'static, microsandbox::MicrosandboxResult<u64>>
         + Send
         + Sync,
 >;
+
+/// Build the live policy update for a derived plan: the replacement policy plus
+/// placeholder passthrough hosts projected from the same egress authority.
+fn policy_update(
+    plan: &LivePolicyPlan,
+    policy: microsandbox::NetworkPolicy,
+) -> microsandbox::sandbox::NetworkPolicyUpdate {
+    let passthrough = plan
+        .placeholder_passthrough_hosts()
+        .iter()
+        .map(|host| microsandbox::HostPattern::parse(host))
+        .collect();
+    microsandbox::sandbox::NetworkPolicyUpdate::new(policy)
+        .placeholder_passthrough_hosts(passthrough)
+}
 
 /// One nonblocking sink for controller-generated allowance warnings. Production
 /// detaches stderr through [`crate::session_control::notice`]; tests record the
@@ -759,13 +776,14 @@ impl LiveAllowances {
         if self.attachment_abandoned() {
             return Vec::new();
         }
-        let (updater, policy) = {
+        let (updater, update) = {
             let mut state = lock(&self.state);
             if !state.any_queued() {
                 state.queued_for_boot = false;
                 return Vec::new();
             }
-            (state.updater.clone(), state.policy.clone())
+            let update = policy_update(&state.plan, state.policy.clone());
+            (state.updater.clone(), update)
         };
         let Some(updater) = updater else {
             return Vec::new();
@@ -775,7 +793,7 @@ impl LiveAllowances {
         if !self.admit_irrevocable() {
             return Vec::new();
         }
-        match updater(policy).await {
+        match updater(update).await {
             Ok(revision) => {
                 let mut state = lock(&self.state);
                 state.policy_revision = Some(revision);
@@ -1293,6 +1311,7 @@ impl LiveAllowances {
             }
         };
 
+        let update = policy_update(&next_plan, policy.clone());
         let Some(updater) = updater else {
             // Pre-`follow` (or with the boot queue still pending): record first if
             // the grant is a project one, then queue it. The attach transition
@@ -1358,7 +1377,7 @@ impl LiveAllowances {
                 .ended_grant(&destination, scope, now_ms, &record, authorized)
                 .await;
         }
-        match updater(policy.clone()).await {
+        match updater(update).await {
             Ok(revision) => {
                 if scope == AllowanceScope::Project {
                     // In force before the record: the runtime has confirmed the
@@ -1604,7 +1623,8 @@ impl LiveAllowances {
                 reason: UnconfirmedReason::SessionEnding,
             };
         }
-        match updater(derived.1.clone()).await {
+        let update = policy_update(&derived.0, derived.1.clone());
+        match updater(update).await {
             Ok(revision) => {
                 // What remains in force is a fact about the derived policy, not
                 // only about the tables: the launch's configured authority cannot

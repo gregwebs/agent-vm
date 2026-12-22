@@ -996,6 +996,23 @@ async fn requests_runtime_input_noninterference() {
                 stripped["network"]["policy"]["rules"] = serde_json::json!([]);
                 stripped["network"]["tls"]["intercepted_ports"] = serde_json::json!([]);
                 stripped["network"]["tls"]["enabled"] = serde_json::json!(false);
+                // Placeholder passthrough is derived from the effective egress
+                // authority, so it changes with the grants themselves.
+                if let Some(secrets) = stripped
+                    .pointer_mut("/network/secrets")
+                    .and_then(|secrets| secrets.as_object_mut())
+                {
+                    secrets.remove("passthrough_hosts");
+                }
+                if let Some(entries) = stripped
+                    .pointer_mut("/field_presence/nested_network")
+                    .and_then(|entries| entries.as_array_mut())
+                {
+                    entries.retain(|entry| {
+                        entry.get("kind").and_then(|kind| kind.as_str())
+                            != Some("secrets_passthrough_hosts")
+                    });
+                }
                 stripped
             };
             assert_eq!(
@@ -1011,6 +1028,54 @@ async fn requests_runtime_input_noninterference() {
                 .as_array()
                 .unwrap()
                 .clone();
+            // The passthrough list must track the effective policy: wildcard
+            // destinations cover any host, domain destinations cover exactly
+            // those hostnames, and requests add only their own entries.
+            let has_wildcard_grant = flags
+                .iter()
+                .any(|flag| matches!(*flag, "--allow-internet-egress" | "--allow-lan"));
+            for config in [config_a, config_b] {
+                let passthrough = config["network"]["secrets"]["passthrough_hosts"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let has_placeholder_secrets = config
+                    .pointer("/network/secrets/secrets")
+                    .and_then(|secrets| secrets.as_array())
+                    .is_some_and(|secrets| !secrets.is_empty());
+                if !has_placeholder_secrets {
+                    assert!(
+                        passthrough.is_empty(),
+                        "tier {tier} flags {flags:?}: a secretless launch must not gain passthrough"
+                    );
+                } else if has_wildcard_grant {
+                    assert_eq!(
+                        passthrough,
+                        vec![serde_json::json!("any")],
+                        "tier {tier} flags {flags:?}: group grants need wildcard passthrough"
+                    );
+                } else {
+                    let mut actual: Vec<String> = passthrough
+                        .iter()
+                        .map(|pattern| {
+                            pattern["exact"]
+                                .as_str()
+                                .expect("domain grants produce exact hosts")
+                                .to_owned()
+                        })
+                        .collect();
+                    let mut expected: Vec<String> = domain_rules_of(config)
+                        .into_iter()
+                        .map(|(host, _)| host)
+                        .collect();
+                    actual.sort();
+                    expected.sort();
+                    assert_eq!(
+                        actual, expected,
+                        "tier {tier} flags {flags:?}: passthrough diverged from domain grants"
+                    );
+                }
+            }
             // A rule may merge with (and so be widened by) the tool's own grant
             // for the same destination, so compare destinations and require the
             // flag's ports to survive inside the merged rule.

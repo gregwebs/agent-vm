@@ -39,7 +39,7 @@ impl Recorder {
         Arc::new(move |policy| {
             let recorder = Arc::clone(&recorder);
             Box::pin(async move {
-                recorder.seen.lock().unwrap().push(policy);
+                recorder.seen.lock().unwrap().push(policy.policy);
                 if recorder.fail.load(Ordering::SeqCst) {
                     return Err(microsandbox::MicrosandboxError::ControlStateChanged);
                 }

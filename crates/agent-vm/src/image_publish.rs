@@ -19,7 +19,7 @@
 //! The SDK resolves the same persisted/managed configuration that a launch
 //! uses. `msb_install::effective_cache_dir()` ignores a **persisted** shared
 //! redirect once `AGENT_VM_SHARE_MSB_CACHE` is unset, so it can point somewhere
-//! a launch would not. Using [`microsandbox::backend::default_backend`] keeps
+//! a launch would not. Using [`microsandbox::resolve_default_backend`] keeps
 //! publication and launch agreeing by construction.
 //!
 //! # Publication guarantees
@@ -161,7 +161,7 @@ impl ImageTarget {
     #[cfg(test)]
     pub(crate) async fn resolve() -> Result<Self> {
         crate::msb_preflight::ensure_db_not_ahead().await?;
-        let backend = microsandbox::backend::default_backend();
+        let backend = microsandbox::resolve_default_backend()?;
         let cache_dir = backend.as_local().ok_or_else(|| anyhow!(
             "agent-vm publishes images into the local image cache, but the resolved backend is not local; unset the cloud backend selection"
         ))?.cache_dir();

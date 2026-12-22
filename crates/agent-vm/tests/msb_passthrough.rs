@@ -108,6 +108,7 @@ fi
 if [ -n "$RECORD_FILE" ]; then
     {{
         printf 'MSB_HOME=%s\n' "$MSB_HOME"
+        printf 'MSB_SECRET_STORE=%s\n' "$MSB_SECRET_STORE"
         printf 'ARGC=%s\n' "$#"
         i=1
         for a in "$@"; do
@@ -210,6 +211,22 @@ fn msb_ls_inherits_msb_home_from_pinned_environment() {
     assert!(
         record.starts_with(&expected),
         "child did not see the pinned MSB_HOME; record:\n{record}\nexpected prefix:\n{expected}"
+    );
+}
+
+/// Startup forces microsandbox's file host secret store, even if the caller
+/// set another value, and the passthrough child inherits it so `msb` never
+/// prompts the macOS Keychain.
+#[test]
+fn msb_child_inherits_forced_file_secret_store() {
+    let h = Harness::new();
+    let out = h.run_msb(&["status"], &[("MSB_SECRET_STORE", "keyring")]);
+
+    assert!(out.status.success(), "stderr:\n{}", stderr_of(&out));
+    let record = h.read_record();
+    assert!(
+        record.contains("MSB_SECRET_STORE=file\n"),
+        "child did not see MSB_SECRET_STORE=file; record:\n{record}"
     );
 }
 

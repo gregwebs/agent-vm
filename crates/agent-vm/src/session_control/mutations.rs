@@ -336,9 +336,9 @@ impl LiveSession {
     /// degraded still launched a sandbox and must still answer `access allow`.
     pub(super) fn attach_allowance_updater(&self, sandbox: &Sandbox) {
         let owner = sandbox.clone();
-        let updater: crate::allowances::PolicyUpdater = Arc::new(move |policy| {
+        let updater: crate::allowances::PolicyUpdater = Arc::new(move |update| {
             let sandbox = owner.clone();
-            Box::pin(async move { sandbox.update_network_policy(policy).await })
+            Box::pin(async move { sandbox.update_network_policy_with_passthrough(update).await })
         });
         self.schedule_allowance_attach(updater);
     }

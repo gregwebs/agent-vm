@@ -694,11 +694,10 @@ fn signal_case_child() {
             ),
         )
         .expect("the fake relay handshake");
-    let backend: std::sync::Arc<dyn microsandbox::backend::Backend> =
-        std::sync::Arc::new(RelayBackend {
-            inner: microsandbox::backend::default_backend(),
-            client: std::sync::Mutex::new(Some(client)),
-        });
+    let backend: std::sync::Arc<dyn microsandbox::Context> = std::sync::Arc::new(RelayBackend {
+        inner: microsandbox::resolve_default_backend().expect("the default microsandbox context"),
+        client: std::sync::Arc::new(std::sync::Mutex::new(Some(client))),
+    });
     let config = microsandbox::SandboxConfig::default();
     let options = microsandbox::sandbox::exec::ExecOptions {
         args: vec!["-c".to_string(), "probe".to_string()],
@@ -707,7 +706,7 @@ fn signal_case_child() {
         stdin: microsandbox::sandbox::exec::StdinMode::Pipe,
         ..Default::default()
     };
-    let handle = runtime.block_on(backend.as_ref().sandboxes().exec_stream(
+    let handle = runtime.block_on(backend.as_ref().sandbox_ops().exec_stream(
         std::sync::Arc::clone(&backend),
         "probe",
         &config,

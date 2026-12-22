@@ -36,6 +36,8 @@ pub(super) struct Inputs<'a> {
     /// substitution hosts only for clients that declare that userinfo request
     /// (agy), never from a user `[network]` grant or CLI egress allowance.
     pub(super) declares_antigravity_web: bool,
+    /// Egress allowlist projected to placeholder passthrough host patterns.
+    pub(super) placeholder_passthrough_hosts: &'a [String],
 }
 
 /// Registration order for the substituting proxy's secrets. Explicit because
@@ -72,6 +74,7 @@ pub(super) struct Plan {
     header_credentials: Vec<crate::credential_resolver::ReadyCredential>,
     hook_argv: Vec<String>,
     routes: Vec<Route>,
+    placeholder_passthrough_hosts: Vec<String>,
 }
 
 struct FileSecret {
@@ -233,6 +236,7 @@ impl Plan {
             header_credentials: inputs.launch.ready().to_vec(),
             hook_argv,
             routes,
+            placeholder_passthrough_hosts: inputs.placeholder_passthrough_hosts.to_vec(),
         })
     }
 
@@ -293,6 +297,10 @@ impl Plan {
         // Past the empty-plan guard: a launch with no credential has no
         // credential refusal.
         network = network.http(|http| http.secret_deny_message(SECRET_DENY_MESSAGE));
+        if !self.placeholder_passthrough_hosts.is_empty() {
+            network = network
+                .secrets(|secrets| secrets.passthrough_hosts(self.placeholder_passthrough_hosts));
+        }
         // Interception is decided **per port** (#175's fail-closed rule): the
         // runtime refuses a credential whose origin port is not in
         // `tls.intercepted_ports`. The base config's own list (default `[443]`)
@@ -458,6 +466,7 @@ mod tests {
             provisioned,
             launch: &NONE,
             declares_antigravity_web,
+            placeholder_passthrough_hosts: &[],
         }
     }
 
@@ -493,6 +502,69 @@ mod tests {
             config.http.secret_deny_message.as_deref(),
             Some(SECRET_DENY_MESSAGE),
             "the remedy never reached the launch config"
+        );
+    }
+
+    #[test]
+    fn placeholder_passthrough_reaches_the_launch_config() {
+        let creds = CredsState {
+            anthropic_token_file: Some(path("anthropic")),
+            ..CredsState::default()
+        };
+        let hosts = vec!["api.anthropic.com".to_owned(), "api.example.com".to_owned()];
+        let plan = Plan::new(
+            path("agent-vm"),
+            Inputs {
+                creds: &creds,
+                state_dir: Path::new("/state/project"),
+                allowed_repos: &[],
+                provisioned: ProviderSet::new([CredentialProvider::Anthropic]),
+                launch: &LaunchCredentials::default(),
+                declares_antigravity_web: false,
+                placeholder_passthrough_hosts: &hosts,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            network(plan).secrets.passthrough_hosts,
+            Some(vec![
+                HostPattern::Exact("api.anthropic.com".into()),
+                HostPattern::Exact("api.example.com".into())
+            ])
+        );
+
+        let empty =
+            network(Plan::new(path("agent-vm"), inputs(&creds, ProviderSet::default())).unwrap());
+        assert_eq!(empty.secrets.passthrough_hosts, None);
+    }
+
+    /// A launch with an empty credential plan leaves a base passthrough list untouched.
+    #[test]
+    fn empty_credential_plan_preserves_base_passthrough_hosts() {
+        let base = NetworkBuilder::new()
+            .secrets(|secrets| secrets.passthrough_hosts(["base.example"]))
+            .build()
+            .unwrap();
+        let plan = Plan::new(
+            path("agent-vm"),
+            inputs(&CredsState::default(), ProviderSet::default()),
+        )
+        .unwrap();
+        let config = plan
+            .apply_to_network(
+                NetworkBuilder::new()
+                    .secrets(|secrets| secrets.passthrough_hosts(["base.example"])),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            config.secrets.passthrough_hosts,
+            Some(vec![HostPattern::Exact("base.example".into())])
+        );
+        assert_eq!(
+            base.secrets.passthrough_hosts,
+            config.secrets.passthrough_hosts
         );
     }
 
@@ -699,6 +771,7 @@ mod tests {
                     provisioned: ProviderSet::new([CredentialProvider::Anthropic]),
                     launch: &launch,
                     declares_antigravity_web: false,
+                    placeholder_passthrough_hosts: &[],
                 },
             )
             .unwrap(),
@@ -785,6 +858,7 @@ mod tests {
                 provisioned: all(),
                 launch: &LaunchCredentials::default(),
                 declares_antigravity_web: false,
+                placeholder_passthrough_hosts: &[],
             },
         )
         .unwrap();
@@ -803,6 +877,7 @@ mod tests {
                 provisioned: all(),
                 launch: &LaunchCredentials::default(),
                 declares_antigravity_web: false,
+                placeholder_passthrough_hosts: &[],
             },
         )
         .unwrap();
@@ -848,6 +923,7 @@ mod tests {
                     provisioned: all(),
                     launch: &LaunchCredentials::default(),
                     declares_antigravity_web: false,
+                    placeholder_passthrough_hosts: &[],
                 },
             )
             .unwrap(),
@@ -980,6 +1056,16 @@ mod tests {
         microsandbox_network::config::NetworkConfig,
         Vec<(String, String)>,
     ) {
+        engine_fixture_with_passthrough(&[])
+    }
+
+    fn engine_fixture_with_passthrough(
+        passthrough_hosts: &[String],
+    ) -> (
+        tempfile::TempDir,
+        microsandbox_network::config::NetworkConfig,
+        Vec<(String, String)>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str| {
             let path = dir.path().join(name);
@@ -998,7 +1084,11 @@ mod tests {
             copilot_token_file: Some(file("copilot")),
             ..CredsState::default()
         };
-        let config = network(Plan::new(path("agent-vm"), inputs(&creds, all())).unwrap());
+        let inputs = Inputs {
+            placeholder_passthrough_hosts: passthrough_hosts,
+            ..inputs(&creds, all())
+        };
+        let config = network(Plan::new(path("agent-vm"), inputs).unwrap());
         let sentinels = config
             .secrets
             .secrets
@@ -1129,29 +1219,44 @@ mod tests {
 
     /// #562: every built-in secret substitutes in headers only, so its
     /// placeholder quoted in a request body (a transcript that ran `env` or
-    /// read a guest `auth.json`) reaches any host unchanged and releases no
-    /// value. Used as a credential in a header on a foreign host, it is still
-    /// refused: the fix narrows where a refusal fires, not whether.
+    /// read a guest `auth.json`) reaches any host in the placeholder passthrough
+    /// allowlist unchanged and releases no value. A destination outside that
+    /// allowlist refuses the placeholder, including when used as a header
+    /// credential.
     #[test]
-    fn body_placeholder_is_forwarded_to_any_host_without_its_value() {
-        let (_dir, config, sentinels) = engine_fixture();
-        assert!(!config.secrets.secrets.is_empty());
+    fn body_placeholder_is_forwarded_only_to_passthrough_hosts_without_its_value() {
         let foreign = "api.deepseek.com";
-        let body: String = sentinels
-            .iter()
-            .map(|(placeholder, _)| format!("{placeholder}\n"))
-            .collect();
-        let mut hosts = vec![foreign];
-        for entry in &config.secrets.secrets {
+        let mut fixture = engine_fixture();
+        let mut allowed_hosts = Vec::new();
+        for entry in &fixture.1.secrets.secrets {
             for host in &entry.allowed_hosts {
                 let HostPattern::Exact(host) = host else {
                     panic!("{} has a non-exact host", entry.env_var);
                 };
-                hosts.push(host);
+                if !allowed_hosts.contains(host) {
+                    allowed_hosts.push(host.clone());
+                }
             }
         }
+        fixture = engine_fixture_with_passthrough(&allowed_hosts);
+        let (_dir, config, sentinels) = fixture;
+        assert!(!config.secrets.secrets.is_empty());
+        assert_eq!(
+            config.secrets.passthrough_hosts,
+            Some(
+                allowed_hosts
+                    .iter()
+                    .cloned()
+                    .map(HostPattern::Exact)
+                    .collect()
+            )
+        );
+        let body: String = sentinels
+            .iter()
+            .map(|(placeholder, _)| format!("{placeholder}\n"))
+            .collect();
 
-        for host in hosts {
+        for host in &allowed_hosts {
             let request = format!(
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
@@ -1173,6 +1278,18 @@ mod tests {
                     );
                 }
             }
+        }
+
+        for tls_intercepted in [true, false] {
+            let request = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {foreign}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            assert_eq!(
+                engine_outcome(&config, foreign, tls_intercepted, request.as_bytes()).map(|_| ()),
+                Err(SecretViolationAction::BlockAndLog),
+                "body placeholders were forwarded to non-passthrough host {foreign} (tls={tls_intercepted})"
+            );
         }
 
         for (placeholder, _) in &sentinels {
@@ -1483,6 +1600,7 @@ mod tests {
                     provisioned: ProviderSet::default(),
                     launch: &launch,
                     declares_antigravity_web: false,
+                    placeholder_passthrough_hosts: &[],
                 },
             )
             .unwrap(),
@@ -1533,6 +1651,7 @@ mod tests {
                     provisioned: ProviderSet::default(),
                     launch: &launch,
                     declares_antigravity_web: false,
+                    placeholder_passthrough_hosts: &[],
                 },
             )
             .unwrap(),
@@ -1606,6 +1725,7 @@ mod tests {
                 provisioned: ProviderSet::default(),
                 launch: &launch,
                 declares_antigravity_web: false,
+                placeholder_passthrough_hosts: &[],
             },
         )
         .unwrap();
@@ -1659,6 +1779,7 @@ mod tests {
                 provisioned: ProviderSet::default(),
                 launch: &launch,
                 declares_antigravity_web: false,
+                placeholder_passthrough_hosts: &[],
             },
         )
         .unwrap();
@@ -1707,6 +1828,7 @@ mod tests {
     #[test]
     fn an_undeclared_port_is_refused_by_the_engine_config_validation() {
         use microsandbox_network::ResolvedNetworkConfig;
+        use microsandbox_network::config::MultiTenantConfig;
         use microsandbox_network::network::{HostIntegrations, NetworkInitError, SmoltcpNetwork};
         use microsandbox_network::secrets::credential::ResolvedHeaderCredential;
         use microsandbox_types::{DeploymentProfile, DurableHeaderCredential, HttpsOrigin};
@@ -1735,6 +1857,7 @@ mod tests {
             ResolvedNetworkConfig::new(config, None),
             0,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations {
                 resolved_header_credentials: vec![resolved],
                 ..HostIntegrations::default()
@@ -1780,6 +1903,7 @@ mod tests {
                     provisioned: ProviderSet::default(),
                     launch: &launch,
                     declares_antigravity_web: false,
+                    placeholder_passthrough_hosts: &[],
                 },
             )
             .unwrap(),
@@ -1819,6 +1943,7 @@ mod tests {
                     provisioned: ProviderSet::default(),
                     launch: &launch,
                     declares_antigravity_web: false,
+                    placeholder_passthrough_hosts: &[],
                 },
             )
             .unwrap(),
@@ -1856,6 +1981,7 @@ mod tests {
                     provisioned: ProviderSet::default(),
                     launch: &launch,
                     declares_antigravity_web: false,
+                    placeholder_passthrough_hosts: &[],
                 },
             )
             .unwrap(),

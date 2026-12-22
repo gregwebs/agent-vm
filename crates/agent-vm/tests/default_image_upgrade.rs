@@ -1,7 +1,7 @@
 //! Actual CLI + native registry/cache, no VM or Docker daemon. Anonymous
 //! loopback endpoints require compatible machine policy and noninteractive
 //! read-only keyring lookup. HOME isolation does not bypass either policy.
-use microsandbox_image::{GlobalCache, PullOptions, PullPolicy, Reference, Registry};
+use microsandbox_image::{Digest, GlobalCache, PullOptions, PullPolicy, Reference, Registry};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -329,17 +329,44 @@ fn file_facts(path: &Path) -> Option<(Vec<u8>, u64)> {
 }
 
 fn complete(cache: &GlobalCache, pin: &str) {
-    assert!(
-        Registry::pull_cached(
-            cache,
-            &pin.parse::<Reference>().unwrap(),
-            &PullOptions {
-                pull_policy: PullPolicy::Never,
-                ..Default::default()
-            }
-        )
+    let reference = pin.parse::<Reference>().unwrap();
+    let visible = Registry::pull_cached(
+        cache,
+        &reference,
+        &PullOptions {
+            pull_policy: PullPolicy::Never,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .is_some();
+    if visible {
+        return;
+    }
+
+    // Authenticated pulls are deliberately invisible to an unauthenticated
+    // `pull_cached`; check their materialized artifacts directly instead.
+    let metadata = cache
+        .read_image_metadata(&reference)
         .unwrap()
-        .is_some()
+        .expect("a complete cached image keeps its metadata");
+    let manifest_digest: Digest = metadata.manifest_digest.parse().unwrap();
+    let diff_ids: Vec<Digest> = metadata
+        .layers
+        .iter()
+        .map(|layer| layer.diff_id.parse().unwrap())
+        .collect();
+    assert!(
+        cache.all_layers_materialized(&diff_ids),
+        "cached image layers must remain materialized"
+    );
+    assert!(
+        cache.is_fsmeta_materialized(&manifest_digest),
+        "cached image fsmeta must remain materialized"
+    );
+    assert!(
+        cache.is_vmdk_materialized(&manifest_digest),
+        "cached image vmdk must remain materialized"
     );
 }
 

@@ -21,6 +21,7 @@ A launch provisions only the credentials declared by its tool and its `tools` cl
 | `antigravity` | `~/.pi/agent/auth.json` (`antigravity` entry) | Launches signed out |
 
 - Real tokens are stored in host-only `<state-root>/<hash>.secrets/` (mode `0700`, outside guest bind mounts) and re-read per connection.
+- Microsandbox's own host secret store is forced to its owner-private file backend (`MSB_SECRET_STORE=file`) at startup, so launches never prompt for macOS Keychain access. This is separate from `agent-vm secret`'s `dev.agent-vm.credentials` store.
 - For Claude, Codex, and Antigravity, an expired token triggers a host-side OAuth refresh hook that rotates the host login and returns placeholders to the guest. Copilot and static keys recapture on relaunch.
 - GitHub credentials (`gh auth token`) are independent of tool credentials and restricted to host-approved repositories (`agent-vm config repos`) plus `--repo OWNER/REPO` flags. Pass `--no-git` to disable GitHub injection. GraphQL mutations are blocked at the proxy.
 - Sending a placeholder to an unauthorized host returns `403` (`secret_policy_denied`). Do not log in inside the guest; run `agent-vm access` on the host to inspect the refusal.

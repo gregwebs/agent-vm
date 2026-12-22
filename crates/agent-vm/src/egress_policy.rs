@@ -738,6 +738,26 @@ impl EgressAuthority {
                     .any(|h| h.grants_tls(name, port, &ports))
             })
     }
+    /// Host patterns whose placeholder-bearing requests may reach the origin
+    /// without secret substitution. A group or address allowance can reach any
+    /// destination, so it needs the unrestricted wildcard; otherwise each
+    /// configured hostname with intercepted or port-scoped requests is listed.
+    pub(crate) fn placeholder_passthrough_hosts(&self) -> Vec<String> {
+        let emitted = group_rules(self.groups);
+        if !self.effective.addresses.is_empty() || emitted.public || emitted.private || emitted.host
+        {
+            return vec!["*".to_owned()];
+        }
+        let mut hosts: Vec<String> = self
+            .effective
+            .hostnames
+            .iter()
+            .map(|host| host.name().to_owned())
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        hosts
+    }
     pub(crate) fn policy(&self) -> microsandbox::NetworkPolicy {
         use microsandbox_network::policy::{Action, Destination, DestinationGroup, Rule};
         let emitted = group_rules(self.groups);
@@ -1996,6 +2016,66 @@ mod tests {
             allowances(spellings),
         );
         authority
+    }
+
+    #[test]
+    fn placeholder_passthrough_projects_effective_destinations_only() {
+        let deny = GroupGrants {
+            internet: false,
+            lan: false,
+            host: false,
+        };
+        assert!(
+            authority(deny, &[])
+                .placeholder_passthrough_hosts()
+                .is_empty()
+        );
+        assert_eq!(
+            authority(deny, &["api.example.com"]).placeholder_passthrough_hosts(),
+            vec!["api.example.com"]
+        );
+        assert_eq!(
+            authority(deny, &["api.example.com:8443", "other.example.com:443"])
+                .placeholder_passthrough_hosts(),
+            vec!["api.example.com", "other.example.com"]
+        );
+        for spelling in ["203.0.113.7", "10.0.0.0/24"] {
+            assert_eq!(
+                authority(deny, &[spelling]).placeholder_passthrough_hosts(),
+                vec!["*"],
+                "{spelling}"
+            );
+        }
+        for (internet, lan, host) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                authority(
+                    GroupGrants {
+                        internet,
+                        lan,
+                        host
+                    },
+                    &[]
+                )
+                .placeholder_passthrough_hosts(),
+                vec!["*"]
+            );
+        }
+        // Provisioned credential hosts are not egress authority.
+        assert_eq!(
+            authority(deny, &["allowed.example"]).placeholder_passthrough_hosts(),
+            vec!["allowed.example"]
+        );
+        let recorded = with_recorded(authority(deny, &[]), &["approved.example"]);
+        assert_eq!(
+            recorded.placeholder_passthrough_hosts(),
+            vec!["approved.example"]
+        );
+        let revoked = with_recorded(recorded, &[]);
+        assert!(revoked.placeholder_passthrough_hosts().is_empty());
     }
 
     /// Every derived view, as comparable values. `covers_tls` is asked over a

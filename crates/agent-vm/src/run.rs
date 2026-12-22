@@ -936,6 +936,7 @@ async fn boot(
     // `(PullProgressHandle, JoinHandle)` shape.
     crate::image_acquire::gate_before_sdk_consume().context("preparing sandbox creation")?;
     let resolver = credentials.take_sdk_resolver();
+    let exec_config = config.clone();
     #[cfg(test)]
     let (progress, task) = match take_create_failure_for_tests() {
         Some(message) => {
@@ -1010,6 +1011,7 @@ async fn boot(
         },
         &live,
         &resources,
+        &exec_config,
         || sandbox_log_dir(&session.sandbox_name).display().to_string(),
         SessionLaunch {
             execution,

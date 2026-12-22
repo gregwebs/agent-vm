@@ -129,6 +129,7 @@ use anyhow::Result;
 use cli::{AsyncRuntimeDispatch, Dispatch, PreRuntimeDispatch};
 
 fn main() -> Result<()> {
+    force_file_secret_store();
     // Debug builds only: act as the fake `secretspec serve --read-only` endpoint
     // for the boot-free tests (#202). First, so the fake reads no configuration
     // and starts no runtime before answering frames.
@@ -520,6 +521,30 @@ fn run_msb_passthrough(args: msb_cmd::Args) -> Result<()> {
     exit_with(msb_cmd::run(args)?)
 }
 
+/// Select upstream microsandbox's owner-private file host secret store.
+///
+/// The process default is the OS keyring, which can prompt for Keychain access
+/// on macOS. Launch, setup, image, and passthrough work must never prompt.
+const MICROSANDBOX_SECRET_STORE_ENV: &str = "MSB_SECRET_STORE";
+const MICROSANDBOX_FILE_STORE: &str = "file";
+
+/// Force the file store before any SDK/runtime secret resolution or child spawn.
+///
+/// # Safety
+///
+/// Called from `main` before any thread starts (and from `MsbPrologue::enter`
+/// before Tokio starts). Tests that call it directly must hold
+/// `test_env::guard()`.
+unsafe fn set_file_secret_store() {
+    // SAFETY: caller guarantees single-threaded startup or holds the test env guard.
+    unsafe { std::env::set_var(MICROSANDBOX_SECRET_STORE_ENV, MICROSANDBOX_FILE_STORE) };
+}
+
+fn force_file_secret_store() {
+    // SAFETY: called from `main` before threads or from test helper under guard.
+    unsafe { set_file_secret_store() };
+}
+
 /// The MSB environment prologue: locate MSB_PATH and reroute MSB_HOME before
 /// any Tokio worker exists (setenv is not thread-safe under POSIX).
 struct MsbPrologue {
@@ -528,6 +553,7 @@ struct MsbPrologue {
 
 impl MsbPrologue {
     fn enter() -> Result<Self> {
+        force_file_secret_store();
         msb_install::point_at_msb()?;
         let msb_home = msb_install::configure_msb_home()?;
         Ok(Self { msb_home })
@@ -714,6 +740,22 @@ fn exit_with(code: i32) -> Result<()> {
 mod tests {
     use super::*;
     use crate::launch_target::DirectLaunchFailure;
+
+    #[test]
+    fn force_file_secret_store_overrides_presets() {
+        let mut env = crate::test_env::guard();
+        for preset in [Some("keyring"), Some("invalid"), None] {
+            match preset {
+                Some(value) => env.set_var(MICROSANDBOX_SECRET_STORE_ENV, value),
+                None => env.remove_var(MICROSANDBOX_SECRET_STORE_ENV),
+            }
+            force_file_secret_store();
+            assert_eq!(
+                std::env::var(MICROSANDBOX_SECRET_STORE_ENV).as_deref(),
+                Ok(MICROSANDBOX_FILE_STORE)
+            );
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Full-but-open stdout pipe (issue #400, plan control "B1")
@@ -928,42 +970,54 @@ mod tests {
         }
     }
 
-    /// A backend that routes everything to the process default and only replaces
-    /// agent connectivity, so `SandboxBackend::attach`'s **default** implementation
-    /// runs unmodified against an owned fake relay.
+    /// A context that routes everything to the process default and only replaces
+    /// agent connectivity, so the sandbox operation's **default** attach path runs
+    /// unmodified against an owned fake relay.
     pub(super) struct RelayBackend {
-        pub(super) inner: std::sync::Arc<dyn microsandbox::backend::Backend>,
-        pub(super) client: std::sync::Mutex<Option<microsandbox::agent::AgentClient>>,
+        pub(super) inner: std::sync::Arc<dyn microsandbox::Context>,
+        pub(super) client:
+            std::sync::Arc<std::sync::Mutex<Option<microsandbox::agent::AgentClient>>>,
     }
 
-    impl microsandbox::backend::Backend for RelayBackend {
-        fn kind(&self) -> microsandbox::backend::BackendKind {
+    impl microsandbox::Context for RelayBackend {
+        fn clone_shared(&self) -> std::sync::Arc<dyn microsandbox::Context> {
+            std::sync::Arc::new(Self {
+                inner: std::sync::Arc::clone(&self.inner),
+                client: std::sync::Arc::clone(&self.client),
+            })
+        }
+
+        fn kind(&self) -> microsandbox::ContextKind {
             self.inner.kind()
         }
 
-        fn sandboxes(&self) -> &dyn microsandbox::backend::SandboxBackend {
-            self.inner.sandboxes()
+        fn sandbox_ops(&self) -> &dyn microsandbox::SandboxOps {
+            self.inner.sandbox_ops()
         }
 
-        fn volumes(&self) -> &dyn microsandbox::backend::VolumeBackend {
-            self.inner.volumes()
+        fn volume_ops(&self) -> &dyn microsandbox::VolumeOps {
+            self.inner.volume_ops()
         }
 
-        fn snapshots(&self) -> &dyn microsandbox::backend::SnapshotBackend {
-            self.inner.snapshots()
+        fn snapshot_ops(&self) -> &dyn microsandbox::context::SnapshotOps {
+            self.inner.snapshot_ops()
+        }
+
+        fn service_ops(&self) -> &dyn microsandbox::ServiceOps {
+            self.inner.service_ops()
+        }
+
+        fn as_local(&self) -> Option<&microsandbox::LocalContext> {
+            self.inner.as_local()
         }
 
         fn dial_agent<'a>(
             &'a self,
             _name: &'a str,
             _timeout: std::time::Duration,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = microsandbox::MicrosandboxResult<microsandbox::agent::AgentClient>,
-                    > + Send
-                    + 'a,
-            >,
+        ) -> futures::future::BoxFuture<
+            'a,
+            microsandbox::MicrosandboxResult<microsandbox::agent::AgentClient>,
         > {
             Box::pin(async move {
                 self.client
@@ -1466,10 +1520,11 @@ mod tests {
             )
             .expect("the fake relay handshake");
 
-        let backend: std::sync::Arc<dyn microsandbox::backend::Backend> =
+        let backend: std::sync::Arc<dyn microsandbox::Context> =
             std::sync::Arc::new(RelayBackend {
-                inner: microsandbox::backend::default_backend(),
-                client: std::sync::Mutex::new(Some(client)),
+                inner: microsandbox::resolve_default_backend()
+                    .expect("the default microsandbox context"),
+                client: std::sync::Arc::new(std::sync::Mutex::new(Some(client))),
             });
         let config = microsandbox::SandboxConfig::default();
         // The production request shape for a direct PTY launch: a merged PTY
@@ -1521,7 +1576,7 @@ mod tests {
         // Everything the session and the failure path do happens inside this one
         // runtime scope, so the `drop` below is the thing under test.
         let outcome: anyhow::Result<i32> = {
-            let handle = runtime.block_on(backend.as_ref().sandboxes().exec_stream(
+            let handle = runtime.block_on(backend.as_ref().sandbox_ops().exec_stream(
                 std::sync::Arc::clone(&backend),
                 "probe",
                 &config,

@@ -366,6 +366,7 @@ impl<'a, S: Created + 'a> SessionRunner<'a, S> {
     /// breath, and nothing fallible or awaited comes between them.
     pub(crate) fn start(
         sandbox: &'a S,
+        config: &microsandbox::sandbox::SandboxConfig,
         live: &'a LiveSession,
         ceiling: &ResourceCeiling,
         logs: impl FnOnce() -> String,
@@ -373,7 +374,7 @@ impl<'a, S: Created + 'a> SessionRunner<'a, S> {
         sandbox.follow(live);
         let teardown = LaunchTeardown::new(sandbox, live, sandbox.monitor(ceiling));
         let log_dir = logs();
-        let exec_path = resolved_exec_path(sandbox.config());
+        let exec_path = resolved_exec_path(config);
         Self {
             ops: sandbox.execution(),
             teardown,
@@ -895,6 +896,7 @@ pub(crate) async fn run_created<W, R, O, E, G, S>(
     failed: impl FnOnce(anyhow::Error) -> anyhow::Error,
     live: &LiveSession,
     ceiling: &ResourceCeiling,
+    config: &microsandbox::sandbox::SandboxConfig,
     logs: impl FnOnce() -> String,
     launch: SessionLaunch<'_>,
     notices: &mut LaunchNotices<W>,
@@ -912,7 +914,7 @@ where
         Ok(sandbox) => sandbox,
         Err(error) => return Err(failed(error)),
     };
-    SessionRunner::start(&sandbox, live, ceiling, logs)
+    SessionRunner::start(&sandbox, config, live, ceiling, logs)
         .run(launch, notices, host)
         .await
 }

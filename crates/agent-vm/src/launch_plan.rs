@@ -924,10 +924,12 @@ impl LaunchPlan {
             std::env::current_exe().context("resolving agent-vm executable for credential hook")?;
         let declares_antigravity_web =
             tool_egress_declares_antigravity_web(grant.authorized_tool_egress());
+        let placeholder_passthrough_hosts = network_plan.placeholder_passthrough_hosts();
         let overlay = resources.credentials.overlay(OverlayInputs {
             executable: &executable,
             allowed_repos: &allowed_repos,
             declares_antigravity_web,
+            placeholder_passthrough_hosts: &placeholder_passthrough_hosts,
         })?;
 
         // One synchronous, infallible boot call: socket publish before store
@@ -1417,6 +1419,7 @@ mod tests {
                 "GH_TOKEN",
                 "GITHUB_TOKEN",
                 "GH_CONFIG_DIR",
+                "MSB_SECRET_STORE",
             ] {
                 self._guard.remove_var(variable);
             }
@@ -1424,6 +1427,7 @@ mod tests {
             self._guard.set_var("XDG_STATE_HOME", &self.state);
             self._guard.set_var("XDG_CONFIG_HOME", &self.config);
             self._guard.set_var("MSB_HOME", &self.msb_home);
+            self._guard.set_var("MSB_SECRET_STORE", "file");
             self._guard
                 .set_var("AGENT_VM_TEST_SECURITY", &self.security);
             self._guard

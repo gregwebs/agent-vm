@@ -611,6 +611,7 @@ fn normalize_json(env: &TestEnv, state_dir: &Path, value: &serde_json::Value) ->
     );
     let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
     normalize_host_identity(&mut value);
+    normalize_environment_provenance(&mut value);
     drop_host_gid_group_append(&mut value);
     // Drop the project-path `Mkdir` patches: they are a mechanical function of
     // the project path's ancestors, which differ by platform. Root-mode dotfile
@@ -711,6 +712,40 @@ fn drop_host_gid_group_append(value: &mut serde_json::Value) {
                 .and_then(|path| path.as_str())
                 != Some("/etc/group")
         });
+    }
+}
+
+/// The SDK stores a SHA-256 digest of each environment value in
+/// `environment_provenance`. Host paths such as `$HOME` differ between
+/// fixture tempdirs and runs, so recompute every digest from the tokenized
+/// value the golden already pins. Origins and key sets remain untouched.
+fn normalize_environment_provenance(value: &mut serde_json::Value) {
+    use sha2::{Digest, Sha256};
+
+    let env: BTreeMap<String, String> = value
+        .get("env")
+        .and_then(|env| env.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let key = entry.get("key")?.as_str()?;
+            let value = entry.get("value")?.as_str()?;
+            Some((key.to_string(), value.to_string()))
+        })
+        .collect();
+    let Some(provenance_env) = value
+        .get_mut("environment_provenance")
+        .and_then(|provenance| provenance.get_mut("env"))
+        .and_then(|env| env.as_object_mut())
+    else {
+        return;
+    };
+    for (key, entry) in provenance_env {
+        let Some(env_value) = env.get(key) else {
+            continue;
+        };
+        let digest: [u8; 32] = Sha256::digest(env_value.as_bytes()).into();
+        entry["digest"] = serde_json::json!(digest);
     }
 }
 

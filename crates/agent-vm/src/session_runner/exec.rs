@@ -110,9 +110,6 @@ pub(crate) trait Created: crate::teardown::ExecTeardown {
         ceiling: &crate::resources::ResourceCeiling,
     ) -> crate::resources::ResourceMonitor;
 
-    /// The resolved config, read once for the exec `PATH`.
-    fn config(&self) -> &microsandbox::sandbox::SandboxConfig;
-
     /// The execution projection for this session.
     fn execution(&self) -> Self::Ops<'_>;
 }
@@ -223,10 +220,6 @@ impl Created for microsandbox::Sandbox {
         ceiling: &crate::resources::ResourceCeiling,
     ) -> crate::resources::ResourceMonitor {
         ceiling.monitor(self)
-    }
-
-    fn config(&self) -> &microsandbox::sandbox::SandboxConfig {
-        microsandbox::Sandbox::config(self)
     }
 
     fn execution(&self) -> Self::Ops<'_> {

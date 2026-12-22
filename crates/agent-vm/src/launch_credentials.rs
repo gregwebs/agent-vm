@@ -42,6 +42,8 @@ pub(crate) struct OverlayInputs<'a> {
     pub(crate) executable: &'a Path,
     pub(crate) allowed_repos: &'a [String],
     pub(crate) declares_antigravity_web: bool,
+    /// Egress allowlist projected to placeholder passthrough host patterns.
+    pub(crate) placeholder_passthrough_hosts: &'a [String],
 }
 
 pub(crate) struct CredentialOverlay {
@@ -170,6 +172,7 @@ impl LaunchCredentialsSession {
                 provisioned: self.provisioned,
                 launch: &self.launch,
                 declares_antigravity_web: inputs.declares_antigravity_web,
+                placeholder_passthrough_hosts: inputs.placeholder_passthrough_hosts,
             },
         )?;
         Ok(CredentialOverlay { plan })
@@ -281,6 +284,7 @@ pub(crate) fn durable_network_config_for_test(
             provisioned: ProviderSet::default(),
             launch,
             declares_antigravity_web: false,
+            placeholder_passthrough_hosts: &[],
         },
     )
     .expect("a proxy plan");
@@ -534,6 +538,7 @@ credentials:
                 executable: Path::new("/agent-vm"),
                 allowed_repos,
                 declares_antigravity_web,
+                placeholder_passthrough_hosts: &[],
             })
             .unwrap()
             .apply_to_network(NetworkBuilder::new())
@@ -1256,6 +1261,7 @@ credentials:
                 executable: Path::new("/agent-vm"),
                 allowed_repos: &[],
                 declares_antigravity_web: false,
+                placeholder_passthrough_hosts: &[],
             })
             .unwrap();
         assert_eq!(
@@ -1475,6 +1481,7 @@ credentials:
                 executable: Path::new("/agent-vm"),
                 allowed_repos: &allowed_repos,
                 declares_antigravity_web: false,
+                placeholder_passthrough_hosts: &[],
             })
             .unwrap();
         let narrowing = overlay.narrowing();

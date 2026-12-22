@@ -923,7 +923,7 @@ fn msb_passthrough_keeps_its_db_guard_runtime_positive_control() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("msb 0.7.13"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("msb 0.8.7"));
     assert!(h.load_lines().is_empty(), "msb loads no config");
     assert!(h.runtime_lines().is_empty(), "no DB: no guard runtime");
 

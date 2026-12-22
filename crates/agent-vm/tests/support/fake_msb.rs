@@ -42,11 +42,11 @@ mod fixture_executable;
 /// `msb_install::expected_msb_version()`: these are black-box tests that spawn
 /// the compiled binary and do not link the crate. If it drifts, every harness
 /// fails at `point_at_msb`.
-pub const VERSION_LINE: &str = "msb 0.7.13";
+pub const VERSION_LINE: &str = "msb 0.8.7";
 
 /// Launch capabilities of the packaged runtime with `net` enabled. Both fakes
 /// share this source; the contract test compares it to the bundled CLI handler.
-const PROTOCOL_JSON: &str = r#"{"protected_guest_state":true,"protocols":[2,1],"required_restore_backing":true,"header_credentials":true,"tcp_accept_queue_size":true,"max_inbound_tcp_connections":true,"http_deny_message":true,"http_deny_json":true,"http_connect_proxy":true,"http_connect_proxy_auth":true,"proxy_from_env":true,"guest_clock":true,"fs_state_limit":true,"nested_virt":false,"exec_limits":true}"#;
+const PROTOCOL_JSON: &str = r#"{"storage_reader":true,"protected_guest_state":true,"header_fields":true,"header_credentials":true,"protocols":[2,1],"required_restore_backing":true,"tcp_accept_queue_size":true,"tcp_nagle":true,"max_inbound_tcp_connections":true,"http_deny_message":true,"http_deny_json":true,"http_connect_proxy":true,"http_connect_proxy_auth":true,"proxy_from_env":true,"guest_clock":true,"fs_state_limit":true,"configuration_retention":true,"nested_virt":false,"exec_limits":true,"multi_tenant":true,"deferred_command_bindings":true,"restored_exec_limits":true}"#;
 
 /// How the fake runtime answers an invocation other than `--version`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,13 +279,13 @@ fn main() {{
     }
 }
 
-/// Write `dir/msb` in [`Mode::VersionOnly`] and return its path.
+/// Write `dir/msb` in [`Mode::LaunchSeam`] and return its path.
 ///
-/// Kept as the minimal fixture for harnesses that only need `--version` to
-/// satisfy `point_at_msb`. It installs the complete pair too, so a harness that
-/// later reaches the runtime does not fail for a fixture reason.
+/// Harnesses that only need `--version` are satisfied, and a harness that later
+/// reaches the runtime can complete the launch-protocol probe instead of failing
+/// for a fixture reason.
 pub fn write(dir: &Path) -> PathBuf {
-    install_pair(dir, Mode::VersionOnly).path
+    install_pair(dir, Mode::LaunchSeam).path
 }
 
 /// Write an executable decoy for a host fallback program (`docker`, `buildx`,
@@ -439,17 +439,23 @@ mod tests {
                 .join("../../vendor/microsandbox/crates/cli/bin/main.rs"),
         )
         .unwrap();
-        let handler = source
-            .split_once("Commands::LaunchProtocol => {")
-            .unwrap()
-            .1;
-        let fields = handler
-            .split_once("LaunchCapabilities {")
-            .unwrap()
-            .1
-            .split_once("})")
-            .unwrap()
-            .0;
+        let helper = source.split_once("fn own_launch_capabilities()").unwrap().1;
+        let function_body = helper.split_once('{').unwrap().1;
+        let after_literal = function_body.split_once("LaunchCapabilities {").unwrap().1;
+        let mut brace_depth = 0usize;
+        let mut end = None;
+        for (index, character) in after_literal.char_indices() {
+            match character {
+                '{' => brace_depth += 1,
+                '}' if brace_depth == 0 => {
+                    end = Some(index);
+                    break;
+                }
+                '}' => brace_depth -= 1,
+                _ => {}
+            }
+        }
+        let fields = &after_literal[..end.expect("'LaunchCapabilities' has a closing brace")];
         let mut actual = serde_json::Map::new();
         let mut net_gated = 0;
         // Capabilities the runtime discovers on the host instead of advertising
@@ -466,6 +472,12 @@ mod tests {
                 // minimal no-net build. Never silently accept other cfgs.
                 net_gated += 1;
                 serde_json::Value::Bool(true)
+            } else if value == "Some(cfg!(feature = \"net\"))" {
+                net_gated += 1;
+                serde_json::Value::Bool(true)
+            } else if value == "microsandbox_filesystem::agentd::EMBEDDED_STORAGE_READER" {
+                // The packaged fixture models the embedded-agent build.
+                serde_json::Value::Bool(true)
             } else if let Some(array) = value.strip_prefix("vec!") {
                 serde_json::from_str(array).expect("literal protocol array")
             } else if matches!(value, "true" | "false") {
@@ -480,7 +492,7 @@ mod tests {
             assert!(actual.insert(name.to_owned(), parsed).is_none());
         }
         assert_eq!(
-            net_gated, 6,
+            net_gated, 11,
             "review feature-gating changes at a vendor bump"
         );
         assert_eq!(
@@ -531,10 +543,8 @@ mod tests {
         }
         out.push(&fields[start..]);
         out.retain(|field| !field.trim().is_empty());
-        // The caller stops at the first `})`, which an unbalanced literal could
-        // match early and hide the fields after it. Requiring depth 0 at the end
-        // turns such a truncation into a failure instead of a shorter, silently
-        // unchecked capability list.
+        // Requiring depth 0 at the end turns an unbalanced or truncated literal
+        // into a failure instead of a shorter, silently unchecked capability list.
         assert_eq!(
             depth, 0,
             "the LaunchCapabilities literal must end at bracket depth 0"

@@ -559,11 +559,6 @@ impl Created for FakeCreated {
             .expect("one monitor")
     }
 
-    fn config(&self) -> &microsandbox::sandbox::SandboxConfig {
-        note(&self.state.launch, "config");
-        &self.state.config
-    }
-
     fn execution(&self) -> FakeOps {
         note(&self.state.launch, "execution");
         FakeOps {

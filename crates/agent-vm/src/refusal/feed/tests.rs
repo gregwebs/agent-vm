@@ -740,7 +740,7 @@ fn final_wait_is_bounded_with_a_held_lock() {
 
 // -- the real SDK engine, no VM --------------------------------------------
 
-/// A real `LocalBackend` over a temp home, with a hand-written `network.log` for
+/// A real `LocalContext` over a temp home, with a hand-written `network.log` for
 /// `name`. No DB row and no VM: the log engine only needs the directory.
 fn real_engine_home(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let home = tempfile::tempdir().unwrap();
@@ -749,33 +749,30 @@ fn real_engine_home(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     (home, logs)
 }
 
-fn backend(home: &std::path::Path) -> Arc<dyn microsandbox::Backend> {
+fn backend(home: &std::path::Path) -> Arc<dyn microsandbox::Context> {
     Arc::new(
-        microsandbox::LocalBackend::builder()
+        microsandbox::LocalContext::builder()
+            .config_path(home.join("missing-config.json"))
             .home(home)
-            .build_lazy()
-            .expect("a local backend over a temp home"),
+            .build()
+            .expect("a local context over a temp home"),
     )
 }
 
 /// The production opener's shape, over the SDK's public stream entry point: the
-/// scoped backend is what makes it read *this* home, and no `Sandbox` is needed
-/// because the log engine only reads the directory.
-///
-/// The scope is established *here*, inside whatever task calls the opener, not
-/// around the test body: a task-local installed around a `spawn` is not reliably
-/// visible to the spawned task, and the feed is always a spawned task.
-fn public_opener(name: &str, backend: Arc<dyn microsandbox::Backend>) -> Opener {
+/// context is what makes it read *this* home, and no `Sandbox` is needed because
+/// the log engine only reads the directory.
+fn public_opener(name: &str, backend: Arc<dyn microsandbox::Context>) -> Opener {
     let name = name.to_owned();
     Arc::new(move |options: LogStreamOptions| {
         let name = name.clone();
         let backend = Arc::clone(&backend);
         async move {
-            microsandbox::with_backend(backend, async move {
-                let stream = microsandbox::logs::log_stream(&name, &options).await?;
-                Ok(Box::pin(stream) as LogStream)
-            })
-            .await
+            let stream = backend
+                .sandbox_ops()
+                .log_stream(Arc::clone(&backend), &name, &options)
+                .await?;
+            Ok(Box::pin(stream) as LogStream)
         }
         .boxed()
     })
@@ -790,7 +787,7 @@ async fn missed_rotation_reopens_without_double_counting() {
     let (_root, dir) = dir();
     let persist = Persister::new(dir.clone());
 
-    microsandbox::with_backend(Arc::clone(&backend), async {
+    {
         std::fs::write(
             logs.join("network.log"),
             format!(
@@ -831,8 +828,7 @@ async fn missed_rotation_reopens_without_double_counting() {
         }
         let _ = stop.send(true);
         let _ = task.await;
-    })
-    .await;
+    }
 
     let snapshot = live.snapshot();
     assert_eq!(
@@ -865,7 +861,7 @@ async fn finish_drains_lines_written_after_the_last_poll() {
     let backend = backend(home.path());
     let path = logs.join("network.log");
 
-    microsandbox::with_backend(Arc::clone(&backend), async {
+    {
         std::fs::write(&path, format!("{}\n", record_line(1, 2001, None))).unwrap();
         let live = live();
         let (_root, dir) = dir();
@@ -904,17 +900,20 @@ async fn finish_drains_lines_written_after_the_last_poll() {
         file.sync_all().unwrap();
 
         // `finish`'s drain: the same engine, from the cursor, not following.
-        let drained = microsandbox::logs::log_stream(
-            NAME,
-            &LogStreamOptions {
-                sources: vec![LogSource::Network],
-                start: LogStreamStart::From(cursor),
-                until: None,
-                follow: false,
-            },
-        )
-        .await
-        .expect("the drain opens");
+        let drained = backend
+            .sandbox_ops()
+            .log_stream(
+                Arc::clone(&backend),
+                NAME,
+                &LogStreamOptions {
+                    sources: vec![LogSource::Network],
+                    start: LogStreamStart::From(cursor),
+                    until: None,
+                    follow: false,
+                },
+            )
+            .await
+            .expect("the drain opens");
         let mut drain = Box::pin(drained);
         let mut ports = Vec::new();
         while let Some(item) = drain.next().await {
@@ -930,8 +929,7 @@ async fn finish_drains_lines_written_after_the_last_poll() {
             vec![Some(2002), Some(2003)],
             "the lines written after the last poll are exactly what the drain returns"
         );
-    })
-    .await;
+    }
 }
 
 /// The whole path, real engine and real log: a line written to the runtime's
@@ -948,7 +946,7 @@ async fn a_line_reaches_the_log_within_two_seconds_of_ingestion() {
     let (_root, dir) = dir();
     let persist = Persister::new(dir.clone());
 
-    microsandbox::with_backend(Arc::clone(&backend), async {
+    {
         let task_start = std::time::Instant::now();
         let ingest_deadline = task_start + Duration::from_secs(30);
         let (stop, receiver) = watch::channel(false);
@@ -1002,8 +1000,7 @@ async fn a_line_reaches_the_log_within_two_seconds_of_ingestion() {
         }
         let _ = stop.send(true);
         let _ = task.await;
-    })
-    .await;
+    }
     assert_eq!(live.snapshot().entries.len(), 1);
     assert_eq!(live.snapshot().entries[0].key.kind, Kind::NetworkDenial);
     // The decode went through the runtime's own record type.

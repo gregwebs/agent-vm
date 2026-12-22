@@ -200,6 +200,9 @@ impl PortNot53Or853 {
     }
 }
 impl HostnameAllowance {
+    pub(crate) fn name(&self) -> &str {
+        self.name.as_str()
+    }
     pub(crate) fn domain(&self) -> &DomainName {
         &self.domain
     }

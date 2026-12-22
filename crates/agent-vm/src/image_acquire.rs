@@ -126,10 +126,10 @@
 //! already-held-lock variant, so taking it would deadlock.
 
 use anyhow::anyhow;
-use microsandbox::{MicrosandboxError, backend};
+use microsandbox::{MicrosandboxError, resolve_default_backend};
 use microsandbox_image::{
-    CachedImageMetadata, GlobalCache, ImageError, Platform, PullOptions, PullPolicy, PullResult,
-    Reference, Registry,
+    CacheAuthProvenance, CachedImageMetadata, Digest, GlobalCache, ImageError, Platform,
+    PullOptions, PullPolicy, PullResult, Reference, Registry,
 };
 use rustix::fs::{FileType, Mode, OFlags};
 use std::future::Future;
@@ -218,7 +218,7 @@ impl ImageRoots {
 }
 
 fn ambient_cache_dir() -> anyhow::Result<PathBuf> {
-    let backend = backend::default_backend();
+    let backend = resolve_default_backend()?;
     Ok(backend
         .as_local()
         .ok_or_else(|| {
@@ -325,7 +325,7 @@ async fn production_pull(request: PullRequest<'_>) -> Result<PullResult, Acquire
         reference,
         label,
     } = request;
-    let backend = backend::default_backend();
+    let backend = resolve_default_backend().map_err(AcquireError::RegistrySettings)?;
     let local = backend.as_local().ok_or(AcquireError::NonLocalBackend)?;
     let settings = local
         .registry_config(
@@ -1191,7 +1191,11 @@ impl NativeAcquisition {
                     return Ok(CacheLookup::Unusable);
                 }
                 gate::detail(gate::Stage::CacheValidated).map_err(AcquireError::TestGate)?;
-                self.preserve(target, &metadata, evidence).await?;
+                let provenance = self
+                    .read_pull_auth(canonical.reference())
+                    .unwrap_or(CacheAuthProvenance::Unknown);
+                self.preserve(target, &metadata, evidence, provenance)
+                    .await?;
                 return Ok(CacheLookup::Hit(Box::new(metadata)));
             }
             None if canonical_present => {
@@ -1208,6 +1212,9 @@ impl NativeAcquisition {
         let guard = ReferenceGuard::acquire_quiet(&path).await?;
         let present = path.exists();
         let metadata = self.cached_complete(precanonical)?;
+        let provenance = self
+            .read_pull_auth(precanonical)
+            .unwrap_or(CacheAuthProvenance::Unknown);
         // Release the old spelling's guard before taking the canonical source's
         // guard: reference guards are ordered by native metadata-key bytes, and a
         // derived child may sort before the source (see ARCHITECTURE.md). The
@@ -1225,9 +1232,10 @@ impl NativeAcquisition {
             return Ok(CacheLookup::Unusable);
         }
         gate::detail(gate::Stage::CacheValidated).map_err(AcquireError::TestGate)?;
-        self.preserve(target, &metadata, evidence).await?;
+        self.preserve(target, &metadata, evidence, provenance)
+            .await?;
         match self
-            .migrate_canonical_key(target, &metadata, policy)
+            .migrate_canonical_key(target, &metadata, policy, provenance)
             .await?
         {
             CanonicalPublication::Published => Ok(CacheLookup::Hit(Box::new(metadata))),
@@ -1262,8 +1270,11 @@ impl NativeAcquisition {
         if !self.needs_repair(canonical.reference(), &receipt.metadata())? {
             return Ok(Repair::NotNeeded);
         }
+        let provenance = self
+            .read_pull_auth(canonical.reference())
+            .unwrap_or(CacheAuthProvenance::Unknown);
         match self
-            .publish_metadata(canonical.reference(), &receipt.metadata())
+            .publish_metadata(canonical.reference(), &receipt.metadata(), provenance)
             .await
         {
             Ok(()) => Ok(Repair::Published),
@@ -1286,6 +1297,7 @@ impl NativeAcquisition {
         target: &OciTarget,
         metadata: &CachedImageMetadata,
         policy: AssociationPolicy,
+        provenance: CacheAuthProvenance,
     ) -> Result<CanonicalPublication, AcquireError> {
         let reference = target.canonical().reference();
         let path = self.cache.image_metadata_path(reference);
@@ -1306,7 +1318,7 @@ impl NativeAcquisition {
             }
             None => {}
         }
-        let write = self.publish_metadata(reference, metadata).await;
+        let write = self.publish_metadata(reference, metadata, provenance).await;
         drop(guard);
         write?;
         Ok(CanonicalPublication::Published)
@@ -1460,8 +1472,16 @@ impl NativeAcquisition {
         // Release it *before* taking the acquired key's guard: the reference
         // guards have one documented order (see ARCHITECTURE.md).
         drop(guard);
-        self.preserve(target, &metadata, Preservation::FreshAcquisition)
-            .await?;
+        let provenance = self
+            .read_pull_auth(&reference)
+            .unwrap_or(CacheAuthProvenance::Unknown);
+        self.preserve(
+            target,
+            &metadata,
+            Preservation::FreshAcquisition,
+            provenance,
+        )
+        .await?;
         self.validated(target, metadata)
     }
 
@@ -1487,6 +1507,7 @@ impl NativeAcquisition {
         target: &OciTarget,
         metadata: &CachedImageMetadata,
         evidence: Preservation,
+        provenance: CacheAuthProvenance,
     ) -> Result<(), AcquireError> {
         let acquired = self
             .acquired_reference(target, &metadata.manifest_digest)
@@ -1515,7 +1536,7 @@ impl NativeAcquisition {
             None => None,
         };
         if evidence.republishes_unchanged() || self.needs_repair(acquired.reference(), metadata)? {
-            self.publish_metadata(acquired.reference(), metadata)
+            self.publish_metadata(acquired.reference(), metadata, provenance)
                 .await?;
         }
         if let Some(receipt) = receipt {
@@ -1554,23 +1575,82 @@ impl NativeAcquisition {
         &self,
         reference: &Reference,
         metadata: &CachedImageMetadata,
+        provenance: CacheAuthProvenance,
     ) -> Result<(), AcquireError> {
         self.cache
-            .write_image_metadata_async(reference, metadata)
+            .write_image_metadata_with_provenance_async(reference, metadata, provenance)
             .await
             .map_err(|source| AcquireError::Native {
                 stage: AcquireStage::CanonicalPublication,
                 source,
             })?;
-        let matches = self.cached_complete(reference)?.is_some_and(|readback| {
+        let cached = match self.cached_complete(reference)? {
+            Some(cached) => Some(cached),
+            None => self.complete_metadata(reference)?,
+        };
+        let matches = cached.as_ref().is_some_and(|readback| {
             readback.manifest_digest == metadata.manifest_digest
-                && ContentIdentity::of(&readback) == ContentIdentity::of(metadata)
+                && ContentIdentity::of(readback) == ContentIdentity::of(metadata)
                 && readback.raw_config_json == metadata.raw_config_json
         });
         if !matches {
             return Err(AcquireError::Identity);
         }
         Ok(())
+    }
+
+    /// Read the authentication provenance a native loader recorded for this
+    /// reference, without creating or repairing anything.
+    fn read_pull_auth(&self, reference: &Reference) -> Option<CacheAuthProvenance> {
+        let path = self.cache.image_metadata_path(reference);
+        let bytes = crate::host_paths::read_optional_bounded_regular_file_no_follow(
+            &path,
+            receipt::MAX_RECEIPT_BYTES,
+        )
+        .ok()??;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        match value.get("pull_auth").and_then(|entry| entry.as_str()) {
+            Some("anonymous") => Some(CacheAuthProvenance::Anonymous),
+            Some("authenticated") => Some(CacheAuthProvenance::Authenticated),
+            Some("local_archive") => Some(CacheAuthProvenance::LocalArchive),
+            Some("unknown") | None => Some(CacheAuthProvenance::Unknown),
+            Some(_) => None,
+        }
+    }
+
+    /// Read back a complete metadata entry without applying the native
+    /// unauthenticated-cache-hit provenance gate. Used only for writes this
+    /// process just performed and for entries a production pull just wrote with
+    /// credentials, whose provenance is preserved rather than downgraded.
+    fn complete_metadata(
+        &self,
+        reference: &Reference,
+    ) -> Result<Option<CachedImageMetadata>, AcquireError> {
+        let metadata = match self.cache.read_image_metadata(reference) {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => return Ok(None),
+            Err(_) => return Ok(None),
+        };
+        let Ok(manifest_digest) = metadata.manifest_digest.parse::<Digest>() else {
+            return Ok(None);
+        };
+        let Ok(diff_ids) = metadata
+            .layers
+            .iter()
+            .map(|layer| layer.diff_id.parse::<Digest>())
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return Ok(None);
+        };
+        if !self.cache.all_layers_materialized(&diff_ids)
+            || !self.cache.is_fsmeta_materialized(&manifest_digest)
+            || !self.cache.is_vmdk_materialized(&manifest_digest)
+            || ValidatedDigest::parse(&metadata.manifest_digest).is_err()
+            || check_host_platform(&metadata.raw_config_json).is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(metadata))
     }
 
     fn validated(
@@ -1604,14 +1684,30 @@ impl NativeAcquisition {
             },
         )
         .map_err(|error| ValidationError::Completeness(error.into()))?;
-        let (cached_result, metadata) = cached.ok_or(ValidationError::Identity)?;
-        let resolved = result.manifest_digest.to_string();
-        if metadata.manifest_digest != resolved
-            || cached_result.manifest_digest != result.manifest_digest
-            || ValidatedDigest::parse(&metadata.manifest_digest).is_err()
-        {
-            return Err(ValidationError::Identity);
-        }
+        let metadata = match cached {
+            Some((cached_result, metadata)) => {
+                let resolved = result.manifest_digest.to_string();
+                if metadata.manifest_digest != resolved
+                    || cached_result.manifest_digest != result.manifest_digest
+                    || ValidatedDigest::parse(&metadata.manifest_digest).is_err()
+                {
+                    return Err(ValidationError::Identity);
+                }
+                metadata
+            }
+            None => {
+                let metadata = self
+                    .complete_metadata(reference)
+                    .map_err(|_| ValidationError::Identity)?
+                    .ok_or(ValidationError::Identity)?;
+                if metadata.manifest_digest != result.manifest_digest.to_string()
+                    || ValidatedDigest::parse(&metadata.manifest_digest).is_err()
+                {
+                    return Err(ValidationError::Identity);
+                }
+                metadata
+            }
+        };
         check_host_platform(&metadata.raw_config_json).map_err(ValidationError::Platform)?;
         Ok(metadata)
     }
