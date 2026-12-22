@@ -514,6 +514,27 @@ impl PreparedImage {
 /// shared image cache publication barrier once `Sandbox::create_*` returns.
 pub(crate) struct ImageBarrier(#[allow(dead_code)] PreparedImage);
 
+#[cfg(test)]
+impl ImageBarrier {
+    /// An image barrier whose release runs `observer`, through the same
+    /// [`TestImageStub::on_drop`] hook a prepared fixture uses.
+    pub(crate) fn for_test_with_drop_observer(observer: impl FnOnce() + Send + 'static) -> Self {
+        Self(PreparedImage::Stub(Box::new(TestImageStub {
+            boot: BootImage::launch_build(
+                crate::boot_image::ImageRef::from_override("example/app:dev".to_string())
+                    .expect("a valid fixture image reference"),
+                PathBuf::from("Dockerfile"),
+            ),
+            sdk_reference: "example/app:dev".to_string(),
+            pull_policy: microsandbox::sandbox::PullPolicy::IfMissing,
+            is_local_registry: false,
+            image_env: Some(vec!["PATH=/usr/local/bin:/usr/bin:/bin".to_string()]),
+            request_labels: None,
+            on_drop: Some(Box::new(observer)),
+        })))
+    }
+}
+
 /// Ordered pre-boot resource owner used while `prepare` is still fallible.
 ///
 /// Field declaration order IS the drop order: image barrier -> credential
