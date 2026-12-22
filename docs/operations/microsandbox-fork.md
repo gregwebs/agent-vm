@@ -5,7 +5,7 @@ Every feature `gregwebs/microsandbox` carries on top of upstream
 [ADR-0093](../adr/0093-prefer-upstream-mechanisms-over-fork-patches.md).
 Update this table on each re-apply.
 
-- **Fork baseline:** v0.8.7 + 26 commits (`vendor/microsandbox` at `5eeb585c`).
+- **Fork baseline:** v0.8.7 + 33 commits (`vendor/microsandbox` at `60243abdd`).
 - **Next target:** next upstream release.
 
 ## Buckets
