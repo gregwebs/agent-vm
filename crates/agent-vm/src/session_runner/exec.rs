@@ -109,10 +109,12 @@ pub(crate) trait Created: crate::teardown::ExecTeardown {
     ///
     /// Production reads the persisted config back from the SDK inspection API
     /// after create, so image OCI `ENV` defaults (including `PATH`) are present.
-    /// `None` is only used by callers whose created handle cannot expose config;
-    /// the runner then falls back to the launch config it was given.
-    fn config_env(&self)
-    -> impl std::future::Future<Output = Option<Vec<(String, String)>>> + Send;
+    /// Inspection errors are returned, not treated as an absent config.
+    /// `None` is only used when the created handle exposes no local config; the
+    /// runner then falls back to the launch config it was given.
+    fn config_env(
+        &self,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<Vec<(String, String)>>>> + Send;
 
     /// Start the per-launch resource monitor (ADR-0070 D2).
     fn monitor(
@@ -227,16 +229,19 @@ impl Created for microsandbox::Sandbox {
 
     fn config_env(
         &self,
-    ) -> impl std::future::Future<Output = Option<Vec<(String, String)>>> + Send {
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<Vec<(String, String)>>>> + Send
+    {
         async move {
-            let inspection = self.config().await.ok()?;
-            let spec = inspection.local_spec()?;
-            Some(
+            let inspection = self.config().await.map_err(anyhow::Error::new)?;
+            let Some(spec) = inspection.local_spec() else {
+                return Ok(None);
+            };
+            Ok(Some(
                 spec.env
                     .iter()
                     .map(|entry| (entry.key.clone(), entry.value.clone()))
                     .collect(),
-            )
+            ))
         }
     }
 

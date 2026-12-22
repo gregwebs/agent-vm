@@ -244,6 +244,8 @@ pub(super) struct FakeState {
     pub(super) requests: Mutex<Vec<Request>>,
     /// The config `start` reads the exec PATH from.
     pub(super) config: microsandbox::sandbox::SandboxConfig,
+    /// When set, the created-config inspection fails.
+    pub(super) config_fails: AtomicBool,
     /// The answer to the non-ASCII project-path probe.
     pub(super) path_exists: AtomicBool,
     /// The one attach answer: a code, or the SDK error to fail with.
@@ -323,6 +325,7 @@ impl FakeState {
             guest: Lane::default(),
             requests: Mutex::new(Vec::new()),
             config,
+            config_fails: AtomicBool::new(false),
             path_exists: AtomicBool::new(true),
             attach: Mutex::new(None),
             exec: Mutex::new(None),
@@ -547,11 +550,15 @@ impl Created for FakeCreated {
 
     fn config_env(
         &self,
-    ) -> impl std::future::Future<Output = Option<Vec<(String, String)>>> + Send {
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<Vec<(String, String)>>>> + Send
+    {
         let state = Arc::clone(&self.state);
         async move {
             note(&state.launch, "config");
-            Some(
+            if state.config_fails.load(Ordering::SeqCst) {
+                anyhow::bail!("injected created-config inspection failure");
+            }
+            Ok(Some(
                 state
                     .config
                     .spec
@@ -559,7 +566,7 @@ impl Created for FakeCreated {
                     .iter()
                     .map(|entry| (entry.key.clone(), entry.value.clone()))
                     .collect(),
-            )
+            ))
         }
     }
 

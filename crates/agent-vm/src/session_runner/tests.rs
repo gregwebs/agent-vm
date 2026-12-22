@@ -301,6 +301,7 @@ impl Fixture {
             },
         )
         .await
+        .expect("the session runner starts")
     }
 }
 
@@ -512,6 +513,31 @@ async fn start_owns_this_monitor_before_logs_and_drop_aborts_it() {
 }
 
 #[tokio::test]
+async fn start_propagates_created_config_inspection_errors() {
+    let mut fx = fixture().await;
+    fx.arm_default();
+    fx.state.config_fails.store(true, Ordering::SeqCst);
+    let precreate = sandbox_config_with_env(vec![("PATH", "/precreate/bin")]);
+    let result = SessionRunner::start(&fx.sandbox, &precreate, &fx.live, &fx.ceiling, || {
+        "/logs/probe".to_owned()
+    })
+    .await;
+    let Err(error) = result else {
+        panic!("config inspection failure must fail session start");
+    };
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("reading created sandbox configuration"),
+        "missing start context: {message}"
+    );
+    assert!(
+        message.contains("injected created-config inspection failure"),
+        "missing inspection cause: {message}"
+    );
+    assert_eq!(observed(&fx.state.launch), ["follow", "monitor", "config"]);
+}
+
+#[tokio::test]
 async fn start_prefers_created_image_path_over_precreate_config() {
     let mut fx = fixture().await;
     fx.arm_default();
@@ -519,7 +545,8 @@ async fn start_prefers_created_image_path_over_precreate_config() {
     let runner = SessionRunner::start(&fx.sandbox, &precreate, &fx.live, &fx.ceiling, || {
         "/logs/probe".to_owned()
     })
-    .await;
+    .await
+    .expect("the session runner starts");
 
     assert_eq!(
         runner.exec_path, "/opt/fake/bin:/usr/bin",

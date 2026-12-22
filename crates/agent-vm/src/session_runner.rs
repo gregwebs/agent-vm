@@ -383,13 +383,16 @@ impl<'a, S: Created + 'a> SessionRunner<'a, S> {
         live: &'a LiveSession,
         ceiling: &ResourceCeiling,
         logs: impl FnOnce() -> String,
-    ) -> Self {
+    ) -> Result<Self> {
         sandbox.follow(live);
         let teardown = LaunchTeardown::new(sandbox, live, sandbox.monitor(ceiling));
         let log_dir = logs();
         // The created sandbox's persisted config carries the acquired image's OCI
         // env defaults; the pre-create clone (`config`) lacks them.
-        let resolved_env = sandbox.config_env().await;
+        let resolved_env = sandbox
+            .config_env()
+            .await
+            .context("reading created sandbox configuration")?;
         let exec_path = resolved_env.map(|env| {
             resolved_exec_path_entries(
                 env.iter()
@@ -397,13 +400,13 @@ impl<'a, S: Created + 'a> SessionRunner<'a, S> {
             )
         });
         let exec_path = exec_path.unwrap_or_else(|| resolved_exec_path(config));
-        Self {
+        Ok(Self {
             ops: sandbox.execution(),
             teardown,
             live,
             exec_path,
             log_dir,
-        }
+        })
     }
 }
 
@@ -937,7 +940,7 @@ where
         Err(error) => return Err(failed(error)),
     };
     SessionRunner::start(&sandbox, config, live, ceiling, logs)
-        .await
+        .await?
         .run(launch, notices, host)
         .await
 }
