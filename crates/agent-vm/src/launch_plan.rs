@@ -768,6 +768,10 @@ impl LaunchPlan {
         if let Some(warning) = pi_report.launch_warning() {
             notices.emit_block(warning)?;
         }
+        let pi_extensions = crate::pi_extension_inspection::inspect_project(&session.state_dir);
+        if let Some(warning) = pi_extensions.launch_warning() {
+            notices.emit_block(warning)?;
+        }
         session.ensure_dirs(&home_links)?;
         if !root_mode {
             session
