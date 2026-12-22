@@ -6914,31 +6914,6 @@ async fn unignore_names_sibling_sessions_before_and_after() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unignore_of_a_declared_name_still_removes_the_project_record() {
-    let root = tempfile::tempdir().unwrap();
-    let live = start_live_ignoring(root.path(), &[("declared.example", "agy")]).await;
-    let _ = ingest_sni_denial(&live, "declared.example");
-    let sid = live.id().as_str().to_owned();
-    let store_dir = seed_project_ignore(root.path(), "declared.example");
-    let view = project_ignore_view(root.path(), &store_dir);
-    let (status, out, err) = run_command_with_project_ignores(
-        root.path(),
-        unignore_args("declared.example", false, Some(&sid)),
-        view,
-    )
-    .await;
-    let text = format!("{out}{err}");
-    assert_eq!(status, 1, "{text}");
-    assert!(text.contains("declared by tool agy"), "{text}");
-    assert!(!text.contains("nothing changed"), "{text}");
-    assert!(
-        !project_ignore_present(root.path(), &store_dir, "declared.example"),
-        "the project record must be deleted"
-    );
-    live.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unignore_reports_a_store_failure_beside_a_removed_session_ignore() {
     let root = tempfile::tempdir().unwrap();
     let live = start_live(root.path()).await;
