@@ -1,5 +1,8 @@
 //! Black-box coverage for the hidden interceptor command's stdin/stdout boundary.
 
+#[path = "support/fixture_executable.rs"]
+mod fixture_executable;
+
 use std::{
     fs,
     io::{Read, Write},
@@ -158,15 +161,13 @@ fn the_watchdog_fails_a_nonterminating_child_instead_of_hanging() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("finished");
     let script = dir.path().join("nonterminating");
-    fs::write(
+    fixture_executable::write_executable(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\n(sleep 2; touch '{}') &\nexec /bin/sleep 300\n",
             marker.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let start = Instant::now();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -212,16 +213,14 @@ fn a_descendant_holding_a_pipe_fails_instead_of_truncating_the_output() {
     // closes stdout, so only stderr is diagnostic-worthy). The second one is
     // scheduled to touch its marker *after* the grace must have expired, so the
     // marker can only exist if the failure path did not kill the group.
-    fs::write(
+    fixture_executable::write_executable(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\n( exec 1>/dev/null; sleep 60 ) &\n\
              ( exec 1>/dev/null 2>/dev/null; sleep 6; touch '{}' ) &\nexit 0\n",
             marker.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let start = Instant::now();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -564,8 +563,10 @@ fn hidden_hook_rejects_invalid_oauth_before_host_cli_lock_or_token_file() {
     let bin = home.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let codex = bin.join("codex");
-    fs::write(&codex, format!("#!/bin/sh\\ntouch {}\\n", marker.display())).unwrap();
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture_executable::write_executable(
+        &codex,
+        &format!("#!/bin/sh\\ntouch {}\\n", marker.display()),
+    );
     let request = b"POST /oauth/token?not-allowed HTTP/1.1\r\nHost: auth.openai.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n";
     let mut command = Command::new(env!("CARGO_BIN_EXE_agent-vm"));
     command
@@ -587,8 +588,7 @@ fn hidden_hook_rejects_invalid_oauth_before_host_cli_lock_or_token_file() {
 }
 
 fn write_executable(path: &Path) {
-    fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture_executable::write_executable(path, "#!/bin/sh\nexit 0\n");
 }
 
 fn run_positive(provider: &str, sni: &str, request: String, bearer: &str) -> Output {
@@ -700,12 +700,10 @@ fn run_unavailable(
     } else {
         "codex"
     };
-    fs::write(
-        bin.join(cli_name),
-        format!("#!/bin/sh\ntouch {}\n", marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(bin.join(cli_name), fs::Permissions::from_mode(0o755)).unwrap();
+    fixture_executable::write_executable(
+        &bin.join(cli_name),
+        &format!("#!/bin/sh\ntouch {}\n", marker.display()),
+    );
     home_setup(home.path());
     let mut command = Command::new(env!("CARGO_BIN_EXE_agent-vm"));
     command
@@ -848,8 +846,7 @@ fn hidden_hook_due_anthropic_credential_rotates_through_real_host_cli_and_instal
         marker = marker.display(),
         creds = creds_path.display(),
     );
-    fs::write(bin.join("claude"), script).unwrap();
-    fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+    fixture_executable::write_executable(&bin.join("claude"), &script);
 
     // The fake CLI script needs real `touch`/`cat` on its own PATH in
     // addition to the isolated bin dir the hook itself resolves `claude`
@@ -977,8 +974,7 @@ mod keychain {
     }
 
     fn write_script(path: &Path, body: &str) {
-        fs::write(path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        super::fixture_executable::write_executable(path, body);
     }
 
     fn blob(token: &str, expires_at_ms: i64) -> String {

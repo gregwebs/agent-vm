@@ -86,18 +86,42 @@ pub fn project_tempdir() -> tempfile::TempDir {
 ///
 /// Inert off macOS, where nothing reads a keychain.
 pub fn security_without_host_keychain() -> (tempfile::TempDir, PathBuf) {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let root = tempfile::tempdir_in(workspace_tmpdir()).expect("create no-keychain stub dir");
     let bin = root.path().join("no-keychain-bin");
     std::fs::create_dir(&bin).expect("create no-keychain bin");
     let stub = bin.join("security");
     // 44 is `errSecItemNotFound`, which the reader treats as "no item" rather
     // than as a failure.
-    std::fs::write(&stub, "#!/bin/sh\nexit 44\n").expect("write no-keychain stub");
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
-        .expect("make the no-keychain stub executable");
+    write_executable(&stub, "#!/bin/sh\nexit 44\n");
     (root, stub)
+}
+
+/// Write `contents` to `path` as a mode-0755 executable.
+///
+/// The writer runs in its own process so a sibling test cannot inherit its
+/// writable descriptor and fail to execute the fixture with `ETXTBSY`.
+pub fn write_executable(path: &Path, contents: &str) {
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf '%s' \"$1\" > \"$2\"")
+        .arg("write-test-executable")
+        .arg(contents)
+        .arg(path)
+        .status()
+        .unwrap_or_else(|error| panic!("spawning /bin/sh to write {}: {error}", path.display()));
+    assert!(
+        status.success(),
+        "writing the executable fixture {} failed: {status}",
+        path.display()
+    );
+
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut perms = std::fs::metadata(path)
+        .unwrap_or_else(|error| panic!("stat {}: {error}", path.display()))
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms)
+        .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
 }
 
 /// Run `cmd` to completion, killing it if it doesn't exit within `timeout`.

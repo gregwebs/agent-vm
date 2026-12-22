@@ -7,7 +7,6 @@
 //! asserts that the decoy `msb` never ran and the state directory was never created.
 
 use std::{
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Output},
     time::Duration,
@@ -65,8 +64,7 @@ impl Harness {
         // The shell's own redirection, not `touch`: `PATH` below is empty, so an
         // external command would fail and the marker would never appear — and an
         // oracle that cannot fire passes whatever the binary does.
-        std::fs::write(&decoy_msb, "#!/bin/sh\n: > \"$MSB_DECOY_MARKER\"\nexit 1\n").unwrap();
-        std::fs::set_permissions(&decoy_msb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_executable(&decoy_msb, "#!/bin/sh\n: > \"$MSB_DECOY_MARKER\"\nexit 1\n");
         Self {
             _base: base,
             project: support::project_tempdir(),

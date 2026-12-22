@@ -32,7 +32,6 @@
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 pub fn write(path: &Path) {
@@ -113,8 +112,7 @@ if [ -n "${FAKE_DOCKER_ARCHIVE:-}" ]; then
 fi
 exit 0
 "#;
-    fs::write(path, script).expect("write fake docker");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake docker");
+    super::fake_msb::write_executable(path, script);
 }
 
 /// Every fake-Docker invocation's argv, in order, from a NUL-separated log.
