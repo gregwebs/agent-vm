@@ -1,7 +1,7 @@
 //! Allow orchestration: resolution, preflight, socket grant or project record.
 
 use super::{
-    AllowResolution, BeforeChange, GrantRoute, OfferRefusal, SessionRef, SessionRoster,
+    BeforeChange, GrantRoute, OfferRefusal, RefusalNotSelected, SessionRef, SessionRoster,
     SiblingAction, SiblingContext,
 };
 use crate::allowances::{
@@ -29,22 +29,7 @@ pub(crate) struct AllowReport {
 
 #[derive(Debug)]
 pub(crate) enum AllowOutcome {
-    UnknownSession {
-        given: SessionId,
-    },
-    Missing {
-        id: RefusalId,
-        named: Option<SessionId>,
-        owners: Vec<SessionRef>,
-    },
-    Ambiguous {
-        id: RefusalId,
-        owners: Vec<SessionRef>,
-    },
-    Doubled {
-        id: RefusalId,
-        session: SessionRef,
-    },
+    NotSelected(RefusalNotSelected),
     Unallowable {
         id: RefusalId,
         reason: CannotAllow,
@@ -76,9 +61,18 @@ pub(crate) fn allow(
     request: AllowRequest<'_>,
     before: BeforeChange<'_>,
 ) -> anyhow::Result<AllowReport> {
-    let resolution = match request.roster.resolve_allow(&request.id, request.wanted) {
-        AllowResolution::Ready { row, destination } => (row, destination),
-        AllowResolution::Unallowable { reason } => {
+    let (row, entry) = match request.roster.select_refusal(&request.id, request.wanted) {
+        Ok(selected) => selected,
+        Err(reason) => {
+            return Ok(AllowReport {
+                siblings: None,
+                outcome: AllowOutcome::NotSelected(reason),
+            });
+        }
+    };
+    let destination = match crate::allowances::grantable_destination(entry) {
+        Ok(destination) => destination,
+        Err(reason) => {
             return Ok(AllowReport {
                 siblings: None,
                 outcome: AllowOutcome::Unallowable {
@@ -87,42 +81,7 @@ pub(crate) fn allow(
                 },
             });
         }
-        AllowResolution::UnknownSession(given) => {
-            return Ok(AllowReport {
-                siblings: None,
-                outcome: AllowOutcome::UnknownSession { given },
-            });
-        }
-        AllowResolution::Missing { named, owners } => {
-            return Ok(AllowReport {
-                siblings: None,
-                outcome: AllowOutcome::Missing {
-                    id: request.id.clone(),
-                    named,
-                    owners: owners.iter().map(|row| row.as_ref()).collect(),
-                },
-            });
-        }
-        AllowResolution::Ambiguous { owners } => {
-            return Ok(AllowReport {
-                siblings: None,
-                outcome: AllowOutcome::Ambiguous {
-                    id: request.id.clone(),
-                    owners: owners.iter().map(|row| row.as_ref()).collect(),
-                },
-            });
-        }
-        AllowResolution::Doubled { session } => {
-            return Ok(AllowReport {
-                siblings: None,
-                outcome: AllowOutcome::Doubled {
-                    id: request.id.clone(),
-                    session: session.as_ref(),
-                },
-            });
-        }
     };
-    let (row, destination) = resolution;
     let session = row.as_ref();
     let siblings = SiblingContext {
         others: request.roster.siblings(Some(row.id())),

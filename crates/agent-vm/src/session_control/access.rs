@@ -279,11 +279,11 @@ impl SessionRoster {
         silent
     }
 
-    pub(crate) fn resolve_allow<'a>(
+    pub(crate) fn select_refusal<'a>(
         &'a self,
         id: &RefusalId,
         only: Option<&SessionId>,
-    ) -> AllowResolution<'a> {
+    ) -> Result<(&'a SessionRow, &'a RefusalEntry), RefusalNotSelected> {
         let candidates: Vec<&'a SessionRow> = match only {
             Some(wanted) => {
                 let named: Vec<&SessionRow> = self
@@ -292,7 +292,9 @@ impl SessionRoster {
                     .filter(|row| row.snapshot.info.id == *wanted)
                     .collect();
                 if named.is_empty() {
-                    return AllowResolution::UnknownSession(wanted.clone());
+                    return Err(RefusalNotSelected::UnknownSession {
+                        given: wanted.clone(),
+                    });
                 }
                 named
             }
@@ -307,17 +309,16 @@ impl SessionRoster {
             }
         }
         match found.len() {
-            0 => AllowResolution::Missing {
+            0 => Err(RefusalNotSelected::Missing {
+                id: id.clone(),
                 named: only.cloned(),
-                owners: self.sessions_carrying(id.as_str()),
-            },
-            1 => {
-                let (row, entry) = found[0];
-                match crate::allowances::grantable_destination(entry) {
-                    Ok(destination) => AllowResolution::Ready { row, destination },
-                    Err(reason) => AllowResolution::Unallowable { reason },
-                }
-            }
+                owners: self
+                    .sessions_carrying(id.as_str())
+                    .into_iter()
+                    .map(SessionRow::as_ref)
+                    .collect(),
+            }),
+            1 => Ok(found[0]),
             _ => {
                 let mut owners: Vec<&'a SessionRow> = Vec::new();
                 for (row, _) in &found {
@@ -329,11 +330,15 @@ impl SessionRoster {
                     }
                 }
                 if owners.len() > 1 {
-                    AllowResolution::Ambiguous { owners }
+                    Err(RefusalNotSelected::Ambiguous {
+                        id: id.clone(),
+                        owners: owners.into_iter().map(SessionRow::as_ref).collect(),
+                    })
                 } else {
-                    AllowResolution::Doubled {
-                        session: found[0].0,
-                    }
+                    Err(RefusalNotSelected::Doubled {
+                        id: id.clone(),
+                        session: found[0].0.as_ref(),
+                    })
                 }
             }
         }
@@ -369,24 +374,24 @@ impl SessionRoster {
     }
 }
 
-pub(crate) enum AllowResolution<'a> {
-    Ready {
-        row: &'a SessionRow,
-        destination: Allowance,
+/// Why a refusal ID selected no single entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RefusalNotSelected {
+    UnknownSession {
+        given: SessionId,
     },
-    Unallowable {
-        reason: CannotAllow,
-    },
-    UnknownSession(SessionId),
     Missing {
+        id: RefusalId,
         named: Option<SessionId>,
-        owners: Vec<&'a SessionRow>,
+        owners: Vec<SessionRef>,
     },
     Ambiguous {
-        owners: Vec<&'a SessionRow>,
+        id: RefusalId,
+        owners: Vec<SessionRef>,
     },
     Doubled {
-        session: &'a SessionRow,
+        id: RefusalId,
+        session: SessionRef,
     },
 }
 

@@ -23,9 +23,9 @@ use crate::session::ProjectSession;
 use crate::session_control::access::{
     AllowOffer, AllowOutcome, AllowReport, AllowRequest, Candidate, CannotConfirmKind,
     DurableDelete, DurableRevokeRequest, GrantLiveOutcome, OfferRefusal, RecordedNote,
-    RefusalAction, RevokeOutcome, RevokeProtocol, RevokeRefusal, RevokeRequest, RevokeRoute,
-    SessionOnlyRevokeRequest, SessionRef, SessionRoster, SessionRow as Row, SessionState,
-    SiblingAction, SiblingContext,
+    RefusalAction, RefusalNotSelected, RevokeOutcome, RevokeProtocol, RevokeRefusal, RevokeRequest,
+    RevokeRoute, SessionOnlyRevokeRequest, SessionRef, SessionRoster, SessionRow as Row,
+    SessionState, SiblingAction, SiblingContext,
 };
 use crate::session_control::{DirectoryObservation, LogObservation};
 
@@ -536,7 +536,7 @@ pub(crate) fn run_in(
             return run_allowances(ctx.allowances, &discovery, &roster, list, out, err);
         }
         Some(AccessSubcommand::Ignore(ignore)) => {
-            return run_ignore(&ctx, &sessions, ignore, out, err);
+            return run_ignore(&ctx, &roster, ignore, out, err);
         }
         Some(AccessSubcommand::Unignore(unignore)) => {
             let candidates = roster.candidates(&discovery);
@@ -934,14 +934,6 @@ fn named_session(session: &SessionRef) -> String {
     )
 }
 
-fn sessions_carrying(sessions: &[Row], id: &str) -> Vec<String> {
-    sessions
-        .iter()
-        .filter(|row| row.carries_refusal(id))
-        .map(|row| named_session(&row.as_ref()))
-        .collect()
-}
-
 fn sibling_line(
     before: bool,
     sessions: &[Row],
@@ -1273,96 +1265,14 @@ fn report_ignore_answer(
     }
 }
 
-fn select_refusal<'a>(
-    sessions: &'a [Row],
-    wanted: Option<&SessionId>,
-    refusal_id: &RefusalId,
-    err: &mut impl std::io::Write,
-) -> Result<std::result::Result<(&'a Row, &'a RefusalEntry), i32>> {
-    let candidates: Vec<&Row> = match wanted {
-        Some(wanted) => {
-            let named: Vec<&Row> = sessions
-                .iter()
-                .filter(|row| row.snapshot.info.id == *wanted)
-                .collect();
-            if named.is_empty() {
-                return Ok(Err(unknown_session(err, wanted)?));
-            }
-            named
-        }
-        None => sessions.iter().collect(),
-    };
-    let mut found: Vec<(&Row, &RefusalEntry)> = Vec::new();
-    for row in &candidates {
-        for entry in &row.snapshot.entries {
-            if entry.id == refusal_id.as_str() {
-                found.push((row, entry));
-            }
-        }
-    }
-    match found.len() {
-        0 => {
-            let owners = sessions_carrying(sessions, refusal_id.as_str());
-            match wanted {
-                Some(wanted) if !owners.is_empty() => writeln!(
-                    err,
-                    "refusal {} is not in session {}; it is in {}",
-                    refusal_id,
-                    escape(wanted.as_str()),
-                    owners.join(", ")
-                ),
-                _ => writeln!(
-                    err,
-                    "no refusal {} in this project's running sessions or refusal log",
-                    refusal_id
-                ),
-            }
-            .context("writing the unknown-refusal message")?;
-            Ok(Err(1))
-        }
-        1 => Ok(Ok(found[0])),
-        _ => {
-            let mut owners: Vec<&Row> = Vec::new();
-            for (row, _) in &found {
-                if !owners
-                    .iter()
-                    .any(|owner| owner.snapshot.info.id == row.snapshot.info.id)
-                {
-                    owners.push(row);
-                }
-            }
-            let named: Vec<String> = owners
-                .iter()
-                .map(|row| named_session(&row.as_ref()))
-                .collect();
-            if owners.len() > 1 {
-                writeln!(
-                    err,
-                    "refusal {} is in more than one session: {}; name one with --session <ID>",
-                    refusal_id,
-                    named.join(", ")
-                )
-            } else {
-                writeln!(
-                    err,
-                    "refusal {} appears in more than one entry of {}; the refusal log is damaged",
-                    refusal_id,
-                    named.join(", ")
-                )
-            }
-            .context("writing the ambiguous-refusal message")?;
-            Ok(Err(1))
-        }
-    }
-}
-
 fn run_ignore(
     ctx: &CommandContext<'_>,
-    sessions: &[Row],
+    roster: &SessionRoster,
     args: &IgnoreArgs,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
+    let sessions = roster.rows();
     let dir = ctx.dir;
     let wanted = match parse_session_flag(args.session.as_deref(), err)? {
         Ok(wanted) => wanted,
@@ -1372,9 +1282,9 @@ fn run_ignore(
         writeln!(err, "`<ID>` takes an 8-hex refusal ID").context("writing the argument error")?;
         return Ok(1);
     };
-    let (row, entry) = match select_refusal(sessions, wanted.as_ref(), &refusal_id, err)? {
+    let (row, entry) = match roster.select_refusal(&refusal_id, wanted.as_ref()) {
         Ok(found) => found,
-        Err(code) => return Ok(code),
+        Err(reason) => return render_refusal_not_selected(reason, err),
     };
     let name = match crate::ignores::ignorable_name_precheck(entry) {
         Ok(name) => name,
@@ -2102,14 +2012,13 @@ fn run_allow(
     Ok(code)
 }
 
-fn render_allow_outcome(
-    outcome: AllowOutcome,
-    out: &mut impl std::io::Write,
+fn render_refusal_not_selected(
+    reason: RefusalNotSelected,
     err: &mut impl std::io::Write,
 ) -> Result<i32> {
-    match outcome {
-        AllowOutcome::UnknownSession { given } => unknown_session(err, &given),
-        AllowOutcome::Missing { id, named, owners } => {
+    match reason {
+        RefusalNotSelected::UnknownSession { given } => unknown_session(err, &given),
+        RefusalNotSelected::Missing { id, named, owners } => {
             let owners: Vec<String> = owners.iter().map(named_session).collect();
             match named {
                 Some(wanted) if !owners.is_empty() => writeln!(
@@ -2128,7 +2037,7 @@ fn render_allow_outcome(
             .context("writing the unknown-refusal message")?;
             Ok(1)
         }
-        AllowOutcome::Ambiguous { id, owners } => {
+        RefusalNotSelected::Ambiguous { id, owners } => {
             let named: Vec<String> = owners.iter().map(named_session).collect();
             writeln!(
                 err,
@@ -2139,7 +2048,7 @@ fn render_allow_outcome(
             .context("writing the ambiguous-refusal message")?;
             Ok(1)
         }
-        AllowOutcome::Doubled { id, session } => {
+        RefusalNotSelected::Doubled { id, session } => {
             writeln!(
                 err,
                 "refusal {} appears in more than one entry of {}; the refusal log is damaged",
@@ -2149,6 +2058,16 @@ fn render_allow_outcome(
             .context("writing the ambiguous-refusal message")?;
             Ok(1)
         }
+    }
+}
+
+fn render_allow_outcome(
+    outcome: AllowOutcome,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<i32> {
+    match outcome {
+        AllowOutcome::NotSelected(reason) => render_refusal_not_selected(reason, err),
         AllowOutcome::Unallowable { id, reason } => {
             writeln!(err, "cannot allow {}: {}", id, reason.line())
                 .context("writing the refusal reason")?;

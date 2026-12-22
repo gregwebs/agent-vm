@@ -224,7 +224,7 @@ fn shared_refusal_ids_over_selected_rows_only() {
 }
 
 #[test]
-fn allow_resolution_precedence() {
+fn refusal_selection_precedence() {
     let roster = build_roster(vec![
         snapshot(
             "aaaaaaaa",
@@ -236,28 +236,25 @@ fn allow_resolution_precedence() {
     ]);
     let id = RefusalId::parse("deadbeef").unwrap();
     assert!(matches!(
-        roster.resolve_allow(&id, None),
-        AllowResolution::Ambiguous { .. }
+        roster.select_refusal(&id, None),
+        Err(RefusalNotSelected::Ambiguous { .. })
     ));
     let a = SessionId::parse("aaaaaaaa").unwrap();
     assert!(matches!(
-        roster.resolve_allow(&id, Some(&a)),
-        AllowResolution::Doubled { .. }
+        roster.select_refusal(&id, Some(&a)),
+        Err(RefusalNotSelected::Doubled { .. })
     ));
     let b = SessionId::parse("bbbbbbbb").unwrap();
-    assert!(matches!(
-        roster.resolve_allow(&id, Some(&b)),
-        AllowResolution::Ready { .. }
-    ));
+    assert!(roster.select_refusal(&id, Some(&b)).is_ok());
     let unknown = SessionId::parse("cccccccc").unwrap();
     assert!(matches!(
-        roster.resolve_allow(&id, Some(&unknown)),
-        AllowResolution::UnknownSession(_)
+        roster.select_refusal(&id, Some(&unknown)),
+        Err(RefusalNotSelected::UnknownSession { .. })
     ));
     let missing = RefusalId::parse("12345678").unwrap();
     assert!(matches!(
-        roster.resolve_allow(&missing, None),
-        AllowResolution::Missing { named: None, .. }
+        roster.select_refusal(&missing, None),
+        Err(RefusalNotSelected::Missing { named: None, .. })
     ));
 }
 
