@@ -104,7 +104,7 @@ jobs:
           # which doesn't change cwd), so rust-toolchain.toml's directory
           # override auto-selects the pinned toolchain for them without an explicit
           # `rustup default`.
-          rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup target add ${{ matrix.cargo_target }}
           if [[ -n "$CROSS" ]]; then
             # Enable the arm64 multiarch repo, then pull the cross
@@ -240,7 +240,7 @@ jobs:
           # which doesn't change cwd), so rust-toolchain.toml's directory
           # override auto-selects the pinned toolchain for them without an explicit
           # `rustup default`.
-          rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup target add ${{ matrix.cargo_target }}
           if [[ -n "$CROSS" ]]; then
             sudo dpkg --add-architecture arm64

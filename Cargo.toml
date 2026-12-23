@@ -13,7 +13,7 @@ repository = "https://github.com/wirenboard/agent-vm"
 # Kept in exact lockstep with rust-toolchain.toml's channel, which is the
 # canonical pin and owner (see that file's header). script/check-rust-toolchain.sh
 # enforces the two stay equal, in CI and locally.
-rust-version = "1.98.1"
+rust-version = "1.100.1"
 
 [profile.release]
 codegen-units = 16

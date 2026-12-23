@@ -3,7 +3,7 @@ name: verus
 # Same shape as ci.yml: `push` is gated to `main` and the `ci/` scratch prefix
 # so a PR branch does not run the verification twice (once for `push`, once for
 # `pull_request`). Verification is the most expensive job in CI -- it unpacks a
-# 1.6 GB Verus tree -- so the duplicate run is the one worth removing first.
+# ~158 MB Verus tree -- so the duplicate run is the one worth removing first.
 on:
   push:
     branches: ["main", "ci/**"]
@@ -29,15 +29,15 @@ env:
   # this bump lands, update the mirrored `ARG`s in
   # agent-vm-images `examples/layers/rust-dev/Dockerfile` (bump order and the
   # unchecked-equality policy: agent-vm-images docs/image-source-ownership.md).
-  VERUS_RELEASE: "0.2026.09.20.aef82ed"
-  # sha256 of verus-0.2026.09.20.aef82ed-x86-linux.zip (485678212 bytes).
-  VERUS_SHA256: "7b870fa12bc589015c2fab60a8b3d9f07c7b1adb3444eb0fadffcbf7f0447b33"
-  # sha256 of verus-0.2026.09.20.aef82ed-arm64-macos.zip (449371666 bytes). CI
+  VERUS_RELEASE: "0.2026.12.20.7c69201"
+  # sha256 of verus-0.2026.12.20.7c69201-x86-linux.zip (40413669 bytes).
+  VERUS_SHA256: "eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365"
+  # sha256 of verus-0.2026.12.20.7c69201-arm64-macos.zip (33669309 bytes). CI
   # never downloads this asset; the pin exists so `script/install-verus.sh` on a
   # macOS host verifies the bytes instead of trusting the tag. A Verus bump that
   # moves only the x86 digest leaves macOS installs refusing to run, which is the
   # intended failure mode (script/check-rust-toolchain.sh checks both).
-  VERUS_SHA256_ARM64_MACOS: "3f89fd250d1e9792ed6d0c7c3ad72c03c02fdbca3f0638987af6e153d69377bc"
+  VERUS_SHA256_ARM64_MACOS: "2b4d17369c8e8e19d20455cda8ac057685c0f0735483ea964f99f4c7ba56627c"
 
 jobs:
   verify:
@@ -66,16 +66,16 @@ jobs:
       # This literal is enforced against rust-toolchain.toml by
       # script/check-rust-toolchain.sh's check_verus_yml, and must also equal
       # the toolchain named in the pinned Verus release's version.json
-      # (1.98.1-x86_64-unknown-linux-gnu).
+      # (1.100.1-x86_64-unknown-linux-gnu).
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1 (2026-08-05)
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.100.1"
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
-      # Caches the UNPACKED tree (1.63 GB / 4617 files), not the zip, so a hit
+      # Caches the UNPACKED tree (~158 MB / 11 files), not the zip, so a hit
       # skips both the download and the unpack. Both things a Verus bump moves
       # -- the release and its digest -- are in the key, so a restored tree is
       # always the tree that digest names.
