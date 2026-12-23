@@ -37,7 +37,7 @@ esac
 
 ROOT="$(pwd -P)"
 V="$ROOT/vendor/microsandbox"
-VENDOR_PIN="a76bcbe57b35a0ca1c4f4ec36d05b6b038451b2b"
+VENDOR_PIN="663af1ef53114a0ccad0bad51b57da5fc5c5c718"
 E="$(mktemp -d /tmp/c647.XXXXXX)"
 BUILD="$ROOT/target/$(basename "$E")"
 PAIR="$BUILD/pair"
