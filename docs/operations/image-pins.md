@@ -58,3 +58,19 @@ entries record nothing, so the first launch after upgrading needs:
 `agent-vm` never marks an old entry as local on its own: nothing proves it was
 not pulled with credentials. Images pulled with credentials need their registry
 at every launch.
+
+## Cache entries overwritten by an archive
+
+An imported archive can name itself `repo@digest` and overwrite that cache
+entry. The next launch restores the approved content, and the record of how it
+arrived, from two directories of the image cache:
+
+```text
+agent-vm-content-metadata/     content receipts
+agent-vm-content-provenance/   how each receipt's content arrived
+```
+
+So anonymous and local images still boot offline, and images pulled with
+credentials still need their registry. With no record, as after an earlier
+release, the image is handled as in the table above. Earlier releases ignore the
+second directory, so a downgrade reads the receipts as before.

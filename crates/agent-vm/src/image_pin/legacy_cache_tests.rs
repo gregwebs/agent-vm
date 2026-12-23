@@ -271,8 +271,127 @@ async fn an_equivalent_import_never_relaxes_an_authenticated_approval() {
     assert!(!sdk_serves(&authority.cache_dir(), &approved).await);
 }
 
-/// The receipt restores content; it does not say how that content arrived, so
-/// the record of whatever overwrote the key must not carry over to it.
+/// An archive that names itself as `pinned` overwrites that entry.
+async fn overwrite_with_archive_alias(
+    authority: &ImageAuthority,
+    root: &Path,
+    project: &ProjectDir,
+    pinned: &str,
+) {
+    let alias = FixtureImage::from_marker("archive-alias");
+    let archive = write_fixture_archive(root, "alias.tar", &alias);
+    publish_and_approve(authority, &archive, &"other:dev".parse().unwrap(), project).await;
+    let cache = GlobalCache::new(&authority.cache_dir()).unwrap();
+    let alias_metadata = cache
+        .read_image_metadata(&"other:dev".parse().unwrap())
+        .unwrap()
+        .unwrap();
+    cache
+        .write_image_metadata_with_provenance_async(
+            &pinned.parse().unwrap(),
+            &alias_metadata,
+            CacheAuthProvenance::LocalArchive,
+        )
+        .await
+        .unwrap();
+}
+
+/// Pin a registry image whose entry says `provenance`, launch from the warm
+/// cache, lose the entry to an archive alias, and launch again with the registry
+/// unreachable.
+async fn relaunch_offline_after_alias(provenance: CacheAuthProvenance) -> OfflineRelaunch {
+    let root = tempfile::tempdir().unwrap();
+    let project = project_at(root.path());
+    let adapter = MemoryImageAdapter::new();
+    let authority = authority_with(
+        root.path(),
+        &root.path().join("home"),
+        "cache",
+        adapter.clone(),
+    );
+    let tag = "registry.test/images:restored";
+    let fixture = FixtureImage::from_marker("restored");
+    adapter.queue(tag, [PullStep::Serve(fixture.clone())]);
+    let boot = boot_for(tag);
+    let prepare = async || authority.prepare_selected(&boot, &project).await;
+    drop(prepare().await.unwrap());
+    let pinned = format!("registry.test/images@{}", fixture.manifest_digest);
+    // The in-memory registry loads archives, so say what a real pull records.
+    record_provenance(&authority.cache_dir(), &pinned, provenance).await;
+    // A launch from an unrecorded entry would fetch it again.
+    if !provenance.is_unknown() {
+        drop(prepare().await.unwrap());
+    }
+    overwrite_with_archive_alias(&authority, root.path(), &project, &pinned).await;
+
+    let launched = prepare().await;
+
+    OfflineRelaunch {
+        credential_hint: launched.ok().map(|prepared| {
+            assert_eq!(prepared.sdk_reference(), pinned);
+            prepared.create_failure_hint().is_some()
+        }),
+        pulls: adapter.pull_count(),
+        served: sdk_serves(&authority.cache_dir(), &pinned).await,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct OfflineRelaunch {
+    /// `None` when preparation failed.
+    credential_hint: Option<bool>,
+    pulls: usize,
+    served: bool,
+}
+
+const SERVED_FROM_CACHE: OfflineRelaunch = OfflineRelaunch {
+    credential_hint: Some(false),
+    pulls: 1,
+    served: true,
+};
+
+#[tokio::test]
+async fn repair_restores_an_anonymous_image_as_servable() {
+    assert_eq!(
+        relaunch_offline_after_alias(CacheAuthProvenance::Anonymous).await,
+        SERVED_FROM_CACHE
+    );
+}
+
+#[tokio::test]
+async fn repair_restores_a_local_image_as_servable() {
+    assert_eq!(
+        relaunch_offline_after_alias(CacheAuthProvenance::LocalArchive).await,
+        SERVED_FROM_CACHE
+    );
+}
+
+#[tokio::test]
+async fn repair_keeps_a_credentialed_image_credentialed() {
+    assert_eq!(
+        relaunch_offline_after_alias(CacheAuthProvenance::Authenticated).await,
+        OfflineRelaunch {
+            credential_hint: Some(true),
+            pulls: 1,
+            served: false,
+        }
+    );
+}
+
+#[tokio::test]
+async fn repair_leaves_an_image_of_unknown_origin_to_the_registry() {
+    assert_eq!(
+        relaunch_offline_after_alias(CacheAuthProvenance::Unknown).await,
+        OfflineRelaunch {
+            credential_hint: None,
+            pulls: 2,
+            served: false,
+        }
+    );
+}
+
+/// Nothing recorded how this content arrived, so the record of whatever overwrote
+/// the key must not carry over to it.
 #[tokio::test]
 async fn repaired_content_does_not_inherit_the_provenance_that_overwrote_it() {
     let root = tempfile::tempdir().unwrap();
@@ -300,29 +419,7 @@ async fn repaired_content_does_not_inherit_the_provenance_that_overwrote_it() {
         CacheAuthProvenance::Authenticated,
     )
     .await;
-    // An archive that names itself as the pinned reference.
-    let alias = FixtureImage::from_marker("archive-alias");
-    let archive = write_fixture_archive(root.path(), "alias.tar", &alias);
-    publish_and_approve(
-        &authority,
-        &archive,
-        &"other:dev".parse().unwrap(),
-        &project,
-    )
-    .await;
-    let cache = GlobalCache::new(&authority.cache_dir()).unwrap();
-    let alias_metadata = cache
-        .read_image_metadata(&"other:dev".parse().unwrap())
-        .unwrap()
-        .unwrap();
-    cache
-        .write_image_metadata_with_provenance_async(
-            &pinned.parse().unwrap(),
-            &alias_metadata,
-            CacheAuthProvenance::LocalArchive,
-        )
-        .await
-        .unwrap();
+    overwrite_with_archive_alias(&authority, root.path(), &project, &pinned).await;
 
     adapter.queue_any([PullStep::Fail("Not authorized")]);
     assert!(

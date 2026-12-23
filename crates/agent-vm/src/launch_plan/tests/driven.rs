@@ -635,6 +635,15 @@ fn normalize_json(env: &TestEnv, state_dir: &Path, value: &serde_json::Value) ->
     if let Some(mounts) = value.get_mut("mounts").and_then(|m| m.as_array_mut()) {
         mounts.sort_by_key(|mount| serde_json::to_string(mount).unwrap());
     }
+    // A set in the SDK, so its order carries no meaning, but it is ordered by
+    // the raw guest path: macOS canonicalizes the project under `/private`,
+    // which sorts it before the home there and after it on Linux.
+    if let Some(ownership) = value
+        .pointer_mut("/field_presence/default_mount_ownership")
+        .and_then(|set| set.as_array_mut())
+    {
+        ownership.sort_by_key(|mount| serde_json::to_string(mount).unwrap());
+    }
     serde_json::to_string_pretty(&value).unwrap()
 }
 

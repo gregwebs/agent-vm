@@ -152,6 +152,7 @@ const MANIFESTS_DIRECTORY: &str = "manifests";
 mod barrier;
 mod provenance;
 mod receipt;
+mod recorded_provenance;
 mod reference;
 #[cfg(test)]
 pub(crate) mod test_adapter;
@@ -1035,6 +1036,18 @@ impl Preservation {
         }
     }
 
+    /// What `read` off the entry says about how the content arrived. A registry
+    /// pull can only establish `Anonymous` or `Authenticated`; anything else
+    /// under its key is not that pull's record.
+    fn establishes_provenance(self, read: CacheAuthProvenance) -> CacheAuthProvenance {
+        match (self, read) {
+            (Self::FreshAcquisition, CacheAuthProvenance::LocalArchive) => {
+                CacheAuthProvenance::Unknown
+            }
+            _ => read,
+        }
+    }
+
     /// Whether this evidence publishes the child key even when the cache already
     /// holds exactly this content under it.
     ///
@@ -1207,7 +1220,8 @@ impl NativeAcquisition {
                     return Ok(CacheLookup::Unusable);
                 }
                 gate::detail(gate::Stage::CacheValidated).map_err(AcquireError::TestGate)?;
-                let provenance = read_pull_auth(&self.cache, canonical.reference())
+                let provenance = self
+                    .entry_provenance(canonical.reference(), &metadata)
                     .unwrap_or(CacheAuthProvenance::Unknown);
                 self.preserve(target, &metadata, evidence, provenance)
                     .await?;
@@ -1227,8 +1241,10 @@ impl NativeAcquisition {
         let guard = ReferenceGuard::acquire_quiet(&path).await?;
         let present = path.exists();
         let metadata = self.cached_complete(precanonical)?;
-        let provenance =
-            read_pull_auth(&self.cache, precanonical).unwrap_or(CacheAuthProvenance::Unknown);
+        let provenance = metadata
+            .as_ref()
+            .and_then(|metadata| self.entry_provenance(precanonical, metadata));
+        let provenance = provenance.unwrap_or(CacheAuthProvenance::Unknown);
         // Release the old spelling's guard before taking the canonical source's
         // guard: reference guards are ordered by native metadata-key bytes, and a
         // derived child may sort before the source (see ARCHITECTURE.md). The
@@ -1282,7 +1298,15 @@ impl NativeAcquisition {
             return Ok(Repair::NotNeeded);
         };
         let restored = receipt.metadata();
-        let provenance = self.recorded_provenance_of(canonical.reference(), &restored);
+        // An entry describing this content keeps its own record. One describing
+        // anything else (an alias overwrote the key) must not lend its record,
+        // so the receipt's is restored with the content.
+        let provenance = match self.entry_provenance(canonical.reference(), &restored) {
+            Some(provenance) => provenance,
+            None => recorded_provenance::read(&self.cache_dir, &child, &receipt.content_identity())
+                .map_err(AcquireError::Receipt)?
+                .unwrap_or(CacheAuthProvenance::Unknown),
+        };
         if !self.needs_repair(canonical.reference(), &restored, provenance)? {
             return Ok(Repair::NotNeeded);
         }
@@ -1296,23 +1320,20 @@ impl NativeAcquisition {
         }
     }
 
-    /// What the entry under `reference` records about `content`. A receipt does
-    /// not say how its content arrived, so an entry describing anything else
-    /// (an alias that overwrote the key) must not lend it a record.
-    fn recorded_provenance_of(
+    /// What the entry under `reference` records about `content`, or `None` when
+    /// it does not describe that content. One read, so the record cannot belong
+    /// to a later writer's content.
+    fn entry_provenance(
         &self,
         reference: &Reference,
         content: &CachedImageMetadata,
-    ) -> CacheAuthProvenance {
-        match self.cache.read_image_metadata(reference) {
-            Ok(Some(current))
-                if current.manifest_digest == content.manifest_digest
-                    && ContentIdentity::of(&current) == ContentIdentity::of(content) =>
-            {
-                read_pull_auth(&self.cache, reference).unwrap_or(CacheAuthProvenance::Unknown)
-            }
-            _ => CacheAuthProvenance::Unknown,
-        }
+    ) -> Option<CacheAuthProvenance> {
+        let value = read_entry_json(&self.cache, reference)?;
+        let provenance = pull_auth_of(&value).unwrap_or(CacheAuthProvenance::Unknown);
+        let current: CachedImageMetadata = serde_json::from_value(value).ok()?;
+        (current.manifest_digest == content.manifest_digest
+            && ContentIdentity::of(&current) == ContentIdentity::of(content))
+        .then_some(provenance)
     }
 
     /// Publish a validated pre-canonical entry under the canonical source key,
@@ -1509,8 +1530,9 @@ impl NativeAcquisition {
         // Release it *before* taking the acquired key's guard: the reference
         // guards have one documented order (see ARCHITECTURE.md).
         drop(guard);
-        let provenance =
-            read_pull_auth(&self.cache, &reference).unwrap_or(CacheAuthProvenance::Unknown);
+        let provenance = self
+            .entry_provenance(&reference, &metadata)
+            .unwrap_or(CacheAuthProvenance::Unknown);
         self.preserve(
             target,
             &metadata,
@@ -1557,9 +1579,10 @@ impl NativeAcquisition {
             evidence.binding(target),
         )
         .map_err(AcquireError::Receipt)?;
-        let receipt = match Receipt::read(&self.cache_dir, &acquired, &Platform::host_linux())
-            .map_err(AcquireError::Receipt)?
-        {
+        let existing = Receipt::read(&self.cache_dir, &acquired, &Platform::host_linux())
+            .map_err(AcquireError::Receipt)?;
+        let has_receipt = existing.is_some() || evidence.establishes();
+        let receipt = match existing {
             Some(mut existing) => match existing.merge(&incoming).map_err(AcquireError::Receipt)? {
                 MergedBinding::Learned => Some(existing),
                 // Nothing new to record: a cache hit learns no binding, and a
@@ -1581,6 +1604,15 @@ impl NativeAcquisition {
             receipt
                 .write(&self.cache_dir)
                 .map_err(AcquireError::Receipt)?;
+        }
+        if has_receipt {
+            recorded_provenance::learn(
+                &self.cache_dir,
+                &acquired,
+                ContentIdentity::of(metadata),
+                evidence.establishes_provenance(provenance),
+            )
+            .map_err(AcquireError::Receipt)?;
         }
         drop(guard);
         Ok(())
@@ -1756,13 +1788,20 @@ impl NativeAcquisition {
 /// Read the authentication provenance a native loader recorded for this
 /// reference, without creating or repairing anything.
 fn read_pull_auth(cache: &GlobalCache, reference: &Reference) -> Option<CacheAuthProvenance> {
+    pull_auth_of(&read_entry_json(cache, reference)?)
+}
+
+fn read_entry_json(cache: &GlobalCache, reference: &Reference) -> Option<serde_json::Value> {
     let path = cache.image_metadata_path(reference);
     let bytes = crate::host_paths::read_optional_bounded_regular_file_no_follow(
         &path,
         receipt::MAX_RECEIPT_BYTES,
     )
     .ok()??;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn pull_auth_of(value: &serde_json::Value) -> Option<CacheAuthProvenance> {
     match value.get("pull_auth").and_then(|entry| entry.as_str()) {
         Some("anonymous") => Some(CacheAuthProvenance::Anonymous),
         Some("authenticated") => Some(CacheAuthProvenance::Authenticated),

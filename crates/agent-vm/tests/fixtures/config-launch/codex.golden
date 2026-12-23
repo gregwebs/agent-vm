@@ -248,7 +248,7 @@
     "default_mount_ownership": [
       {
         "kind": "bind",
-        "guest": "/agent-vm-state"
+        "guest": "$HOME"
       },
       {
         "kind": "bind",
@@ -256,7 +256,7 @@
       },
       {
         "kind": "bind",
-        "guest": "$HOME"
+        "guest": "/agent-vm-state"
       }
     ],
     "nested_network": [

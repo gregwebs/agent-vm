@@ -15,6 +15,9 @@
 //! approval store**: deleting the cache deletes receipts, deleting a receipt
 //! grants nothing, and no host authority path is touched.
 //!
+//! How the content arrived is recorded beside the receipt, not in it
+//! ([`super::recorded_provenance`]).
+//!
 //! # Why a receipt at all
 //!
 //! Native acquisition and archive loading both key metadata by *reference*, so
@@ -79,7 +82,7 @@ pub(crate) fn is_printable_variant_byte(byte: u8) -> bool {
 /// every rendering, including the launch path's. Cache-side only: a receipt is
 /// cache content, and HOME approval records are a different store that ignoring
 /// or deleting this file neither needs nor grants.
-pub(crate) const RECEIPT_REPAIR_GUIDANCE: &str = "restore the image cache from a backup, or remove the content receipt and re-acquire the image, before retrying";
+pub(crate) const RECEIPT_REPAIR_GUIDANCE: &str = "restore the image cache from a backup, or remove the content receipt and its provenance record and re-acquire the image, before retrying";
 
 /// One validated source→acquired binding.
 ///
@@ -719,7 +722,7 @@ fn check_metadata_platform(raw_config: &str) -> Result<ReceiptPlatform, ReceiptE
     })
 }
 
-fn create_private_directory(directory: &Path) -> Result<(), ReceiptError> {
+pub(super) fn create_private_directory(directory: &Path) -> Result<(), ReceiptError> {
     use std::os::unix::fs::DirBuilderExt;
     match std::fs::DirBuilder::new().mode(0o700).create(directory) {
         Ok(()) => Ok(()),
