@@ -963,10 +963,15 @@ async fn boot(
     // See pull.rs: await render before propagating errors so finish()
     // clears the bars, and use the logging helper so render-task panics
     // are visible instead of silently swallowed.
+    let create_hint = image_barrier.create_failure_hint();
     let result = task
         .await
         .context("create-with-pull-progress join")
-        .and_then(|inner| inner.context("creating sandbox"));
+        .and_then(|inner| inner.context("creating sandbox"))
+        .map_err(|error| match create_hint {
+            Some(hint) => error.context(hint),
+            None => error,
+        });
     // The common SDK-return boundary handles success and error/join alike; the
     // fallible checkpoint is inside it, after both cleanups.
     let checkpoint = || {

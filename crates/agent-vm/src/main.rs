@@ -129,7 +129,8 @@ use anyhow::Result;
 use cli::{AsyncRuntimeDispatch, Dispatch, PreRuntimeDispatch};
 
 fn main() -> Result<()> {
-    force_file_secret_store();
+    // SAFETY: the first statement of `main`, so no other thread exists.
+    unsafe { force_file_secret_store() };
     // Debug builds only: act as the fake `secretspec serve --read-only` endpoint
     // for the boot-free tests (#202). First, so the fake reads no configuration
     // and starts no runtime before answering frames.
@@ -532,17 +533,11 @@ const MICROSANDBOX_FILE_STORE: &str = "file";
 ///
 /// # Safety
 ///
-/// Called from `main` before any thread starts (and from `MsbPrologue::enter`
-/// before Tokio starts). Tests that call it directly must hold
-/// `test_env::guard()`.
-unsafe fn set_file_secret_store() {
-    // SAFETY: caller guarantees single-threaded startup or holds the test env guard.
+/// This calls `setenv`: no other thread may be running, or, in a test, the caller
+/// holds `test_env::guard()` like every other test that changes the environment.
+unsafe fn force_file_secret_store() {
+    // SAFETY: the caller guarantees no concurrent environment access.
     unsafe { std::env::set_var(MICROSANDBOX_SECRET_STORE_ENV, MICROSANDBOX_FILE_STORE) };
-}
-
-fn force_file_secret_store() {
-    // SAFETY: called from `main` before threads or from test helper under guard.
-    unsafe { set_file_secret_store() };
 }
 
 /// The MSB environment prologue: locate MSB_PATH and reroute MSB_HOME before
@@ -553,7 +548,6 @@ struct MsbPrologue {
 
 impl MsbPrologue {
     fn enter() -> Result<Self> {
-        force_file_secret_store();
         msb_install::point_at_msb()?;
         let msb_home = msb_install::configure_msb_home()?;
         Ok(Self { msb_home })
@@ -749,7 +743,8 @@ mod tests {
                 Some(value) => env.set_var(MICROSANDBOX_SECRET_STORE_ENV, value),
                 None => env.remove_var(MICROSANDBOX_SECRET_STORE_ENV),
             }
-            force_file_secret_store();
+            // SAFETY: `env` serializes environment access across tests.
+            unsafe { force_file_secret_store() };
             assert_eq!(
                 std::env::var(MICROSANDBOX_SECRET_STORE_ENV).as_deref(),
                 Ok(MICROSANDBOX_FILE_STORE)

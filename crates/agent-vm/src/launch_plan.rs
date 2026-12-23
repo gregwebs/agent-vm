@@ -512,7 +512,18 @@ impl PreparedImage {
 ///
 /// The inner [`PreparedImage`] is retained solely for its `Drop` release of the
 /// shared image cache publication barrier once `Sandbox::create_*` returns.
-pub(crate) struct ImageBarrier(#[allow(dead_code)] PreparedImage);
+pub(crate) struct ImageBarrier(PreparedImage);
+
+impl ImageBarrier {
+    /// Read before the create returns and releases the barrier.
+    pub(crate) fn create_failure_hint(&self) -> Option<&'static str> {
+        match &self.0 {
+            PreparedImage::Production(selected) => selected.create_failure_hint(),
+            #[cfg(test)]
+            PreparedImage::Stub(_) => None,
+        }
+    }
+}
 
 /// Ordered pre-boot resource owner used while `prepare` is still fallible.
 ///

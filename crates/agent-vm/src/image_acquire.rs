@@ -29,8 +29,9 @@
 //! as **content** evidence: the content-addressed `repo@child` metadata and, when
 //! the cache holds no receipt yet, a receipt that binds no source. That is what
 //! lets a later archive alias which overwrites the digest-spelled key be
-//! repaired, so an approved image stays launchable offline — whether the approval
-//! came from an explicit publication or from a launch's first pin. The receipt
+//! repaired, whether the approval came from an explicit publication or from a
+//! launch's first pin. Booting it offline additionally needs provenance the SDK
+//! serves ([`provenance`]). The receipt
 //! deliberately records no registry association: a validated cache entry says
 //! what the cache holds, never what a registry source resolves to.
 //!
@@ -149,6 +150,7 @@ use receipt::RECEIPT_REPAIR_GUIDANCE;
 const MANIFESTS_DIRECTORY: &str = "manifests";
 
 mod barrier;
+mod provenance;
 mod receipt;
 mod reference;
 #[cfg(test)]
@@ -421,8 +423,12 @@ impl ImageAcquisition {
             .await
             .map_err(AcquireError::Barrier)?;
         let image = acquisition.acquire(target, label, mode).await?;
+        let pulled_with_credentials =
+            read_pull_auth(&acquisition.cache, image.acquired.reference())
+                == Some(CacheAuthProvenance::Authenticated);
         Ok(PreparedNativeImage {
             image,
+            pulled_with_credentials,
             _barrier: barrier,
         })
     }
@@ -596,6 +602,10 @@ impl ValidatedImage {
         self.acquired.digest()
     }
 
+    pub(crate) fn acquired(&self) -> &PinnedReference {
+        &self.acquired
+    }
+
     /// The guest environment from these exact validated bytes.
     pub(crate) fn image_env(&self) -> &[String] {
         &self.metadata.config.env
@@ -644,12 +654,17 @@ impl std::fmt::Debug for ValidatedImage {
 /// preserved. Dropping is the only release; it can never be upgraded.
 pub(crate) struct PreparedNativeImage {
     image: ValidatedImage,
+    pulled_with_credentials: bool,
     _barrier: PublicationBarrier,
 }
 
 impl PreparedNativeImage {
     pub(crate) fn image(&self) -> &ValidatedImage {
         &self.image
+    }
+
+    pub(crate) fn pulled_with_credentials(&self) -> bool {
+        self.pulled_with_credentials
     }
 }
 
@@ -1074,8 +1089,9 @@ enum CanonicalPublication {
 ///
 /// The registry client (and therefore every credential/trust resolution) is
 /// constructed **lazily**, only on a path that needs the network. A warm cached
-/// acquisition never builds one: that is what makes a warm launch
-/// registry-free, so registry availability cannot gate a warm launch.
+/// acquisition never builds one, so registry availability cannot gate agent-vm's
+/// own warm read. The SDK's create still returns to the registry for an image
+/// pulled with credentials (`docs/operations/image-pins.md`).
 pub(crate) struct NativeAcquisition {
     cache: GlobalCache,
     cache_dir: std::path::PathBuf,
@@ -1191,8 +1207,7 @@ impl NativeAcquisition {
                     return Ok(CacheLookup::Unusable);
                 }
                 gate::detail(gate::Stage::CacheValidated).map_err(AcquireError::TestGate)?;
-                let provenance = self
-                    .read_pull_auth(canonical.reference())
+                let provenance = read_pull_auth(&self.cache, canonical.reference())
                     .unwrap_or(CacheAuthProvenance::Unknown);
                 self.preserve(target, &metadata, evidence, provenance)
                     .await?;
@@ -1212,9 +1227,8 @@ impl NativeAcquisition {
         let guard = ReferenceGuard::acquire_quiet(&path).await?;
         let present = path.exists();
         let metadata = self.cached_complete(precanonical)?;
-        let provenance = self
-            .read_pull_auth(precanonical)
-            .unwrap_or(CacheAuthProvenance::Unknown);
+        let provenance =
+            read_pull_auth(&self.cache, precanonical).unwrap_or(CacheAuthProvenance::Unknown);
         // Release the old spelling's guard before taking the canonical source's
         // guard: reference guards are ordered by native metadata-key bytes, and a
         // derived child may sort before the source (see ARCHITECTURE.md). The
@@ -1267,19 +1281,37 @@ impl NativeAcquisition {
         else {
             return Ok(Repair::NotNeeded);
         };
-        if !self.needs_repair(canonical.reference(), &receipt.metadata())? {
+        let restored = receipt.metadata();
+        let provenance = self.recorded_provenance_of(canonical.reference(), &restored);
+        if !self.needs_repair(canonical.reference(), &restored, provenance)? {
             return Ok(Repair::NotNeeded);
         }
-        let provenance = self
-            .read_pull_auth(canonical.reference())
-            .unwrap_or(CacheAuthProvenance::Unknown);
         match self
-            .publish_metadata(canonical.reference(), &receipt.metadata(), provenance)
+            .publish_metadata(canonical.reference(), &restored, provenance)
             .await
         {
             Ok(()) => Ok(Repair::Published),
             Err(AcquireError::Identity) => Ok(Repair::Incomplete),
             Err(error) => Err(error),
+        }
+    }
+
+    /// What the entry under `reference` records about `content`. A receipt does
+    /// not say how its content arrived, so an entry describing anything else
+    /// (an alias that overwrote the key) must not lend it a record.
+    fn recorded_provenance_of(
+        &self,
+        reference: &Reference,
+        content: &CachedImageMetadata,
+    ) -> CacheAuthProvenance {
+        match self.cache.read_image_metadata(reference) {
+            Ok(Some(current))
+                if current.manifest_digest == content.manifest_digest
+                    && ContentIdentity::of(&current) == ContentIdentity::of(content) =>
+            {
+                read_pull_auth(&self.cache, reference).unwrap_or(CacheAuthProvenance::Unknown)
+            }
+            _ => CacheAuthProvenance::Unknown,
         }
     }
 
@@ -1328,11 +1360,10 @@ impl NativeAcquisition {
     /// materialized layers, fsmeta and VMDK), its identities agree, its
     /// acquired digest is strict, and its raw config is host Linux.
     ///
-    /// Native `pull_cached` hides authenticated and unknown-provenance entries
-    /// so an unauthenticated path cannot serve a private image without its
-    /// credentials. This fork is the operator-owned cache: `complete_metadata`
-    /// reads the same entry directly and validates the materialized artifacts,
-    /// so a warm `Authenticated`/`Unknown` image stays reusable offline.
+    /// Native `pull_cached` hides authenticated and unknown-provenance entries.
+    /// `complete_metadata` reads them anyway, so agent-vm can validate and
+    /// compare their content. That does not make them bootable: see
+    /// [`provenance`].
     ///
     /// A failure answers `Ok(None)` so the caller acquires from the registry:
     /// today's launch behaviour on an unusable cached entry. A corrupt receipt
@@ -1478,9 +1509,8 @@ impl NativeAcquisition {
         // Release it *before* taking the acquired key's guard: the reference
         // guards have one documented order (see ARCHITECTURE.md).
         drop(guard);
-        let provenance = self
-            .read_pull_auth(&reference)
-            .unwrap_or(CacheAuthProvenance::Unknown);
+        let provenance =
+            read_pull_auth(&self.cache, &reference).unwrap_or(CacheAuthProvenance::Unknown);
         self.preserve(
             target,
             &metadata,
@@ -1541,7 +1571,9 @@ impl NativeAcquisition {
             None if evidence.establishes() => Some(incoming),
             None => None,
         };
-        if evidence.republishes_unchanged() || self.needs_repair(acquired.reference(), metadata)? {
+        if evidence.republishes_unchanged()
+            || self.needs_repair(acquired.reference(), metadata, provenance)?
+        {
             self.publish_metadata(acquired.reference(), metadata, provenance)
                 .await?;
         }
@@ -1565,12 +1597,17 @@ impl NativeAcquisition {
         &self,
         reference: &Reference,
         metadata: &CachedImageMetadata,
+        incoming: CacheAuthProvenance,
     ) -> Result<bool, AcquireError> {
         Ok(match self.cached_complete(reference)? {
             Some(cached) => {
                 cached.manifest_digest != metadata.manifest_digest
                     || ContentIdentity::of(&cached) != ContentIdentity::of(metadata)
                     || cached.raw_config_json != metadata.raw_config_json
+                    || provenance::supplies_missing_provenance(
+                        read_pull_auth(&self.cache, reference),
+                        incoming,
+                    )
             }
             None => true,
         })
@@ -1605,29 +1642,9 @@ impl NativeAcquisition {
         Ok(())
     }
 
-    /// Read the authentication provenance a native loader recorded for this
-    /// reference, without creating or repairing anything.
-    fn read_pull_auth(&self, reference: &Reference) -> Option<CacheAuthProvenance> {
-        let path = self.cache.image_metadata_path(reference);
-        let bytes = crate::host_paths::read_optional_bounded_regular_file_no_follow(
-            &path,
-            receipt::MAX_RECEIPT_BYTES,
-        )
-        .ok()??;
-        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        match value.get("pull_auth").and_then(|entry| entry.as_str()) {
-            Some("anonymous") => Some(CacheAuthProvenance::Anonymous),
-            Some("authenticated") => Some(CacheAuthProvenance::Authenticated),
-            Some("local_archive") => Some(CacheAuthProvenance::LocalArchive),
-            Some("unknown") | None => Some(CacheAuthProvenance::Unknown),
-            Some(_) => None,
-        }
-    }
-
     /// Read back a complete metadata entry without applying the native
-    /// unauthenticated-cache-hit provenance gate. Used only for writes this
-    /// process just performed and for entries a production pull just wrote with
-    /// credentials, whose provenance is preserved rather than downgraded.
+    /// unauthenticated-cache-hit provenance gate, and without changing the
+    /// recorded provenance.
     fn complete_metadata(
         &self,
         reference: &Reference,
@@ -1733,6 +1750,25 @@ impl NativeAcquisition {
                 label,
             })
             .await
+    }
+}
+
+/// Read the authentication provenance a native loader recorded for this
+/// reference, without creating or repairing anything.
+fn read_pull_auth(cache: &GlobalCache, reference: &Reference) -> Option<CacheAuthProvenance> {
+    let path = cache.image_metadata_path(reference);
+    let bytes = crate::host_paths::read_optional_bounded_regular_file_no_follow(
+        &path,
+        receipt::MAX_RECEIPT_BYTES,
+    )
+    .ok()??;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    match value.get("pull_auth").and_then(|entry| entry.as_str()) {
+        Some("anonymous") => Some(CacheAuthProvenance::Anonymous),
+        Some("authenticated") => Some(CacheAuthProvenance::Authenticated),
+        Some("local_archive") => Some(CacheAuthProvenance::LocalArchive),
+        Some("unknown") | None => Some(CacheAuthProvenance::Unknown),
+        Some(_) => None,
     }
 }
 
@@ -2965,11 +3001,11 @@ mod tests {
         );
     }
 
-    /// An operator-owned cache entry recorded as Authenticated stays reusable
-    /// offline through `CachedOnly`, without a registry pull or provenance
-    /// downgrade.
+    /// agent-vm reads an `Authenticated` entry through `CachedOnly` without a
+    /// registry pull or provenance downgrade. The SDK's create still returns to
+    /// the registry for it ([`provenance`]).
     #[tokio::test]
-    async fn authenticated_warm_private_cache_is_usable_offline() {
+    async fn authenticated_entry_is_readable_without_a_pull_or_downgrade() {
         use crate::image_acquire::test_adapter::{FixtureImage, MemoryImageAdapter, PullStep};
 
         let directory = tempfile::tempdir().unwrap();
@@ -3007,7 +3043,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            acquisition.read_pull_auth(reference),
+            read_pull_auth(&acquisition.cache, reference),
             Some(CacheAuthProvenance::Authenticated)
         );
 
@@ -3021,7 +3057,7 @@ mod tests {
             "warm cache must not contact the registry"
         );
         assert_eq!(
-            acquisition.read_pull_auth(reference),
+            read_pull_auth(&acquisition.cache, reference),
             Some(CacheAuthProvenance::Authenticated),
             "cache reuse must preserve recorded provenance"
         );

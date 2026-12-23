@@ -33,11 +33,15 @@ The fork refused a placeholder only where its secret could be substituted.
 Upstream refuses everywhere unless the host accepts placeholder passthrough.
 `agent-vm` credentials are header-only and egress is default-deny
 ([ADR-0036](0036-default-deny-launch-egress.md)). So `agent-vm` sets
-sandbox-wide placeholder passthrough to the egress allowlist, at launch and on
-each live approval, and the fork patch is dropped in the v0.8.7 re-apply.
-Refusal of a placeholder in a URL or non-HTTP stream on an allowed host is
-lost. That refusal never protected a secret value, because a placeholder is a
-marker.
+sandbox-wide placeholder passthrough to the egress allowlist (`*` once any
+address or group grant exists), at launch and on each live approval, and the
+fork patch is dropped in the v0.8.7 re-apply.
+
+Passthrough covers every location, so an allowed host that does not own a
+credential no longer has its placeholder refused in a header, URL, or non-HTTP
+stream. The placeholder, typically `Authorization: Bearer`, is forwarded, the
+destination answers with its own auth error, and `agent-vm access` shows
+nothing. No secret value is exposed, because a placeholder is a marker.
 
 ## Considered Options
 

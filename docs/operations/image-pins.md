@@ -42,3 +42,19 @@ If you need to return to a v1 release, close every `agent-vm` session, back up a
 
 Find one project's records with `printf %s "$(pwd -P)" | shasum -a 256` run in
 that project.
+
+## Images cached before microsandbox v0.8
+
+The SDK records how each cached image arrived and boots only anonymously pulled
+or locally built and imported ones without going back to the registry. Older
+entries record nothing, so the first launch after upgrading needs:
+
+| Image | What happens |
+|---|---|
+| Registry image | Fetched again by its approved digest. Needs registry access once. |
+| `--dockerfile` or project Dockerfile | Exported from Docker and published again. |
+| `image build --tag`, `image import` | The launch fails. Run the same command again. |
+
+`agent-vm` never marks an old entry as local on its own: nothing proves it was
+not pulled with credentials. Images pulled with credentials need their registry
+at every launch.

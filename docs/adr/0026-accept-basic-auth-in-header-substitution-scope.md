@@ -23,13 +23,12 @@ Accept the folded `headers` scope for every built-in secret (`ProxySecret` and
 Every security boundary that limits where a secret value can go stays unchanged:
 
 - **Host scoping:** Substitution runs only on each secret's exact allow-listed
-  hosts. On any foreign host, including another built-in secret's host, a
-  placeholder in a header (including base64 inside `Basic`), query string, or
-  URL path triggers a `block-and-log` violation. A placeholder in a request body
-  is forwarded unchanged because `body` substitution is off.
-- **TLS identity:** Every built-in secret keeps `require_tls_identity`. Plain
-  HTTP to an allowed host refuses placeholders in headers, queries, or paths,
-  forwarding only body placeholders unchanged.
+  hosts. Elsewhere a placeholder is forwarded unchanged, in any location, to a
+  host in the placeholder passthrough list
+  ([ADR-0093](0093-prefer-upstream-mechanisms-over-fork-patches.md)); any other
+  destination triggers a `block-and-log` violation.
+- **TLS identity:** Every built-in secret keeps `require_tls_identity`, so plain
+  HTTP never receives a value. Passthrough still forwards the placeholder there.
 - **Query and body scopes:** Both remain disabled.
 - **Refusal diagnostics:** On refusal, the engine returns `403` (`code:
   secret_policy_denied`) naming the credential env var (or `"a credential"` when

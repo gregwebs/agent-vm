@@ -24,7 +24,8 @@ A launch provisions only the credentials declared by its tool and its `tools` cl
 - Microsandbox's own host secret store is forced to its owner-private file backend (`MSB_SECRET_STORE=file`) at startup, so launches never prompt for macOS Keychain access. This is separate from `agent-vm secret`'s `dev.agent-vm.credentials` store.
 - For Claude, Codex, and Antigravity, an expired token triggers a host-side OAuth refresh hook that rotates the host login and returns placeholders to the guest. Copilot and static keys recapture on relaunch.
 - GitHub credentials (`gh auth token`) are independent of tool credentials and restricted to host-approved repositories (`agent-vm config repos`) plus `--repo OWNER/REPO` flags. Pass `--no-git` to disable GitHub injection. GraphQL mutations are blocked at the proxy.
-- Sending a placeholder to an unauthorized host returns `403` (`secret_policy_denied`). Do not log in inside the guest; run `agent-vm access` on the host to inspect the refusal.
+- A placeholder sent to an allowed host that does not own its credential is forwarded unchanged (no secret value), so that host answers with its own auth error and `agent-vm access` shows nothing ([ADR-0093](../adr/0093-prefer-upstream-mechanisms-over-fork-patches.md)). Check the tool's base URL.
+- A `403` (`secret_policy_denied`) means the host secret could not be read, or the destination is not an allowed one. Do not log in inside the guest; run `agent-vm access` on the host to inspect the refusal.
 
 ### Agent notes (`pi`, `dsh`, `agy`)
 

@@ -53,7 +53,8 @@ accounts, and updates. Standard image recipes live in the independent
   `(project, canonical_ref, linux_platform)` to its verified host-platform child
   digest in `$HOME/.config/agent-vm/image-pins.json`
   ([ADR-0063](0063-project-scoped-oci-image-approval.md)). Launches boot
-  `repo@approved_digest` directly without touching a registry when cached.
+  `repo@approved_digest` directly without touching a registry when cached,
+  [except for images pulled with credentials](../operations/image-pins.md#images-cached-before-microsandbox-v08).
 - **`setup` verifies declared tools:** `setup` runs `--version` against every
   tool declared in the resolved catalog (excluding the synthesized `shell`
   fallback) and treats missing or non-executable commands as fatal on every
@@ -81,6 +82,7 @@ accounts, and updates. Standard image recipes live in the independent
 
 - Users extend the boot image with standard Dockerfiles and select it with
   `--image`, `image =`, `dockerfile =`, or `image build` / `image import`.
-- Warm launches stay registry-free and deterministic per approved child digest.
+- Warm launches are deterministic per approved child digest, and registry-free
+  [except for images pulled with credentials](../operations/image-pins.md#images-cached-before-microsandbox-v08).
 - `setup` and launches fail fast with actionable diagnostics when a declared
   tool binary is missing from the selected image.

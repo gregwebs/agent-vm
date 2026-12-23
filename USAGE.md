@@ -524,6 +524,7 @@ Boolean switches parse ASCII case-insensitive values listed in their row. Variab
 ## Troubleshooting
 
 - **`secret_policy_denied` / `API Error: 403`:** A credential placeholder was sent to an uncovered destination or its host secret could not be read. Do not sign in inside the VM; run `agent-vm access` on the host to see the exact cause.
+- **A provider or gateway rejects the credential (`401`), and `agent-vm access` shows nothing:** An allowed host that does not own the credential receives only the placeholder. Check the tool's base URL; see [Credentials and secrets](docs/operations/credentials.md).
 - **Cannot find bundled `msb`:** Copy the full bundle (`bin/agent-vm`, `bin/msb`, and `lib/libkrunfw.5.dylib` on macOS) or build a single binary (`./script/build/macos.sh --single-binary`).
 - **Config directory or state root exposure error:** Run from a project directory instead of `$HOME`, use `:ro`, or move `AGENT_VM_STATE_DIR` outside the project. See [Moving the state root](docs/operations/troubleshooting.md#moving-the-state-root).
 - **Config file rejected (symlink, permissions, or hard links):** Inspect the file, replace symlinks with a regular file, run `chmod go-w`, and remove extra hard links (`find "$HOME" -xdev -samefile <file>`).

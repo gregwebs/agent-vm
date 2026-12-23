@@ -1,9 +1,10 @@
-//! Compatibility checks for an existing `MSB_HOME` database across the
-//! v0.8.7 re-apply.
+//! Compatibility checks for an existing `MSB_HOME` database.
 //!
-//! The fixture applies only the v0.7.13 migration prefix, then opens the
-//! catalog through the bundled v0.8.7 SDK. This exercises the real
-//! migration and saved-config paths instead of a mock schema version.
+//! The fixture applies only an early migration prefix, then opens the catalog
+//! through the bundled SDK, exercising the real migration and saved-config
+//! paths. It is not the previous pin's schema: that pin (v0.7.13) already
+//! registered the same migrations as this one, so upgrading from it migrates
+//! nothing.
 
 use std::path::Path;
 
@@ -12,15 +13,15 @@ use microsandbox_migration::{Migrator, MigratorTrait};
 use sea_orm_v2::{ConnectionTrait, Database, DatabaseBackend, Statement};
 use semver::Version;
 
-const V0_7_13_MIGRATION_COUNT: u32 = 9;
+const EARLY_MIGRATION_COUNT: u32 = 9;
 const LEGACY_CONFIG: &str = r#"{"name":"legacy","image":{"Oci":{"reference":"alpine"}},"network":{"secrets":{"secrets":{"token":{"kind":"file","path":"/var/lib/legacy/token"}}}}}"#;
 const PLAIN_LEGACY_CONFIG: &str = r#"{"name":"legacy","image":{"Oci":{"reference":"alpine"}}}"#;
 
-async fn seed_v0_7_13_db(db_path: &Path, config: &str) -> Result<(), sea_orm_v2::DbErr> {
+async fn seed_early_db(db_path: &Path, config: &str) -> Result<(), sea_orm_v2::DbErr> {
     std::fs::create_dir_all(db_path.parent().expect("db parent")).expect("create db dir");
     let url = format!("sqlite://{}?mode=rwc", db_path.display());
     let db = Database::connect(&url).await?;
-    Migrator::up(&db, Some(V0_7_13_MIGRATION_COUNT)).await?;
+    Migrator::up(&db, Some(EARLY_MIGRATION_COUNT)).await?;
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "INSERT INTO sandbox (name, config, status, created_at, updated_at) \
@@ -41,11 +42,11 @@ fn sqlite_url(home: &Path) -> String {
 }
 
 #[tokio::test]
-async fn v0_7_13_database_opens_and_preserves_saved_configs() {
+async fn early_schema_database_opens_and_preserves_saved_configs() {
     let home = tempfile::tempdir().unwrap();
-    seed_v0_7_13_db(&db_path(home.path()), PLAIN_LEGACY_CONFIG)
+    seed_early_db(&db_path(home.path()), PLAIN_LEGACY_CONFIG)
         .await
-        .expect("seed v0.7.13 database");
+        .expect("seed early database");
 
     let legacy_version = Version::new(0, 7, 13);
     let pre_downgrade = Database::connect(&sqlite_url(home.path()))
@@ -60,11 +61,11 @@ async fn v0_7_13_database_opens_and_preserves_saved_configs() {
         .config_path(home.path().join("missing-config.json"))
         .home(home.path())
         .build()
-        .expect("build local context over v0.7.13 database");
+        .expect("build local context over the early database");
     let page = microsandbox::Context::sandboxes(&context)
         .list()
         .await
-        .expect("open and migrate the v0.7.13 database");
+        .expect("open and migrate the early database");
     assert_eq!(page.sandboxes.len(), 1);
     assert_eq!(page.sandboxes[0].name(), "legacy");
 
@@ -101,11 +102,11 @@ async fn v0_7_13_database_opens_and_preserves_saved_configs() {
 }
 
 #[tokio::test]
-async fn v0_7_13_downgrade_refuses_fork_only_secret_fields() {
+async fn downgrade_to_v0_7_13_refuses_fork_only_secret_fields() {
     let home = tempfile::tempdir().unwrap();
-    seed_v0_7_13_db(&db_path(home.path()), LEGACY_CONFIG)
+    seed_early_db(&db_path(home.path()), LEGACY_CONFIG)
         .await
-        .expect("seed v0.7.13 database");
+        .expect("seed early database");
 
     let db = Database::connect(&sqlite_url(home.path()))
         .await

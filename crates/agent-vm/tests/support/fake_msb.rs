@@ -46,7 +46,7 @@ pub const VERSION_LINE: &str = "msb 0.8.7";
 
 /// Launch capabilities of the packaged runtime with `net` enabled. Both fakes
 /// share this source; the contract test compares it to the bundled CLI handler.
-const PROTOCOL_JSON: &str = r#"{"storage_reader":true,"protected_guest_state":true,"header_fields":true,"header_credentials":true,"protocols":[2,1],"required_restore_backing":true,"tcp_accept_queue_size":true,"tcp_nagle":true,"max_inbound_tcp_connections":true,"http_deny_message":true,"http_deny_json":true,"http_connect_proxy":true,"http_connect_proxy_auth":true,"proxy_from_env":true,"guest_clock":true,"fs_state_limit":true,"configuration_retention":true,"nested_virt":false,"exec_limits":true,"multi_tenant":true,"deferred_command_bindings":true,"restored_exec_limits":true}"#;
+const PROTOCOL_JSON: &str = r#"{"storage_reader":true,"protected_guest_state":true,"header_fields":true,"header_credentials":true,"network_intercept":true,"auto_publish":true,"file_secret_sources":true,"protocols":[2,1],"required_restore_backing":true,"tcp_accept_queue_size":true,"tcp_nagle":true,"max_inbound_tcp_connections":true,"http_deny_message":true,"http_deny_json":true,"http_connect_proxy":true,"http_connect_proxy_auth":true,"proxy_from_env":true,"guest_clock":true,"fs_state_limit":true,"configuration_retention":true,"nested_virt":false,"exec_limits":true,"multi_tenant":true,"deferred_command_bindings":true,"restored_exec_limits":true}"#;
 
 /// How the fake runtime answers an invocation other than `--version`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,7 +492,7 @@ mod tests {
             assert!(actual.insert(name.to_owned(), parsed).is_none());
         }
         assert_eq!(
-            net_gated, 11,
+            net_gated, 14,
             "review feature-gating changes at a vendor bump"
         );
         assert_eq!(
