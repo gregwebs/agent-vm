@@ -3151,11 +3151,18 @@ fn project_ignore_lock_for_test(home: &Path) -> PathBuf {
     home.join(".config/agent-vm/ignores.lock")
 }
 
-/// `access unignore` as a process: it asks the live session at v5, removes the
-/// project record from `$HOME/.config/agent-vm/ignores.json`, and never touches
-/// `allowances.json`.
-#[test]
-fn unignore_cli_removes_session_mark_and_home_project_record() {
+struct UnignoreCliHome {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    state: PathBuf,
+    project: PathBuf,
+    dir: PathBuf,
+    store: PathBuf,
+    seeded_record: String,
+    now: i64,
+}
+
+fn unignore_cli_home(sessions: impl FnOnce(i64) -> String) -> UnignoreCliHome {
     use std::os::unix::fs::PermissionsExt as _;
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -3167,7 +3174,7 @@ fn unignore_cli_removes_session_mark_and_home_project_record() {
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
     let now = now_ms();
     let dir = sessions_dir(&state, &project);
-    write_session_log(&dir, &session_line(SESSION_ID, now, true, false));
+    write_session_log(&dir, &sessions(now));
     let store = config.join("ignores.json");
     let seeded_record = "ab".repeat(16);
     let store_json = serde_json::json!({
@@ -3176,12 +3183,39 @@ fn unignore_cli_removes_session_mark_and_home_project_record() {
             "project": digest_of(&project),
             "path": project.canonicalize().unwrap().to_string_lossy(),
             "destination": "wire.example",
-            "record_id": seeded_record,
+            "record_id": &seeded_record,
             "recorded_ms": now - 10_000,
         }],
     });
     std::fs::write(&store, serde_json::to_vec(&store_json).unwrap()).unwrap();
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+    UnignoreCliHome {
+        _root: root,
+        home,
+        state,
+        project,
+        dir,
+        store,
+        seeded_record,
+        now,
+    }
+}
+
+/// `access unignore` as a process: it asks the live session at v5, removes the
+/// project record from `$HOME/.config/agent-vm/ignores.json`, and never touches
+/// `allowances.json`.
+#[test]
+fn unignore_cli_removes_session_ignore_and_home_project_record() {
+    let UnignoreCliHome {
+        _root,
+        home,
+        state,
+        project,
+        dir,
+        store,
+        seeded_record,
+        now,
+    } = unignore_cli_home(|now| session_line(SESSION_ID, now, true, false));
     let reply = serde_json::json!({
         "reply": "unignore",
         "v": 5,
@@ -3228,5 +3262,334 @@ fn unignore_cli_removes_session_mark_and_home_project_record() {
     );
     let after: serde_json::Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
     assert_eq!(after["records"].as_array().unwrap().len(), 0, "{after}");
-    assert!(!config.join("allowances.json").exists());
+    assert!(!home.join(".config/agent-vm/allowances.json").exists());
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UnignoreCliReply {
+    Ended,
+    EndedUnclean,
+    NoSocket,
+    Empty,
+    Older,
+    BadRequest,
+    Superseded,
+    Ending,
+    Declared,
+    Project,
+    NotIgnored,
+}
+
+impl UnignoreCliReply {
+    fn session_line(self, now: i64) -> String {
+        match self {
+            Self::Ended => session_line(SESSION_ID, now, false, true),
+            Self::EndedUnclean => session_line(SESSION_ID, now, true, false),
+            Self::NoSocket => session_line(SESSION_ID, now, false, false),
+            _ => session_line(SESSION_ID, now, true, false),
+        }
+    }
+
+    fn reply(self, fixture: &UnignoreCliHome) -> Option<String> {
+        Some(match self {
+            Self::Ended | Self::EndedUnclean | Self::NoSocket => return None,
+            Self::Empty => String::new(),
+            Self::Older => {
+                "{\"reply\":\"error\",\"v\":2,\"code\":\"unsupported-version\",\"supported\":[1,2]}"
+                    .to_owned()
+            }
+            Self::BadRequest => "{\"reply\":\"error\",\"v\":5,\"code\":\"bad-request\"}".to_owned(),
+            Self::Superseded => serde_json::json!({
+                "reply": "unignore",
+                "v": 5,
+                "result": {
+                    "result": "superseded",
+                    "destination": "wire.example",
+                    "record_id": "cd".repeat(16),
+                    "generation": 3,
+                }
+            })
+            .to_string(),
+            Self::Ending => serde_json::json!({
+                "reply": "unignore",
+                "v": 5,
+                "result": {"result": "ending", "destination": "wire.example"}
+            })
+            .to_string(),
+            Self::Declared => serde_json::json!({
+                "reply": "unignore",
+                "v": 5,
+                "result": {
+                    "result": "declared",
+                    "destination": "wire.example",
+                    "tool": "agy",
+                    "source": "built-in",
+                }
+            })
+            .to_string(),
+            Self::Project => serde_json::json!({
+                "reply": "unignore",
+                "v": 5,
+                "result": {
+                    "result": "project",
+                    "destination": "wire.example",
+                    "record_id": &fixture.seeded_record,
+                }
+            })
+            .to_string(),
+            Self::NotIgnored => serde_json::json!({
+                "reply": "unignore",
+                "v": 5,
+                "result": {
+                    "result": "not-ignored",
+                    "destination": "wire.example",
+                    "generation": 2,
+                }
+            })
+            .to_string(),
+        })
+    }
+}
+
+#[test]
+fn unignore_cli_removes_the_project_record_whatever_the_session_answers() {
+    for (kind, expect_exit, expected) in [
+        (UnignoreCliReply::Ended, 0, "has ended"),
+        (
+            UnignoreCliReply::EndedUnclean,
+            1,
+            "(ended (unclean)) cannot confirm",
+        ),
+        (
+            UnignoreCliReply::NoSocket,
+            1,
+            "(running (no control socket)) cannot confirm",
+        ),
+        (UnignoreCliReply::Empty, 1, "may have been applied"),
+        (UnignoreCliReply::Older, 1, "older agent-vm"),
+        (UnignoreCliReply::BadRequest, 1, "newer or incompatible"),
+        (UnignoreCliReply::Superseded, 1, "no longer current"),
+        (UnignoreCliReply::Ending, 1, "is ending"),
+        (UnignoreCliReply::Declared, 1, "declared by tool"),
+        (UnignoreCliReply::Project, 0, "keeps it until relaunch"),
+        (UnignoreCliReply::NotIgnored, 0, "is not ignored in session"),
+    ] {
+        let label = format!("{kind:?}");
+        let fixture = unignore_cli_home(|now| kind.session_line(now));
+        let fake = kind.reply(&fixture).map(|reply| {
+            FakeSession::start(
+                &fixture.dir,
+                SESSION_ID,
+                Replies {
+                    unignore: reply,
+                    ..replies(fixture.now, true, false, "", "")
+                },
+            )
+        });
+        let out = run(
+            &fixture.home,
+            &fixture.state,
+            &fixture.project,
+            &[
+                "access",
+                "unignore",
+                "wire.example",
+                "--session",
+                SESSION_ID,
+            ],
+        );
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(expect_exit), "{label}: {text}");
+        let (expected_stream, other_stream) = if expect_exit == 0 {
+            (stdout(&out), stderr(&out))
+        } else {
+            (stderr(&out), stdout(&out))
+        };
+        assert!(
+            expected_stream.contains(expected),
+            "{label}: expected {expected:?} on its stream: {text}"
+        );
+        assert!(
+            !other_stream.contains(expected),
+            "{label}: {expected:?} leaked to the wrong stream: {text}"
+        );
+        assert!(!text.contains("nothing changed"), "{label}: {text}");
+        let records = store_records(&fixture.store);
+        assert!(records.is_empty(), "{label}: {records:?}");
+        assert!(
+            !fixture
+                .home
+                .join(".config/agent-vm/allowances.json")
+                .exists(),
+            "{label}: allowances.json must not exist"
+        );
+        drop(fake);
+    }
+}
+
+#[test]
+fn unignore_project_cli_contacts_no_session() {
+    for (args, expect_exit, keep) in [
+        (
+            vec!["access", "unignore", "wire.example", "--project"],
+            0,
+            false,
+        ),
+        (
+            vec![
+                "access",
+                "unignore",
+                "wire.example",
+                "--project",
+                "--session",
+                "deadbeef",
+            ],
+            0,
+            false,
+        ),
+        (
+            vec![
+                "access",
+                "unignore",
+                "wire.example",
+                "--project",
+                "--session",
+                "nope",
+            ],
+            1,
+            true,
+        ),
+    ] {
+        let fixture = unignore_cli_home(|now| session_line(SESSION_ID, now, true, false));
+        let fake = FakeSession::start(
+            &fixture.dir,
+            SESSION_ID,
+            replies(fixture.now, true, false, "", ""),
+        );
+        let out = run(&fixture.home, &fixture.state, &fixture.project, &args);
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(expect_exit), "{args:?}: {text}");
+        assert!(
+            fake.requests().is_empty(),
+            "{args:?}: session was contacted: {:?}",
+            fake.requests()
+        );
+        let records = store_records(&fixture.store);
+        assert_eq!(records.len(), usize::from(keep), "{args:?}: {records:?}");
+    }
+}
+
+#[test]
+fn unignore_cli_attempts_the_project_record_when_the_sessions_directory_is_unusable() {
+    use std::os::unix::fs::PermissionsExt as _;
+    type Case<'a> = (&'a [&'a str], i32, bool, &'a [&'a str], &'a [&'a str]);
+    let cases: [Case<'_>; 5] = [
+        (
+            &["access", "unignore", "wire.example"],
+            1,
+            false,
+            &[
+                "has mode 0755, not 0700",
+                "no session was changed",
+                "removed project ignore",
+            ],
+            &[],
+        ),
+        (
+            &[
+                "access",
+                "unignore",
+                "wire.example",
+                "--session",
+                SESSION_ID,
+            ],
+            1,
+            false,
+            &[
+                "has mode 0755, not 0700",
+                "no session was changed",
+                "removed project ignore",
+            ],
+            &[],
+        ),
+        (
+            &["access", "unignore", "wire.example", "--session-only"],
+            1,
+            true,
+            &["has mode 0755, not 0700", "no session was changed"],
+            &["removed project ignore"],
+        ),
+        (
+            &["access", "unignore", "wire.example", "--project"],
+            0,
+            false,
+            &["removed project ignore"],
+            &["0755", "could not check"],
+        ),
+        (
+            &["access", "unignore", "http://bad"],
+            1,
+            true,
+            &["takes a hostname"],
+            &["0755", "could not check"],
+        ),
+    ];
+    for (args, expect_exit, keep, expected, forbidden) in cases {
+        let fixture = unignore_cli_home(|now| session_line(SESSION_ID, now, true, false));
+        std::fs::set_permissions(&fixture.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = run(&fixture.home, &fixture.state, &fixture.project, args);
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(expect_exit), "{args:?}: {text}");
+        for expected in expected {
+            assert!(
+                text.contains(expected),
+                "{args:?}: missing {expected:?}: {text}"
+            );
+        }
+        for forbidden in forbidden {
+            assert!(
+                !text.contains(forbidden),
+                "{args:?}: found {forbidden:?}: {text}"
+            );
+        }
+        assert!(
+            !text.contains("no active session was found"),
+            "{args:?}: {text}"
+        );
+        let records = store_records(&fixture.store);
+        assert_eq!(records.len(), usize::from(keep), "{args:?}: {records:?}");
+    }
+}
+
+#[test]
+fn unignore_cli_relative_state_dir_reports_reason_and_removes_the_project_record() {
+    let fixture = unignore_cli_home(|now| session_line(SESSION_ID, now, true, false));
+    let out = Command::new(agent_vm())
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &fixture.home)
+        .env("AGENT_VM_STATE_DIR", "relative/state")
+        .env("MSB_PATH", fixture.home.join("no-such-msb"))
+        .current_dir(&fixture.project)
+        .args(["access", "unignore", "wire.example"])
+        .output()
+        .expect("running agent-vm");
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        stderr(&out).contains("AGENT_VM_STATE_DIR is not an absolute path"),
+        "{text}"
+    );
+    assert!(!text.contains("nothing changed"), "{text}");
+    assert!(
+        store_records(&fixture.store).is_empty(),
+        "the project record must be removed: {}",
+        stdout(&out)
+    );
+    assert!(
+        !fixture
+            .home
+            .join(".config/agent-vm/allowances.json")
+            .exists()
+    );
 }
