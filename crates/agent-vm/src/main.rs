@@ -87,6 +87,7 @@ mod network_requests;
 mod notify;
 mod one_line;
 mod pi_credential_inspection;
+mod pi_extension_inspection;
 mod pins_cmd;
 mod project;
 mod project_config;

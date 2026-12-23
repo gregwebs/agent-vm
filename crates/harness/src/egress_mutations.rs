@@ -8,7 +8,7 @@
 //!
 //! # Where a row's verdict comes from
 //!
-//! Five kinds of control, one ledger:
+//! Six kinds of control, one ledger:
 //!
 //! * [`Run::AgentBin`] / [`Run::AgentTest`] build the mutated `agent-vm` crate
 //!   and run one `cargo test` target.
@@ -22,6 +22,8 @@
 //!   the only shape that can grade Rust *behaviour* that moved off Python into
 //!   a compiled binary: the seventeen rows #693 and #694 had to drop needed
 //!   exactly this.
+//! * [`Run::HarnessLib`] mutates a `crates/harness` source and runs one
+//!   `cargo test -p agent-vm-harness --lib` filter from a rebuild of the copy.
 //!
 //! # A verdict must not depend on build history (#327)
 //!
@@ -42,7 +44,7 @@
 //! # Cost
 //!
 //! Warm-ups (the `agent-vm` test units, the Verus gate, the harness crate's
-//! dependencies) run once, outside every per-row bound. Measured on an Apple
+//! dependencies and library test build) run once, outside every per-row bound. Measured on an Apple
 //! Silicon host with a warm compiler cache, one row costs 7-21 s for a
 //! [`Run::Crate`] rebuild, 7-10 s for a [`Run::Proof`] verification, ~4 s for a
 //! [`Run::ReadAt`] control, and 10-50 s for a [`Run::AgentBin`] target, which
@@ -62,8 +64,9 @@
 //! matrix's cost: it applies each selected row's replacement to the same
 //! disposable copy and builds the crate the mutation is in -- `cargo test
 //! --no-run` of the `agent-vm` bin or test target the row runs, `cargo build` of
-//! the harness for a harness source, `cargo build` of the `agent-vm` bin for a
-//! proof row, `bash -n` for a shell fixture.
+//! the harness for a harness source, `cargo test --no-run --lib` of the harness
+//! library for a [`Run::HarnessLib`] row, `cargo build` of the `agent-vm` bin for
+//! a proof row, `bash -n` for a shell fixture.
 //!
 //! What it does **not** buy, said here so the total cannot be read as more:
 //!
@@ -154,6 +157,8 @@ enum Run {
     ReadAt(&'static [&'static str]),
     /// The copy's own rebuilt `harness` binary.
     Crate(&'static [&'static str]),
+    /// `cargo test -p agent-vm-harness --lib <filter(s)>`.
+    HarnessLib(&'static [&'static str]),
 }
 
 impl Run {
@@ -163,7 +168,7 @@ impl Run {
     fn package(self) -> Option<&'static str> {
         match self {
             Run::AgentBin(_) | Run::AgentTest(..) => Some(AGENT_PACKAGE),
-            Run::Crate(_) => Some(HARNESS_PACKAGE),
+            Run::Crate(_) | Run::HarnessLib(_) => Some(HARNESS_PACKAGE),
             Run::Proof | Run::ReadAt(_) => None,
         }
     }
@@ -7888,6 +7893,55 @@ fn ledger() -> Vec<Row> {
             markers: &[r#"row:direct-delete-authorization-ignored"#],
             anchors: 1,
         },
+        Row {
+            name: r#"ignore-recorded-without-acceptance"#,
+            path: r#"crates/agent-vm/src/session_control/access/ignore.rs"#,
+            old: r#"        Err(reason) => IgnoreOutcome::NotAccepted {
+            id: request.id,
+            session,
+            name,
+            reason,
+        },"#,
+            new: r#"        Err(reason) => {
+            let _ = record_in_project(&request, &name);
+            IgnoreOutcome::NotAccepted {
+                id: request.id,
+                session,
+                name,
+                reason,
+            }
+        }"#,
+            run: Run::AgentBin(
+                r#"session_control::access::tests::ignores::ignore_records_the_project_only_after_acceptance"#,
+            ),
+            markers: &[r#"row:ignore-recorded-without-acceptance"#],
+            anchors: 1,
+        },
+        Row {
+            name: r#"unignore-skips-project-after-session-failure"#,
+            path: r#"crates/agent-vm/src/session_control/access/unignore.rs"#,
+            old: r#"let project = with_project.then(|| forget_in_project(&request));"#,
+            new: r#"let project = (with_project && !matches!(&session, Some(SessionUnignore::Targeted { result: TargetedUnignore::CannotConfirm, .. }))).then(|| forget_in_project(&request));"#,
+            run: Run::AgentBin(
+                r#"session_control::access::tests::ignores::unignore_attempts_both_halves"#,
+            ),
+            markers: &[r#"row:unignore-skips-project-after-session-failure"#],
+            anchors: 1,
+        },
+        // #813: the harness's own clock must outlast the bound that ends a byte
+        // case. Lowering it makes the fixture end a stall as a wire verdict, so
+        // the ordering test fails instead of waiting for the harness's kill.
+        Row {
+            name: r#"wire-case-deadline-below-the-bound"#,
+            path: r#"crates/harness/src/egress_probe.rs"#,
+            old: r#"const WIRE_CASE_DEADLINE: &str = "600";"#,
+            new: r#"const WIRE_CASE_DEADLINE: &str = "5";"#,
+            run: Run::HarnessLib(&[
+                r#"egress_probe::tests::stalled_byte_primitives_are_a_bound_from_the_harness_kill"#,
+            ]),
+            markers: &[r#"test result: FAILED"#],
+            anchors: 1,
+        },
     ]
 }
 
@@ -8293,6 +8347,21 @@ fn warmups(rows: &[Row]) -> Vec<(&'static str, Vec<&'static str>, &'static str)>
             HARNESS_TARGET,
         ));
     }
+    if rows.iter().any(|row| matches!(row.run, Run::HarnessLib(_))) {
+        warmups.push((
+            "harness-lib",
+            vec![
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "agent-vm-harness",
+                "--lib",
+                "--no-run",
+            ],
+            HARNESS_TARGET,
+        ));
+    }
     warmups
 }
 
@@ -8504,7 +8573,10 @@ fn judge(
             );
         }
         if status == 0
-            && matches!(row.run, Run::AgentBin(_) | Run::AgentTest(..))
+            && matches!(
+                row.run,
+                Run::AgentBin(_) | Run::AgentTest(..) | Run::HarnessLib(_)
+            )
             && !ran_tests(text)
         {
             // A filter that matches nothing exits 0 with a green "test result: ok"
@@ -8644,6 +8716,9 @@ fn same_file(path: &str, package: &Path) -> bool {
 
 /// The cargo target whose compilation carries a mutation in this file.
 fn mutation_target(row: &Row) -> &str {
+    if matches!(row.run, Run::HarnessLib(_)) {
+        return "agent_vm_harness";
+    }
     match row.path.strip_prefix("crates/agent-vm/tests/") {
         // A `tests/support/` file is not a target: it is compiled into each test
         // binary that `#[path]`-includes it, which the row names. Reading the
@@ -8677,7 +8752,34 @@ fn control_argv(row: &Row) -> Vec<String> {
             "--repo-gate".to_owned(),
         ],
         Run::ReadAt(argv) | Run::Crate(argv) => argv.iter().map(|arg| (*arg).to_owned()).collect(),
+        Run::HarnessLib(filters) => harness_lib_argv(filters),
     }
+}
+
+/// `cargo test` for the harness library: the first filter is cargo's TESTNAME;
+/// extras follow `--`, where libtest accepts them as additional filters. Cargo's
+/// own JSON lets the verdict ask whether *this* mutation was compiled.
+fn harness_lib_argv(filters: &[&str]) -> Vec<String> {
+    let mut argv: Vec<String> = [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "agent-vm-harness",
+        "--lib",
+        "--message-format=json-render-diagnostics",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect();
+    if let Some((first, rest)) = filters.split_first() {
+        argv.push((*first).to_owned());
+        if !rest.is_empty() {
+            argv.push("--".to_owned());
+            argv.extend(rest.iter().map(|filter| (*filter).to_owned()));
+        }
+    }
+    argv
 }
 
 /// `cargo build` for a crate row: the mutated harness package, with cargo's own
@@ -9052,6 +9154,7 @@ fn check_warmups(rows: &[Row]) -> Vec<(String, Vec<String>)> {
     let mut bin_test = false;
     let mut bin_build = false;
     let mut harness = false;
+    let mut harness_lib = false;
     for row in rows {
         match compile_check(row) {
             Ok(Check::AgentTarget { target, .. }) => {
@@ -9063,6 +9166,7 @@ fn check_warmups(rows: &[Row]) -> Vec<(String, Vec<String>)> {
             }
             Ok(Check::AgentRustOnly) => bin_build = true,
             Ok(Check::HarnessCrate) => harness = true,
+            Ok(Check::HarnessLib) => harness_lib = true,
             Ok(Check::Shell) | Err(_) => {}
         }
     }
@@ -9094,6 +9198,23 @@ fn check_warmups(rows: &[Row]) -> Vec<(String, Vec<String>)> {
     if harness {
         warmups.push(("harness".to_owned(), build_argv_for(HARNESS_PACKAGE)));
     }
+    if harness_lib {
+        warmups.push((
+            "harness-lib".to_owned(),
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "agent-vm-harness",
+                "--lib",
+                "--no-run",
+            ]
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect(),
+        ));
+    }
     warmups
 }
 
@@ -9120,6 +9241,10 @@ enum Check {
     /// mutated file is harness Rust that the prebuilt control reads as text. It is
     /// still Rust the crate has to compile.
     HarnessCrate,
+    /// A harness library test: `cargo test --lib --no-run`, because a `--bins`
+    /// build never compiles the `#[cfg(test)]` library code a [`Run::HarnessLib`]
+    /// row mutates.
+    HarnessLib,
     /// A shell fixture: `bash -n`, which is the same question for a language
     /// without a compiler.
     Shell,
@@ -9155,6 +9280,7 @@ fn compile_check(row: &Row) -> Result<Check, String> {
         },
         Run::Proof => Check::AgentRustOnly,
         Run::Crate(_) => Check::HarnessCrate,
+        Run::HarnessLib(_) => Check::HarnessLib,
         Run::ReadAt(_) if row.path.ends_with(".sh") => Check::Shell,
         // The prebuilt controls read these files at run time, so the row's own
         // control grades the *text* -- but the crate still has to compile it.
@@ -9177,7 +9303,7 @@ impl Check {
     fn package(&self) -> Option<&'static str> {
         match self {
             Self::AgentTarget { .. } | Self::AgentRustOnly => Some(AGENT_PACKAGE),
-            Self::HarnessCrate => Some(HARNESS_PACKAGE),
+            Self::HarnessCrate | Self::HarnessLib => Some(HARNESS_PACKAGE),
             Self::Shell => None,
         }
     }
@@ -9188,6 +9314,7 @@ impl Check {
         match self {
             Self::AgentTarget { target, .. } => Some(target),
             Self::AgentRustOnly => Some("agent-vm"),
+            Self::HarnessLib => Some("agent_vm_harness"),
             Self::HarnessCrate | Self::Shell => None,
         }
     }
@@ -9211,6 +9338,19 @@ impl Check {
             // `Run::Crate`'s build, which is also the crate a `ReadAt` row's Rust
             // lives in.
             Self::HarnessCrate => build_argv_for(HARNESS_PACKAGE),
+            Self::HarnessLib => [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "agent-vm-harness",
+                "--lib",
+                "--no-run",
+                "--message-format=json-render-diagnostics",
+            ]
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect(),
             Self::Shell => vec!["bash".to_owned(), "-n".to_owned(), row.path.to_owned()],
         }
     }
@@ -9218,7 +9358,7 @@ impl Check {
     /// The coverage this row's check buys, in the run's own vocabulary.
     fn coverage(&self) -> &'static str {
         match self {
-            Self::AgentTarget { .. } | Self::HarnessCrate => "compiled",
+            Self::AgentTarget { .. } | Self::HarnessCrate | Self::HarnessLib => "compiled",
             // Named so the summary cannot be read as "the ledger verifies".
             Self::AgentRustOnly => "rust-only",
             Self::Shell => "shell-parsed",
@@ -9670,6 +9810,69 @@ mod tests {
         assert!(matches!(compile_check(&shell), Ok(Check::Shell)));
         let data = row("data", "crates/harness/src/egress_run.rs", "a", "b");
         assert!(matches!(compile_check(&data), Ok(Check::HarnessCrate)));
+        let mut harness_lib = row(
+            "harness-lib",
+            "crates/harness/src/egress_probe.rs",
+            "a",
+            "b",
+        );
+        harness_lib.run =
+            Run::HarnessLib(&["egress_probe::tests::the_http_wire_is_framed_exactly"]);
+        let check = compile_check(&harness_lib).expect("a harness lib row has a compile contract");
+        assert!(matches!(check, Check::HarnessLib));
+        assert_eq!(check.coverage(), "compiled");
+        assert_eq!(check.package(), Some("crates/harness/Cargo.toml"));
+        assert_eq!(check.artifact_target(), Some("agent_vm_harness"));
+        assert_eq!(
+            check.argv(&harness_lib),
+            vec![
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "agent-vm-harness",
+                "--lib",
+                "--no-run",
+                "--message-format=json-render-diagnostics",
+            ]
+        );
+        assert_eq!(
+            control_argv(&harness_lib),
+            vec![
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "agent-vm-harness",
+                "--lib",
+                "--message-format=json-render-diagnostics",
+                "egress_probe::tests::the_http_wire_is_framed_exactly",
+            ]
+        );
+        assert_eq!(harness_lib.run.package(), Some("crates/harness/Cargo.toml"));
+        assert_eq!(
+            harness_lib.run.target_dir(),
+            "target/egress-mutations/target"
+        );
+        assert!(
+            check_warmups(&[harness_lib]).iter().any(|(label, argv)| {
+                label == "harness-lib"
+                    && argv
+                        == &[
+                            "cargo",
+                            "test",
+                            "--locked",
+                            "-p",
+                            "agent-vm-harness",
+                            "--lib",
+                            "--no-run",
+                        ]
+                        .iter()
+                        .map(|arg| (*arg).to_owned())
+                        .collect::<Vec<String>>()
+            }),
+            "the harness lib compile check warms its own test build"
+        );
         let agent = row("agent", "crates/agent-vm/src/config.rs", "a", "b");
         assert!(matches!(
             compile_check(&agent),

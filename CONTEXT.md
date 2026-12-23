@@ -392,6 +392,12 @@ _Avoid_: "ignored domain", "silenced", "hidden".
 
 `$HOME/.config/agent-vm/ignores.json`, the host-managed display-side store of project-scoped ignored destinations keyed by the canonical project path's SHA-256. Never egress authority: a damaged or unreadable file is named once, left untouched, and leaves refusals announced.
 
+### Session ignore
+
+An ignored destination added to one running session with `access ignore`, held only in its memory and discarded at teardown; distinct from an adopted project ignore record.
+
+_Avoid_: "session mark".
+
 ### Resource ceiling
 
 The maximum memory (`--memory`) and vCPUs (`--cpus`) a session may scale to.

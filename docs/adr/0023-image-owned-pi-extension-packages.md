@@ -36,6 +36,12 @@ which is shadowed by per-project guest state
   `credentials = []`) so `pi` provisions Anthropic placeholders and proxy
   substitution without requiring a host Claude login
   ([ADR-0017](0017-tool-declared-provisioning.md)).
+- **Host launch duplicate warning.** Before provisioning the guest home,
+  agent-vm reads project-scoped Pi `pi/agent/settings.json` package entries
+  and `pi/agent/extensions` files. It warns when an entry duplicates an image-owned
+  identity or when one user identity occurs more than once. The warning names
+  the identity and a removal action. It does not change guest state or stop the
+  launch.
 
 ## Alternatives
 
@@ -53,9 +59,12 @@ which is shadowed by per-project guest state
 - Pinned third-party extension code runs in-process on non-subcommand `pi`
   calls, mitigated by lockfile verification, image runtime gates, and
   `AGENT_VM_PI_NO_BRIDGE`.
-- Installing `pi-claude-bridge` again inside guest state can trigger duplicate
-  lifecycle/compaction handlers. Users should remove the guest copy or set
-  `AGENT_VM_PI_NO_BRIDGE=1`.
+- The host warning uses a documented table of image-owned identities. There is
+  no runtime image manifest. It can only report package sources and extension
+  files that it can read and normalize.
+- A duplicate can still run after the warning. Remove the user-installed copy.
+  For `pi-claude-bridge`, set `AGENT_VM_PI_NO_BRIDGE=1` to disable the
+  image-owned package instead.
 - Because `pi` provisions `claude`, Anthropic bypass configs
   (`claude/settings.json`, `claude.json`) are written on launch and a successful
   capture overwrites guest `~/.claude/.credentials.json` with the placeholder.

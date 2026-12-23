@@ -2183,11 +2183,49 @@ pub(crate) fn gate_before_sdk_consume() -> anyhow::Result<()> {
     gate::checkpoint(gate::Stage::BeforeSdkConsume)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only observation that the production `CreateReturned` gate ran.
+    static CREATE_RETURNED_OBSERVER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Reset the create-returned gate observer when the test ends or panics.
+#[cfg(test)]
+pub(crate) struct CreateReturnedObserverGuard;
+
+#[cfg(test)]
+impl Drop for CreateReturnedObserverGuard {
+    fn drop(&mut self) {
+        CREATE_RETURNED_OBSERVER.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Observe the production [`gate_create_returned`] call from a test.
+#[cfg(test)]
+pub(crate) fn observe_create_returned_for_tests(
+    observer: impl FnOnce() + 'static,
+) -> CreateReturnedObserverGuard {
+    CREATE_RETURNED_OBSERVER.with(|slot| *slot.borrow_mut() = Some(Box::new(observer)));
+    CreateReturnedObserverGuard
+}
+
+#[cfg(test)]
+fn observe_create_returned() {
+    let observer = CREATE_RETURNED_OBSERVER.with(|slot| slot.borrow_mut().take());
+    if let Some(observer) = observer {
+        observer();
+    }
+}
+
 /// Debug-seam checkpoint after the SDK create call returned; the image barrier
 /// and credential sessions are already released at the common SDK-return
 /// boundary, before this checkpoint.
 pub(crate) fn gate_create_returned() -> anyhow::Result<()> {
-    gate::checkpoint(gate::Stage::CreateReturned)
+    gate::checkpoint(gate::Stage::CreateReturned)?;
+    #[cfg(test)]
+    observe_create_returned();
+    Ok(())
 }
 
 #[cfg(test)]

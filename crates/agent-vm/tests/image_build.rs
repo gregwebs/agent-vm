@@ -247,8 +247,7 @@ echo "fake msb: build must not run msb" >&2
 exit 91
 "#
     );
-    fs::write(path, script).expect("write fake msb");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake msb");
+    support::write_executable(path, &script);
 }
 
 fn stderr_of(output: &Output) -> String {

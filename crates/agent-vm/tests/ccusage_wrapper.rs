@@ -8,6 +8,9 @@
 //! version probe and the report invocation. The `npx` and `npm` stubs fail and
 //! record markers so any forbidden invocation is caught.
 
+#[path = "support/fixture_executable.rs"]
+mod fixture_executable;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -177,9 +180,7 @@ impl Fixture {
 }
 
 fn write_stub(path: &Path, contents: &str) {
-    std::fs::write(path, contents).unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture_executable::write_executable(path, contents);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

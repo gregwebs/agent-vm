@@ -439,8 +439,7 @@ fn config_free_builtins_execute_real_outcomes_with_zero_records() {
 
     // _notify-click writes its .command script and opens through the stub.
     let opener = h.home.join("open-stub");
-    std::fs::write(&opener, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable(&opener, "#!/bin/sh\nexit 0\n");
     let mut cmd = h.command(&[
         "_notify-click",
         "--session",

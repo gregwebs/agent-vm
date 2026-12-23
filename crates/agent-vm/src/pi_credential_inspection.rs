@@ -673,7 +673,7 @@ fn inspect_location_at(
 /// `placeholder key` must not read as clean). Uses serde's default recursion
 /// limit, and `serde_json::from_slice` consumes the whole document so trailing
 /// junk fails.
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool,
     Number(serde_json::Number),
@@ -683,14 +683,14 @@ enum Json {
 }
 
 impl Json {
-    fn as_object(&self) -> Option<&[(String, Json)]> {
+    pub(crate) fn as_object(&self) -> Option<&[(String, Json)]> {
         match self {
             Json::Object(entries) => Some(entries),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::String(value) => Some(value),
             _ => None,
@@ -819,7 +819,7 @@ impl<'de> Deserialize<'de> for Json {
     }
 }
 
-fn parse_document(bytes: &[u8]) -> Option<Json> {
+pub(crate) fn parse_document(bytes: &[u8]) -> Option<Json> {
     // `None` means "the whole document was not one well-formed JSON value".
     // The serde error itself is deliberately discarded: it can carry a
     // fragment of the raw guest input, which must never reach a report.
@@ -832,7 +832,7 @@ fn parse_document(bytes: &[u8]) -> Option<Json> {
     serde_json::from_slice::<Json>(bytes).ok()
 }
 
-fn member<'a>(members: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
+pub(crate) fn member<'a>(members: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
     members
         .iter()
         .find(|(key, _)| key == name)

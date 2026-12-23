@@ -44,14 +44,17 @@ You can also suppress announcements for a refused destination without editing `c
 ```bash
 agent-vm access ignore <ID> --session <SID>           # suppress for this session (memory only)
 agent-vm access ignore <ID> --session <SID> --project # also record for future launches in ~/.config/agent-vm/ignores.json
-agent-vm access unignore <DEST>                       # remove session mark and project record
+agent-vm access unignore <DEST>                       # remove session ignore and project record
 agent-vm access unignore <DEST> --project             # remove project record only
-agent-vm access unignore <DEST> --session-only        # remove session mark only
+agent-vm access unignore <DEST> --session-only        # remove session ignore only
 ```
 
 - Ignoring never changes effective egress or `allowances.json`.
 - Project ignore records live in `$HOME/.config/agent-vm/ignores.json` (keyed by canonical project path). A damaged file is named once, left untouched, and leaves announcements active.
 - Run `agent-vm access ignores [--session ID]` to inspect adopted tool, project, and session ignores alongside any TLS ports already covered by grants.
+- The session and project halves are independent: each is reported, and exit 1 means at least one failed.
+- A running session keeps an adopted project ignore until relaunch.
+- `--project` contacts no session.
 
 ## In-terminal access prompt
 

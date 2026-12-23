@@ -7,7 +7,6 @@
 //! asserts that the decoy `msb` never ran and the state directory was never created.
 
 use std::{
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Output},
     time::Duration,
@@ -65,8 +64,7 @@ impl Harness {
         // The shell's own redirection, not `touch`: `PATH` below is empty, so an
         // external command would fail and the marker would never appear — and an
         // oracle that cannot fire passes whatever the binary does.
-        std::fs::write(&decoy_msb, "#!/bin/sh\n: > \"$MSB_DECOY_MARKER\"\nexit 1\n").unwrap();
-        std::fs::set_permissions(&decoy_msb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_executable(&decoy_msb, "#!/bin/sh\n: > \"$MSB_DECOY_MARKER\"\nexit 1\n");
         Self {
             _base: base,
             project: support::project_tempdir(),
@@ -486,8 +484,8 @@ fn an_unconfigured_template_verb_is_refused_without_launching() {
 }
 
 /// **R3, R6.** The named-only template is a real append: appended to the starter's
-/// own output it is a launch verb, and `doctor` describes it with the four hosts
-/// and its pane hint.
+/// own output it is a launch verb, and `doctor` describes it with the four hosts,
+/// the four ignored destinations and its pane hint.
 #[test]
 fn the_named_only_template_appends_to_the_starter_and_launches() {
     let harness = Harness::new();
@@ -534,7 +532,8 @@ fn the_named_only_template_appends_to_the_starter_and_launches() {
         rows[0].ends_with(
             "; env=1; herdr_agent=agy; network_requests=cloudcode-pa.googleapis.com,\
              daily-cloudcode-pa.googleapis.com,oauth2.googleapis.com,\
-             www.googleapis.com"
+             www.googleapis.com; ignore_egress=aicode.googleapis.com,\
+             lh3.googleusercontent.com,play.googleapis.com,www.gstatic.com"
         ),
         "{}",
         rows[0]

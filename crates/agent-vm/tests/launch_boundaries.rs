@@ -6732,9 +6732,7 @@ fn a_project_cannot_redirect_the_secretspec_source() {
     // SecretSpec's own navigation variables in the host environment.
     h.write_project("[[tools]]\nname = \"t\"\ncommand = \"t\"\ncredentials = [\"my-service\"]\n");
     let decoy = h.project_root.join("secretspec");
-    write(&decoy, "#!/bin/sh\ntouch \"$0.decoy-ran\"\nexit 0\n");
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_msb::write_executable(&decoy, "#!/bin/sh\ntouch \"$0.decoy-ran\"\nexit 0\n");
     write(
         &h.project_root.join("secretspec.toml"),
         "[project]\nname = \"decoy\"\n",
@@ -7117,9 +7115,7 @@ fn a_real_secretspec_serve_round_trip() {
     );
     // Shadowing decoys: the absolute path must win.
     let decoy = h.project_root.join("secretspec");
-    write(&decoy, "#!/bin/sh\ntouch \"$0.decoy-ran\"\nexit 0\n");
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_msb::write_executable(&decoy, "#!/bin/sh\ntouch \"$0.decoy-ran\"\nexit 0\n");
     h.use_launch_runtime();
 
     h.write_user(
