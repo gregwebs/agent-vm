@@ -309,11 +309,11 @@ async fn both_direct_spellings_share_one_observation() {
         );
         assert_eq!(
             config["resources"]["memory_mib"],
-            serde_json::json!(512),
+            serde_json::json!(2048),
             "{separator}: --memory sets the ceiling, not the boot commitment"
         );
         assert!(
-            notice_text(&plan).contains("(512..=3072 MiB, 1..=2 vCPU)"),
+            notice_text(&plan).contains("(2048..=3072 MiB, 1..=2 vCPU)"),
             "{separator}: {}",
             notice_text(&plan)
         );

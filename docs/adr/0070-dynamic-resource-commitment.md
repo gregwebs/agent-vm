@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Amended by [ADR-0094](0094-raise-boot-memory-floor-and-reserve-boot-zone.md): the boot memory formula and the guest low-memory reserve change.
 
 ## Context
 
@@ -17,7 +17,7 @@ Accepted.
 
 ### Ceilings and boot commitment
 
-- Every launch route (`tool`, `shell`, and `run` / `--`) boots at `boot_cpus = min(1, max_cpus)` and `boot_memory_mib = min(512, max_memory_mib)` and sets `metrics_sample_interval` to 200 ms.
+- Every launch route (`tool`, `shell`, and `run` / `--`) boots at `boot_cpus = min(1, max_cpus)` and `boot_memory_mib = min(max_memory_mib, max(2048, max_memory_mib / 4))` and sets `metrics_sample_interval` to 200 ms.
 - `agent-vm setup` keeps its fixed 1 vCPU / 512 MiB verification probe.
 - `--memory 0`, `--cpus 0`, and `u32` MiB overflows fail during argument parsing (memory first) before runtime setup, exiting 125 on direct routes and 1 otherwise.
 
@@ -66,7 +66,7 @@ CPU rate math converts raw `f32` bits into a conservative tenths interval `[floo
 
 ## Consequences
 
-- Default launches set an 8 GiB / 2 vCPU ceiling and boot at 512 MiB / 1 vCPU. Once memory use begins, the target commits at least 2176 MiB (clamped by `--memory`). `virtio-mem` allocates host pages on touch, though freed guest pages keep partial host RSS.
+- Default launches set an 8 GiB / 2 vCPU ceiling and boot at 2048 MiB / 1 vCPU. Once memory use begins, the target commits at least 2176 MiB (clamped by `--memory`). `virtio-mem` allocates host pages on touch, though freed guest pages keep partial host RSS.
 - Boot notices print `<boot>..=<max>` when adjustable or a single number when fixed. Live transitions log only at `tracing::debug!` (`agent_vm::resources`).
 - `virtio-mem` and `msb-cpu` (for `--cpus >= 2`) each consume one virtio-IRQ device slot.
 
@@ -75,7 +75,7 @@ CPU rate math converts raw `f32` bits into a conservative tenths interval `[floo
 - All dwell periods are nominal observation counts, not wall-clock or OOM-safety guarantees.
 - Guests publishing exact `0.0` CPU cannot scale down under demand policy.
 - A failed shrink whose `memory_limit_bytes` never converges holds at 50 ticks. An `Accepted` growth whose configured limit lags waits until demand or baseline moves.
-- An interrupted `NextStart` recovery seed persists in a retained sandbox record and can alter the starting floor of that record on restart. The 512 MiB / 1 vCPU floor applies to fresh launches.
-- Guest `/dev/shm` sizes to half of boot memory (~256 MiB) and does not grow with `virtio-mem`. `/tmp` sits on the overlay root and does not share this limit.
+- An interrupted `NextStart` recovery seed persists in a retained sandbox record and can alter the starting floor of that record on restart. The 2048 MiB / 1 vCPU boot floor applies to fresh launches.
+- Guest `/dev/shm` sizes to half of boot memory (~1 GiB) and does not grow with `virtio-mem`. `/tmp` sits on the overlay root and does not share this limit.
 - `memory_host_resident_bytes` measures boot RAM only and undercounts plugged memory, so the monitor and notices never use it.
 - Live multi-step CPU climbs (`1 -> 2 -> 3 -> 4`) and native CPU shrink have not been observed on a real VM (only `1 -> 2` CPU steps and live memory growth were observed natively). Multi-step and shrink CPU behavior rests on deterministic injected-observation tests.

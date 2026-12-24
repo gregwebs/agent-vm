@@ -6,11 +6,11 @@ Accepted.
 
 ## Context
 
-Tools such as `oxlint` (`oxc_allocator`) reserve ~6 GiB of private anonymous virtual address space per worker thread while touching only a small fraction of those pages. With Linux's default `vm.overcommit_memory = 0` and no guest swap, the kernel rejects any single mapping larger than present guest RAM (`MemTotal`, ~480 MiB at boot) with `ENOMEM`. Because failed mappings never touch pages, [ADR-0070](0070-dynamic-resource-commitment.md)'s memory monitor sees no demand and never grows memory.
+Tools such as `oxlint` (`oxc_allocator`) reserve ~6 GiB of private anonymous virtual address space per worker thread while touching only a small fraction of those pages. With Linux's default `vm.overcommit_memory = 0` and no guest swap, the kernel rejects any single mapping larger than present guest RAM (`MemTotal`, ~480 MiB at boot when this ADR was written; ~2 GiB with the current 2048 MiB boot floor) with `ENOMEM`. Because failed mappings never touch pages, [ADR-0070](0070-dynamic-resource-commitment.md)'s memory monitor sees no demand and never grows memory.
 
 ## Decision
 
-Fresh guest boots default to `vm.overcommit_memory = 1`. The vendored runtime's `agent_kernel_cmdline` (`vendor/microsandbox/crates/runtime/lib/runner/vm.rs`) appends `sysctl.vm.overcommit_memory=1` to the guest kernel command line across all huge-page policies and transport profiles, so Linux applies it before `init` or any workload starts.
+Fresh guest boots default to `vm.overcommit_memory = 1` and `vm.lowmem_reserve_ratio = 16` for every zone. The vendored runtime's `agent_kernel_cmdline` (`vendor/microsandbox/crates/runtime/lib/runner/vm.rs`) appends `sysctl.vm.overcommit_memory=1` and `sysctl.vm.lowmem_reserve_ratio="16 16 16 16"` to the guest kernel command line across all huge-page policies and transport profiles, so Linux applies them before `init` or any workload starts.
 
 No CLI option exposes mode `0`, and [ADR-0070](0070-dynamic-resource-commitment.md)'s dynamic memory monitor remains unchanged.
 

@@ -5,7 +5,7 @@ Every feature `gregwebs/microsandbox` carries on top of upstream
 [ADR-0093](../adr/0093-prefer-upstream-mechanisms-over-fork-patches.md).
 Update this table on each re-apply.
 
-- **Fork baseline:** v0.8.7 fork merged on `main` at `663af1ef5` (`a76bcbe57` plus PR #137 fixes).
+- **Fork baseline:** v0.8.7 fork merged on `main` at `663af1ef5` (`a76bcbe57` plus PR #137 fixes), plus `3a55effc` (`feat/guest-lowmem-reserve`).
 - **Next target:** next upstream release.
 
 ## Buckets
@@ -35,6 +35,7 @@ Update this table on each re-apply.
 | One shared terminal input budget | `98fe7872` | **upstream** | agentd has its own `bulk_input_budget`. The SDK side is absent. | Direct commands, ADR-0052. |
 | Reset `SIGPIPE` in PTY exec children | `d6ef20bf` | **upstream** | Go FFI fix only (#2249). | Guest tools under PTY. |
 | Default guests to memory overcommit | `fbe0b120` + tests | **upstream** | Absent. | oxlint and other large-mapping tools. |
+| Guest boot-zone low-memory reserve | `3a55effc` | **upstream** | Absent. | `agent_kernel_cmdline` sets `sysctl.vm.lowmem_reserve_ratio="16 16 16 16"`; ADR-0094. |
 | Refuse writable binds of sandbox dirs; state-root guard | `154cfd0e`, `61c6ce66` | **upstream** | Absent. | Mount safety. |
 | Idle activity excludes fs maintenance | `c3afab50` | **upstream** | Absent. | Idle detection. Uses the generation-14 internal maintenance message; no envelope flag and no public `StdinFilter`. |
 | Wake log followers on append | `4e5c5fe0` | **upstream** | Rotated-log reads fixed (#2220). Wake-on-append absent. | Live `network.log` follow. |
