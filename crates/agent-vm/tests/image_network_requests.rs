@@ -2017,22 +2017,22 @@ fn a_launch_gives_the_runtime_the_geometry_its_boot_notice_names() {
     // omitting `--max-vcpus`.
     type Row<'a> = (&'a [&'a str], u32, u32, Option<u32>, u32, &'a str);
     let rows: [Row; 3] = [
-        (&[], 1, 512, Some(2), 8192, "512..=8192 MiB, 1..=2 vCPU"),
+        (&[], 1, 2048, Some(2), 8192, "2048..=8192 MiB, 1..=2 vCPU"),
         (
             &["--memory", "4", "--cpus", "1"],
             1,
-            512,
+            2048,
             None,
             4096,
-            "512..=4096 MiB, 1 vCPU",
+            "2048..=4096 MiB, 1 vCPU",
         ),
         (
             &["--memory", "16", "--cpus", "4"],
             1,
-            512,
+            4096,
             Some(4),
             16384,
-            "512..=16384 MiB, 1..=4 vCPU",
+            "4096..=16384 MiB, 1..=4 vCPU",
         ),
     ];
     for (options, boot_cpus, boot_mib, max_cpus, max_mib, detail) in rows {

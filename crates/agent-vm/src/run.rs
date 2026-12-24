@@ -137,7 +137,7 @@ pub(crate) fn launch_banner(session: &ProjectSession) -> String {
     )
 }
 
-/// `==> Boot image: example/app:dev (from command line; 512..=8192 MiB, 1..=2 vCPU)`
+/// `==> Boot image: example/app:dev (from command line; 2048..=8192 MiB, 1..=2 vCPU)`
 ///
 /// The one line a launch says about what it is about to boot: the selection with
 /// its origin (or the fixed default-tier label) and the boot commitment and
@@ -342,7 +342,7 @@ Environment:
 pub struct Args {
     /// Maximum sandbox memory, in GiB.
     ///
-    /// The session boots at 512 MiB and the live memory commitment then follows
+    /// The session boots at `min(ceiling, max(2048 MiB, ceiling / 4))` and the live memory commitment then follows
     /// the guest's use, in 128 MiB steps, between that floor and this ceiling
     /// (ADR-0070), keeping a 2048 MiB reserve free above use, up to this ceiling. So a
     /// session that has used anything settles at 2176 MiB (≈ 2.1 GiB) or more rather than
@@ -1611,12 +1611,12 @@ mod tests {
         let label = crate::boot_image::ImageLabel::for_tests("example/app:dev");
         assert_eq!(
             boot_notice(&label, &ceiling(8, 2)),
-            "==> Boot image: example/app:dev (512..=8192 MiB, 1..=2 vCPU)"
+            "==> Boot image: example/app:dev (2048..=8192 MiB, 1..=2 vCPU)"
         );
         let default = crate::boot_image::ImageLabel::for_tests("the default boot image");
         assert_eq!(
             boot_notice(&default, &ceiling(4, 1)),
-            "==> Boot image: the default boot image (512..=4096 MiB, 1 vCPU)"
+            "==> Boot image: the default boot image (2048..=4096 MiB, 1 vCPU)"
         );
     }
 

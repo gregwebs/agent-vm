@@ -19,9 +19,13 @@ use vstd::prelude::*;
 
 verus! {
 
-/// The boot commitment's memory when the ceiling allows it. It is also the floor
-/// live resize can never go below, because virtio-mem only plugs above it.
-const BOOT_MEMORY_MIB: u32 = 512;
+/// The boot commitment's memory when the ceiling is at least this large and the
+/// quarter share is smaller. It is also the floor live resize can never go below,
+/// because virtio-mem only plugs above it.
+const BOOT_MEMORY_FLOOR_MIB: u32 = 2048;
+/// The boot commitment takes at least a quarter of the ceiling so Movable-zone pages
+/// stay within 3:1 of boot-zone memory.
+const BOOT_MEMORY_DIVISOR: u32 = 4;
 /// The boot commitment's online vCPUs, and the floor the CPU controller keeps.
 const BOOT_CPUS: u8 = 1;
 /// `u64` so the product of any `u32` GiB value cannot overflow before it is compared.
@@ -52,7 +56,7 @@ enum CeilingRefusal { ZeroMemory, MemoryOverflow, ZeroCpus }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sizing { max_cpus: u8, max_memory_mib: u32, boot_cpus: u8, boot_memory_mib: u32 }
 
-/// The memory interval a session may move within: `min(512, ceiling) ..= ceiling`.
+/// The memory interval a session may move within: `boot_memory_mib ..= max_memory_mib`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MemoryBounds { boot_memory_mib: u32, max_memory_mib: u32 }
 
@@ -94,13 +98,30 @@ fn boot_cpus(max_cpus: u8) -> (boot: u8)
     if max_cpus < BOOT_CPUS { max_cpus } else { BOOT_CPUS }
 }
 
+spec fn spec_boot_memory_mib(max_memory_mib: u32) -> int {
+    if max_memory_mib as int <= BOOT_MEMORY_FLOOR_MIB as int {
+        max_memory_mib as int
+    } else if max_memory_mib as int / BOOT_MEMORY_DIVISOR as int > BOOT_MEMORY_FLOOR_MIB as int {
+        max_memory_mib as int / BOOT_MEMORY_DIVISOR as int
+    } else {
+        BOOT_MEMORY_FLOOR_MIB as int
+    }
+}
+
 fn boot_memory_mib(max_memory_mib: u32) -> (boot: u32)
     ensures
-        boot == if max_memory_mib < BOOT_MEMORY_MIB { max_memory_mib } else { BOOT_MEMORY_MIB },
+        boot as int == spec_boot_memory_mib(max_memory_mib),
         max_memory_mib >= 1 ==> 1 <= boot <= max_memory_mib,
-        max_memory_mib >= BOOT_MEMORY_MIB ==> boot == BOOT_MEMORY_MIB,
+        max_memory_mib <= BOOT_MEMORY_FLOOR_MIB ==> boot == max_memory_mib,
+        max_memory_mib >= BOOT_MEMORY_FLOOR_MIB * BOOT_MEMORY_DIVISOR
+            ==> boot == max_memory_mib / BOOT_MEMORY_DIVISOR,
 {
-    if max_memory_mib < BOOT_MEMORY_MIB { max_memory_mib } else { BOOT_MEMORY_MIB }
+    if max_memory_mib <= BOOT_MEMORY_FLOOR_MIB {
+        max_memory_mib
+    } else {
+        let quarter = max_memory_mib / BOOT_MEMORY_DIVISOR;
+        if quarter > BOOT_MEMORY_FLOOR_MIB { quarter } else { BOOT_MEMORY_FLOOR_MIB }
+    }
 }
 
 /// The whole launch decision: refuse a zero or unrepresentable ceiling (memory
@@ -111,7 +132,8 @@ fn launch_sizing(memory_gib: u32, cpus: u8) -> (r: Result<Sizing, CeilingRefusal
             Ok(s) => memory_gib >= 1 && memory_fits(memory_gib) && cpus >= 1
                 && s.max_memory_mib as int == memory_gib as int * 1024
                 && s.max_cpus == cpus
-                && s.boot_cpus == BOOT_CPUS && s.boot_memory_mib == BOOT_MEMORY_MIB
+                && s.boot_cpus == BOOT_CPUS
+                && s.boot_memory_mib as int == spec_boot_memory_mib(s.max_memory_mib)
                 && 1 <= s.boot_cpus <= s.max_cpus
                 && 1 <= s.boot_memory_mib <= s.max_memory_mib,
             Err(CeilingRefusal::ZeroMemory) => memory_gib == 0,
@@ -1235,7 +1257,7 @@ impl ResourceCeiling {
             .metrics_sample_interval(METRICS_SAMPLE_INTERVAL)
     }
 
-    /// `512..=8192 MiB, 1..=2 vCPU`; an axis whose boot equals its ceiling shows one number.
+    /// `2048..=8192 MiB, 1..=2 vCPU`; an axis whose boot equals its ceiling shows one number.
     pub(crate) fn notice_detail(&self) -> String {
         let sizing = self.0;
         format!(
@@ -3184,9 +3206,9 @@ mod tests {
         }
     }
 
-    /// `512..=8192 MiB`: the shape every adjustable production launch has.
+    /// `2048..=8192 MiB`: the shape the default adjustable production launch has.
     fn adjustable() -> MemoryBounds {
-        bounds(512, 8192)
+        bounds(2048, 8192)
     }
 
     fn memory_state(current_target_mib: u32, low_ticks: u32) -> MemoryState {
@@ -3293,9 +3315,27 @@ mod tests {
     }
 
     #[test]
-    fn boot_memory_is_min_of_512_and_the_ceiling() {
-        for max in [0, 1, 511, 512, 513, 1024, 8192, u32::MAX] {
-            assert_eq!(boot_memory_mib(max), max.min(BOOT_MEMORY_MIB), "max {max}");
+    fn boot_memory_follows_floor_and_quarter_share() {
+        for max in [
+            0,
+            1,
+            511,
+            512,
+            1024,
+            2047,
+            2048,
+            2049,
+            3072,
+            4096,
+            8191,
+            8192,
+            8193,
+            12288,
+            16384,
+            u32::MAX,
+        ] {
+            let expected = max.min(BOOT_MEMORY_FLOOR_MIB.max(max / BOOT_MEMORY_DIVISOR));
+            assert_eq!(boot_memory_mib(max), expected, "max {max}");
         }
     }
 
@@ -3305,9 +3345,11 @@ mod tests {
         for gib in [1u32, 2, 8, 4_194_302, 4_194_303] {
             for cpus in [1u8, 2, 3, 4, u8::MAX] {
                 let s = sizing(gib, cpus);
+                let max_memory_mib = gib * 1024;
+                let boot_memory_mib = max_memory_mib.min(2048.max(max_memory_mib / 4));
                 assert_eq!(s.max_cpus, cpus, "{gib} GiB x {cpus} vCPU");
                 assert_eq!(s.max_memory_mib as u64, u64::from(gib) * 1024);
-                assert_eq!((s.boot_cpus, s.boot_memory_mib), (1, 512));
+                assert_eq!((s.boot_cpus, s.boot_memory_mib), (1, boot_memory_mib));
                 accepted += 1;
             }
         }
@@ -3318,9 +3360,11 @@ mod tests {
     fn accepted_inputs_size_exactly() {
         for_each_case((1u32..=4_194_303, 1u8..=u8::MAX), |(gib, cpus)| {
             let s = sizing(gib, cpus);
+            let max_memory_mib = gib * 1024;
+            let boot_memory_mib = max_memory_mib.min(2048.max(max_memory_mib / 4));
             prop_assert_eq!(s.max_cpus, cpus);
             prop_assert_eq!(s.max_memory_mib as u64, u64::from(gib) * 1024);
-            prop_assert_eq!((s.boot_cpus, s.boot_memory_mib), (1, 512));
+            prop_assert_eq!((s.boot_cpus, s.boot_memory_mib), (1, boot_memory_mib));
             Ok(())
         });
     }
@@ -3377,9 +3421,11 @@ mod tests {
                 .unwrap()
                 .notice_detail()
         };
-        assert_eq!(detail(8, 2), "512..=8192 MiB, 1..=2 vCPU");
-        assert_eq!(detail(4, 1), "512..=4096 MiB, 1 vCPU");
-        assert_eq!(detail(16, 4), "512..=16384 MiB, 1..=4 vCPU");
+        assert_eq!(detail(8, 2), "2048..=8192 MiB, 1..=2 vCPU");
+        assert_eq!(detail(4, 1), "2048..=4096 MiB, 1 vCPU");
+        assert_eq!(detail(16, 4), "4096..=16384 MiB, 1..=4 vCPU");
+        assert_eq!(detail(1, 1), "1024 MiB, 1 vCPU");
+        assert_eq!(detail(2, 1), "2048 MiB, 1 vCPU");
         assert_eq!(axis(3, 3), "3");
         assert_eq!(axis(1, 4), "1..=4");
     }
@@ -3387,6 +3433,8 @@ mod tests {
     #[tokio::test]
     async fn apply_to_boots_at_the_commitment_with_the_ceiling_reserved() {
         for (gib, cpus) in [(8, 2), (4, 1), (16, 4)] {
+            let max_memory_mib = gib * 1024;
+            let boot_memory_mib = max_memory_mib.min(2048.max(max_memory_mib / 4));
             let config = ResourceCeiling::from_launch_options(gib, cpus)
                 .unwrap()
                 .apply_to(
@@ -3401,7 +3449,7 @@ mod tests {
                 value["resources"],
                 serde_json::json!({
                     "cpus": 1,
-                    "memory_mib": 512,
+                    "memory_mib": boot_memory_mib,
                     "max_cpus": cpus,
                     "max_memory_mib": gib * 1024,
                 }),
@@ -3438,7 +3486,7 @@ mod tests {
         );
         // The first tick a real session sees asks for the reserve instead of waiting
         // for the guest to approach its boot floor.
-        let next = memory_tick(adjustable(), memory_state(512, 0), sample(512, 128));
+        let next = memory_tick(adjustable(), memory_state(2048, 0), sample(2048, 128));
         assert_eq!(next, memory_state(2176, 0));
     }
 
@@ -3482,7 +3530,7 @@ mod tests {
                 let used = whole * MIB + offset;
                 assert_eq!(
                     u64::from(memory_desired_mib(adjustable(), used)),
-                    desired_oracle(512, 8192, used),
+                    desired_oracle(2048, 8192, used),
                     "used {used} bytes"
                 );
             }
@@ -3540,10 +3588,10 @@ mod tests {
             memory_state(2048, 0)
         );
         // Recovering with no usable observation: baseline kept, run discarded.
-        for unusable in [None, Some(511), Some(8193)] {
+        for unusable in [None, Some(2047), Some(8193)] {
             assert_eq!(
-                memory_rebase(standard, memory_state(1024, 49), true, unusable),
-                memory_state(1024, 0),
+                memory_rebase(standard, memory_state(2304, 49), true, unusable),
+                memory_state(2304, 0),
                 "recovering with {unusable:?}"
             );
         }
@@ -3567,7 +3615,7 @@ mod tests {
         );
         assert_eq!(
             memory_rebase(standard, memory_state(0, 0), false, Some(4096)),
-            memory_state(512, 0)
+            memory_state(2048, 0)
         );
         assert_eq!(
             memory_rebase(bounds(1024, 512), memory_state(768, 7), true, Some(768)),
@@ -3579,7 +3627,11 @@ mod tests {
     fn memory_growth_scales_on_the_first_tick() {
         for prior_low in [0u32, 1, 49, 50] {
             assert_eq!(
-                memory_tick(adjustable(), memory_state(512, prior_low), sample(512, 400)),
+                memory_tick(
+                    adjustable(),
+                    memory_state(2048, prior_low),
+                    sample(2048, 400)
+                ),
                 memory_state(2560, 0),
                 "prior low run {prior_low}"
             );
@@ -3666,7 +3718,7 @@ mod tests {
                 memory_available_bytes: Some(available),
             };
             assert_eq!(
-                memory_tick(adjustable(), memory_state(1024, 49), odd),
+                memory_tick(bounds(512, 1024), memory_state(1024, 49), odd),
                 memory_state(1024, 0),
                 "availability {available}"
             );
@@ -3776,7 +3828,7 @@ mod tests {
 
     #[test]
     fn accepted_memory_target_decodes_mib_and_gib() {
-        for (enforced, expected) in [("768 MiB", 768u32), ("1 GiB", 1024), ("2 GiB", 2048)] {
+        for (enforced, expected) in [("2304 MiB", 2304u32), ("3 GiB", 3072), ("8 GiB", 8192)] {
             let plan = modification_plan(
                 true,
                 vec![memory_resize_status(
@@ -3802,12 +3854,12 @@ mod tests {
             let plan = modification_plan(
                 true,
                 vec![memory_resize_status(
-                    state, "512 MiB", "1024 MiB", "512 MiB",
+                    state, "2048 MiB", "4096 MiB", "2048 MiB",
                 )],
             );
             assert_eq!(
                 accepted_memory_target(&plan, adjustable()).expect("an accepted target"),
-                512,
+                2048,
                 "{state:?}"
             );
         }
@@ -3818,15 +3870,15 @@ mod tests {
                 cpu_resize_status(),
                 memory_resize_status(
                     microsandbox::sandbox::ResourceConvergenceState::Converging,
-                    "768 MiB",
-                    "512 MiB",
-                    "768 MiB",
+                    "2816 MiB",
+                    "2048 MiB",
+                    "2816 MiB",
                 ),
             ],
         );
         assert_eq!(
             accepted_memory_target(&plan, adjustable()).expect("an accepted target"),
-            768
+            2816
         );
     }
 
@@ -3901,13 +3953,13 @@ mod tests {
             ),
             (
                 "over the ceiling",
-                "outside 512..=8192 MiB",
+                "outside 2048..=8192 MiB",
                 modification_plan(true, vec![memory("8193 MiB")]),
             ),
             (
                 "under the floor",
-                "outside 512..=8192 MiB",
-                modification_plan(true, vec![memory("511 MiB")]),
+                "outside 2048..=8192 MiB",
+                modification_plan(true, vec![memory("2047 MiB")]),
             ),
             (
                 "guest refused",
@@ -4199,19 +4251,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_ceiling_at_or_below_the_reserve_holds_the_ceiling() {
-        // `--memory 1` and `--memory 2`, the production shapes whose ceiling cannot hold the
-        // reserve: the first usable tick asks for the ceiling, and no later demand, however
-        // low, ever leaves it.
-        //
-        // Which row separates the rules: the 1024 MiB one, at any reserve below 897 MiB —
-        // `clamp(round_up_128(reserve), 512, 1024)` reaches 1024 from 897 and returns 896 at
-        // 896, so at the old 256 MiB reserve the `desired_mib` assertion above fails before
-        // any driver step could be recorded. The 2048 MiB row separates them only while the
-        // reserve is 1920 MiB or less, because `round_up_128(reserve)` reaches 2048 from
-        // 1921. The 1000 equal-demand rows pin what no other test asserts at a production
-        // shape: that a later, lower demand never leaves the ceiling.
+        // `--memory 1` and `--memory 2`, production shapes at or below the 2048 MiB
+        // boot floor: boot equals ceiling, so there is no adjustable range. Every demand row
+        // proposes the ceiling, the driver asks for no resize, and no later demand, however
+        // low, ever leaves the ceiling.
         for ceiling_mib in [1024u32, 2048] {
-            let ceiling = bounds(512, ceiling_mib);
+            let ceiling = bounds(ceiling_mib, ceiling_mib);
             let top = u64::from(ceiling_mib);
             for used in [0, 1, MIB, 128 * MIB, top * MIB, u64::MAX] {
                 assert_eq!(
@@ -4220,12 +4265,12 @@ mod tests {
                     "{ceiling_mib} MiB ceiling, used {used} bytes"
                 );
             }
-            let log = policy_log([ScriptedAnswer::Accept(ceiling_mib)]);
-            let mut rows = vec![(512u64, 128u64)];
+            let log = policy_log(Vec::<ScriptedAnswer>::new());
+            let mut rows = vec![(top, 128u64)];
             rows.extend(lows(1000, top, 0));
             let final_state = drive_scripted(
                 ceiling,
-                confirmed(512, 0),
+                confirmed(ceiling_mib, 0),
                 samples_of(&rows),
                 std::rc::Rc::clone(&log),
             )
@@ -4236,8 +4281,8 @@ mod tests {
                     .iter()
                     .map(|request| request.target_mib)
                     .collect::<Vec<_>>(),
-                vec![ceiling_mib],
-                "{ceiling_mib} MiB: one ask on the first tick, none after"
+                Vec::<u32>::new(),
+                "{ceiling_mib} MiB: fixed-size boot asks for no resize"
             );
             assert_eq!(
                 final_state.policy,
@@ -4318,18 +4363,18 @@ mod tests {
         let log = policy_log([ScriptedAnswer::Fail, ScriptedAnswer::Accept(2560)]);
         let after_error = drive_scripted(
             adjustable(),
-            confirmed(512, 0),
-            samples_of(&[(512, 400)]),
+            confirmed(2048, 0),
+            samples_of(&[(2048, 400)]),
             std::rc::Rc::clone(&log),
         )
         .await;
         assert_eq!(after_error.authority, TargetAuthority::Recovering);
-        assert_eq!(after_error.policy, memory_state(512, 0));
-        assert_eq!(after_error.last_accepted_target_mib, 512);
+        assert_eq!(after_error.policy, memory_state(2048, 0));
+        assert_eq!(after_error.last_accepted_target_mib, 2048);
         let final_state = drive_scripted(
             adjustable(),
             after_error,
-            samples_of(&[(512, 400)]),
+            samples_of(&[(2048, 400)]),
             std::rc::Rc::clone(&log),
         )
         .await;
@@ -7361,12 +7406,12 @@ mod tests {
         // A persistent growth failure: the runtime refuses the ask every time, and nothing
         // about the guest changes. Without damping this is two SDK applies per 200 ms tick
         // for the whole session.
-        let vm = FakeVm::new(512, 512);
+        let vm = FakeVm::new(2048, 2048);
         vm.with_live_fault(LiveFault::PersistentNoEffect);
         let state = drive_fake(
             bounds,
-            confirmed(512, 0),
-            samples_of(&lows(100, 512, 400)),
+            confirmed(2048, 0),
+            samples_of(&lows(100, 2048, 400)),
             std::sync::Arc::clone(&vm),
         )
         .await;
@@ -7387,17 +7432,17 @@ mod tests {
         );
         assert!(vm.control_requests().is_empty());
         assert_eq!(state.authority, TargetAuthority::Recovering);
-        assert_eq!(state.policy, memory_state(512, 0));
-        assert_eq!(state.last_accepted_target_mib, 512);
+        assert_eq!(state.policy, memory_state(2048, 0));
+        assert_eq!(state.last_accepted_target_mib, 2048);
 
         // The damping must not delay recovery: one transient failure still resumes on the
         // next observation, with no change in what the guest reports.
-        let vm = FakeVm::new(512, 512);
+        let vm = FakeVm::new(2048, 2048);
         vm.with_live_fault(LiveFault::NoEffect);
         let state = drive_fake(
             bounds,
-            confirmed(512, 0),
-            samples_of(&lows(8, 512, 400)),
+            confirmed(2048, 0),
+            samples_of(&lows(8, 2048, 400)),
             std::sync::Arc::clone(&vm),
         )
         .await;
@@ -7412,12 +7457,12 @@ mod tests {
 
         // And a changed ask is never damped, even right after a failure: the recovery repair
         // of `partially_applied_shrink_recovers_growth_after_persistence_error` depends on it.
-        let vm = FakeVm::new(1024, 1024);
+        let vm = FakeVm::new(2048, 2048);
         vm.with_live_fault(LiveFault::NoEffect);
         let state = drive_fake(
             bounds,
-            confirmed(512, 0),
-            samples_of(&[(512, 400), (512, 400)]),
+            confirmed(2048, 0),
+            samples_of(&[(2048, 400), (2048, 400)]),
             std::sync::Arc::clone(&vm),
         )
         .await;
@@ -7441,8 +7486,8 @@ mod tests {
             async move { drive_scripted(bounds, from, samples_of(&rows), log).await }
         };
 
-        let state = tick(recovering(512, 0, 1024), vec![(512, 400)]).await;
-        let state = tick(state, vec![(512, 400)]).await;
+        let state = tick(recovering(2048, 0, 2048), vec![(2048, 400)]).await;
+        let state = tick(state, vec![(2048, 400)]).await;
         assert_eq!(
             log.borrow().requests.len(),
             2,
@@ -7455,7 +7500,7 @@ mod tests {
 
         // A different target is a different ask: it goes out on this tick, and its own count
         // starts at one rather than inheriting the failed ask's two.
-        let state = tick(state, vec![(768, 600)]).await;
+        let state = tick(state, vec![(2048, 600)]).await;
         {
             let log = log.borrow();
             assert_eq!(log.requests.len(), 3, "a changed ask is never delayed");
@@ -7464,7 +7509,7 @@ mod tests {
         assert_eq!(state.retry.attempts, 1, "the new ask starts its own count");
 
         // And its own first repeat is immediate, so the inherited count really is gone.
-        let state = tick(state, vec![(768, 600)]).await;
+        let state = tick(state, vec![(2048, 600)]).await;
         assert_eq!(log.borrow().requests.len(), 4);
         assert_eq!(state.policy, memory_state(2688, 0));
         assert_eq!(state.authority, TargetAuthority::Confirmed);
@@ -7764,7 +7809,7 @@ mod tests {
                 vm.sdk_actions(),
                 vec![
                     (ResourceApplyMode::Live, 2176),
-                    (ResourceApplyMode::NextStart, 512),
+                    (ResourceApplyMode::NextStart, 2048),
                     (ResourceApplyMode::Live, 2560),
                 ],
                 "{label}: the seed defeats saved-config equality"
@@ -7780,26 +7825,26 @@ mod tests {
     #[tokio::test]
     async fn unconfirmed_persisted_growth_does_not_spin_on_statusless_noops() {
         let bounds = adjustable();
-        let vm = FakeVm::new(512, 512);
+        let vm = FakeVm::new(2048, 2048);
         vm.with_live_fault(LiveFault::StatuslessReceipt);
         let state = drive_fake(
             bounds,
-            confirmed(512, 0),
-            samples_of(&[(512, 400)]),
+            confirmed(2048, 0),
+            samples_of(&[(2048, 400)]),
             std::sync::Arc::clone(&vm),
         )
         .await;
         assert_eq!(vm.policy_requests(), vec![2560]);
-        assert_eq!(vm.snapshot(), (512, 2560, 2560));
+        assert_eq!(vm.snapshot(), (2048, 2560, 2560));
         assert_eq!(state.authority, TargetAuthority::Recovering);
-        assert_eq!(state.last_accepted_target_mib, 512);
+        assert_eq!(state.last_accepted_target_mib, 2048);
 
-        // Still 512 as far as the guest reports, and still needing 2560: a plain repeat of
+        // Still 2048 as far as the guest reports, and still needing 2560: a plain repeat of
         // the live patch would be a statusless no-op, so the seed must come first.
         let state = drive_fake(
             bounds,
             state,
-            samples_of(&[(512, 400)]),
+            samples_of(&[(2048, 400)]),
             std::sync::Arc::clone(&vm),
         )
         .await;
@@ -7807,7 +7852,7 @@ mod tests {
             vm.sdk_actions(),
             vec![
                 (ResourceApplyMode::Live, 2560),
-                (ResourceApplyMode::NextStart, 640),
+                (ResourceApplyMode::NextStart, 2176),
                 (ResourceApplyMode::Live, 2560),
             ]
         );
@@ -7851,12 +7896,12 @@ mod tests {
 
         // Companion branch: the published limit converges before the first recovery
         // decision, so there is nothing to repair and nothing to send.
-        let vm = FakeVm::new(512, 512);
+        let vm = FakeVm::new(2048, 2048);
         vm.with_live_fault(LiveFault::StatuslessReceipt);
         let state = drive_fake(
             bounds,
-            confirmed(512, 0),
-            samples_of(&[(512, 400)]),
+            confirmed(2048, 0),
+            samples_of(&[(2048, 400)]),
             std::sync::Arc::clone(&vm),
         )
         .await;
@@ -7871,7 +7916,7 @@ mod tests {
         .await;
         assert_eq!(state.authority, TargetAuthority::Recovering);
         assert_eq!(state.policy, memory_state(2560, 0));
-        assert_eq!(state.last_accepted_target_mib, 512);
+        assert_eq!(state.last_accepted_target_mib, 2048);
         assert_eq!(vm.sdk_actions(), vec![(ResourceApplyMode::Live, 2560)]);
         // A genuine change repairs and confirms on the tick that observes it.
         let state = drive_fake(
@@ -7885,7 +7930,7 @@ mod tests {
             vm.sdk_actions(),
             vec![
                 (ResourceApplyMode::Live, 2560),
-                (ResourceApplyMode::NextStart, 512),
+                (ResourceApplyMode::NextStart, 2048),
                 (ResourceApplyMode::Live, 2176),
             ]
         );
@@ -7899,17 +7944,17 @@ mod tests {
         // The kernel's own literals, checked against an independent candidate sequence.
         let candidate_oracle = |baseline: u32, desired: u32| {
             (0..3u32)
-                .map(|step| 512 + 128 * step)
+                .map(|step| 2048 + 128 * step)
                 .find(|candidate| *candidate != baseline && *candidate != desired)
         };
-        for (baseline, desired) in [(512u32, 768u32), (896, 1024), (768, 512), (1024, 768)] {
+        for (baseline, desired) in [(2048u32, 2304u32), (2432, 2560), (2304, 2048), (2560, 2304)] {
             assert_eq!(
                 memory_recovery_seed(adjustable(), baseline, desired),
                 candidate_oracle(baseline, desired),
                 "{baseline} -> {desired}"
             );
         }
-        for (baseline, desired) in [(0u32, 0u32), (512, 640), (8192, u32::MAX)] {
+        for (baseline, desired) in [(0u32, 0u32), (2048, 2176), (8192, u32::MAX)] {
             assert_eq!(
                 memory_recovery_seed(adjustable(), baseline, desired),
                 candidate_oracle(baseline, desired),
@@ -7917,13 +7962,13 @@ mod tests {
             );
         }
         // No eligible seed in a synthetic one-step interval: an advisory refusal, no I/O.
-        assert_eq!(memory_recovery_seed(bounds(512, 640), 512, 640), None);
-        let vm = FakeVm::new(512, 1024);
+        assert_eq!(memory_recovery_seed(bounds(2048, 2176), 2048, 2176), None);
+        let vm = FakeVm::new(2048, 2304);
         let outcome = resize_memory_with(
-            bounds(512, 640),
+            bounds(2048, 2176),
             MemoryResizeRequest {
-                baseline_mib: 512,
-                target_mib: 640,
+                baseline_mib: 2048,
+                target_mib: 2176,
                 recovering: true,
             },
             |mode, mib| {
@@ -7935,7 +7980,7 @@ mod tests {
         assert!(matches!(outcome, Err(ResourceResizeError::Unconfirmed(_))));
         assert!(vm.sdk_actions().is_empty());
 
-        // O2688 -> D2816 seeds 512, and the configuration-only patch must not shrink the
+        // O2688 -> D2816 seeds 2048, and the configuration-only patch must not shrink the
         // running VM: observe the model between persisting and returning.
         let bounds = adjustable();
         let vm = FakeVm::new(2688, 2816);
@@ -7958,7 +8003,7 @@ mod tests {
             .expect("the seed was persisted");
         assert_eq!(
             vm.sdk_actions(),
-            vec![(ResourceApplyMode::NextStart, 512)],
+            vec![(ResourceApplyMode::NextStart, 2048)],
             "the seed is the only call so far"
         );
         assert!(
@@ -7967,7 +8012,7 @@ mod tests {
         );
         assert_eq!(
             vm.snapshot(),
-            (2688, 2688, 512),
+            (2688, 2688, 2048),
             "usable memory is unchanged by the seed"
         );
         release_tx.send(()).expect("the prepare plan is awaited");
@@ -7975,7 +8020,7 @@ mod tests {
         assert_eq!(
             vm.sdk_actions(),
             vec![
-                (ResourceApplyMode::NextStart, 512),
+                (ResourceApplyMode::NextStart, 2048),
                 (ResourceApplyMode::Live, 2816),
             ]
         );
@@ -7990,17 +8035,17 @@ mod tests {
             PrepareFault::NotApplied,
             PrepareFault::LiveStatusReported,
         ] {
-            let vm = FakeVm::new(512, 2816);
+            let vm = FakeVm::new(2048, 2816);
             vm.with_prepare_fault(fault);
             let state = drive_fake(
                 bounds,
-                recovering(512, 0, 2816),
-                samples_of(&[(512, 400)]),
+                recovering(2048, 0, 2816),
+                samples_of(&[(2048, 400)]),
                 std::sync::Arc::clone(&vm),
             )
             .await;
             assert_eq!(state.authority, TargetAuthority::Recovering, "{fault:?}");
-            assert_eq!(state.policy, memory_state(512, 0), "{fault:?}");
+            assert_eq!(state.policy, memory_state(2048, 0), "{fault:?}");
             assert_eq!(state.last_accepted_target_mib, 2816, "{fault:?}");
             assert!(
                 vm.control_requests().is_empty(),
@@ -8009,7 +8054,7 @@ mod tests {
             let state = drive_fake(
                 bounds,
                 state,
-                samples_of(&[(512, 400)]),
+                samples_of(&[(2048, 400)]),
                 std::sync::Arc::clone(&vm),
             )
             .await;
@@ -8017,18 +8062,18 @@ mod tests {
             assert_eq!(state.last_accepted_target_mib, 2560, "{fault:?}");
         }
         // A live failure after a successful prepare leaves Recovering, not a fake receipt.
-        let vm = FakeVm::new(512, 2816);
+        let vm = FakeVm::new(2048, 2816);
         vm.with_live_fault(LiveFault::NoEffect);
         let state = drive_fake(
             bounds,
-            recovering(512, 0, 2816),
-            samples_of(&[(512, 400)]),
+            recovering(2048, 0, 2816),
+            samples_of(&[(2048, 400)]),
             std::sync::Arc::clone(&vm),
         )
         .await;
         assert_eq!(state.authority, TargetAuthority::Recovering);
         assert_eq!(state.last_accepted_target_mib, 2816);
-        assert_eq!(vm.snapshot(), (512, 512, 640));
+        assert_eq!(vm.snapshot(), (2048, 2048, 2176));
     }
 
     #[tokio::test]
@@ -8079,7 +8124,7 @@ mod tests {
         assert_eq!(
             vm.sdk_actions(),
             vec![
-                (ResourceApplyMode::NextStart, 512),
+                (ResourceApplyMode::NextStart, 2048),
                 (ResourceApplyMode::Live, 2176),
             ]
         );
@@ -8159,7 +8204,7 @@ mod tests {
         assert_eq!(
             vm.sdk_actions(),
             vec![
-                (ResourceApplyMode::NextStart, 512),
+                (ResourceApplyMode::NextStart, 2048),
                 (ResourceApplyMode::Live, 2176),
             ]
         );
@@ -8194,7 +8239,7 @@ mod tests {
             assert_eq!(state.authority, TargetAuthority::Recovering, "{fault:?}");
             assert_eq!(state.policy, memory_state(2304, 0), "{fault:?}");
             assert_eq!(state.last_accepted_target_mib, 2816, "{fault:?}");
-            assert_eq!(vm.snapshot(), (2304, 2304, 512), "{fault:?}");
+            assert_eq!(vm.snapshot(), (2304, 2304, 2048), "{fault:?}");
             assert!(
                 vm.control_requests().is_empty(),
                 "{fault:?}: the failed prepare sends no runtime control"
@@ -8211,7 +8256,7 @@ mod tests {
             assert_eq!(state.authority, TargetAuthority::Recovering, "{fault:?}");
             assert_eq!(state.policy, memory_state(2304, 0), "{fault:?}");
             assert_eq!(state.last_accepted_target_mib, 2816, "{fault:?}");
-            assert_eq!(vm.snapshot(), (2304, 2304, 512), "{fault:?}");
+            assert_eq!(vm.snapshot(), (2304, 2304, 2048), "{fault:?}");
             assert_eq!(vm.sdk_actions().len(), 1, "{fault:?}");
 
             // Genuine demand for a changed target still confirms through the live apply.
@@ -8226,8 +8271,8 @@ mod tests {
             assert_eq!(
                 vm.sdk_actions(),
                 vec![
-                    (ResourceApplyMode::NextStart, 512),
-                    (ResourceApplyMode::NextStart, 512),
+                    (ResourceApplyMode::NextStart, 2048),
+                    (ResourceApplyMode::NextStart, 2048),
                     (ResourceApplyMode::Live, 2688),
                 ],
                 "{fault:?}"
@@ -8237,10 +8282,10 @@ mod tests {
             assert_eq!(state.authority, TargetAuthority::Confirmed, "{fault:?}");
             assert_eq!(state.last_accepted_target_mib, 2688, "{fault:?}");
         }
-        // Negative control: at saved 640 the plain live patch is applied and statusless.
-        let vm = FakeVm::new(512, 640);
+        // Negative control: at saved 2176 the plain live patch is applied and statusless.
+        let vm = FakeVm::new(2048, 2176);
         let plan = vm
-            .apply(ResourceApplyMode::Live, 640)
+            .apply(ResourceApplyMode::Live, 2176)
             .await
             .expect("an applied plan");
         assert!(plan.applied);
@@ -8251,7 +8296,7 @@ mod tests {
     #[tokio::test]
     async fn observed_limit_recovery_validates_integral_bounded_limits() {
         let bounds = adjustable();
-        for limit_mib in [512u32, 768, 8192] {
+        for limit_mib in [2048u32, 2304, 8192] {
             assert_eq!(
                 observed_memory_target(bounds, u64::from(limit_mib) * MIB)
                     .expect("an accepted observation"),
@@ -8259,9 +8304,9 @@ mod tests {
             );
         }
         for limit_bytes in [
-            512 * MIB + 1,
+            2048 * MIB + 1,
             0,
-            511 * MIB,
+            2047 * MIB,
             8193 * MIB,
             (u64::from(u32::MAX) + 1) * MIB,
         ] {
@@ -8275,8 +8320,8 @@ mod tests {
         let mut state = recovering(2816, 0, 2816);
         for unusable in [
             Ok(Some(MemorySample {
-                memory_limit_bytes: 1024 * MIB + 1,
-                memory_available_bytes: Some(896 * MIB),
+                memory_limit_bytes: 2048 * MIB + 1,
+                memory_available_bytes: Some(1920 * MIB),
             })),
             Ok(None),
             Err(anyhow::anyhow!("scripted metrics lookup failure")),
@@ -8292,13 +8337,13 @@ mod tests {
             bounds,
             state,
             vec![Ok(Some(MemorySample {
-                memory_limit_bytes: 512 * MIB,
+                memory_limit_bytes: 2048 * MIB,
                 memory_available_bytes: None,
             }))],
             std::sync::Arc::clone(&vm),
         )
         .await;
-        assert_eq!(state.policy, memory_state(512, 0));
+        assert_eq!(state.policy, memory_state(2048, 0));
         assert_eq!(state.authority, TargetAuthority::Recovering);
         assert_eq!(state.last_accepted_target_mib, 2816);
         assert!(vm.policy_requests().is_empty());
@@ -8306,7 +8351,7 @@ mod tests {
         state = drive_fake(
             bounds,
             state,
-            samples_of(&[(512, 400)]),
+            samples_of(&[(2048, 400)]),
             std::sync::Arc::clone(&vm),
         )
         .await;
@@ -8641,25 +8686,25 @@ mod tests {
         // One scenario that reconciles (the observed limit differs from the recovery
         // baseline) and one that fails (a live apply with no effect), so each named event is
         // required by name rather than by a disjunction any other event could satisfy.
-        let reconciling = FakeVm::new(512, 2048);
+        let reconciling = FakeVm::new(2304, 2816);
         let (capture, reconciled_state) = capture_run(
             bounds,
             "reconciling",
             tracing::Level::TRACE,
-            recovering(1024, 0, 2048),
-            samples_of(&[(512, 400)]),
+            recovering(2560, 0, 2816),
+            samples_of(&[(2304, 400)]),
             fake_resize!(reconciling, bounds),
         )
         .await;
         assert_eq!(reconciled_state.authority, TargetAuthority::Confirmed);
-        let failing = FakeVm::new(512, 512);
+        let failing = FakeVm::new(2048, 2048);
         failing.with_live_fault(LiveFault::NoEffect);
         let (failure_capture, failure_state) = capture_run(
             bounds,
             "failing",
             tracing::Level::TRACE,
-            confirmed(512, 0),
-            samples_of(&[(512, 400)]),
+            confirmed(2048, 0),
+            samples_of(&[(2048, 400)]),
             fake_resize!(failing, bounds),
         )
         .await;
@@ -8691,14 +8736,14 @@ mod tests {
             );
         }
         // A WARN filter sees none of it: normal output stays silent.
-        let vm = FakeVm::new(512, 512);
+        let vm = FakeVm::new(2048, 2048);
         vm.with_live_fault(LiveFault::NoEffect);
         let (warn_capture, _) = capture_run(
             bounds,
             "mixed",
             tracing::Level::WARN,
-            confirmed(512, 0),
-            samples_of(&[(512, 400)]),
+            confirmed(2048, 0),
+            samples_of(&[(2048, 400)]),
             fake_resize!(vm, bounds),
         )
         .await;
@@ -8809,7 +8854,7 @@ mod tests {
             bounds,
             "metrics_error",
             tracing::Level::TRACE,
-            confirmed(512, 0),
+            confirmed(2048, 0),
             vec![Err(anyhow::anyhow!("scripted metrics lookup failure"))],
             |_request| unreachable_resize(),
         )
@@ -8820,7 +8865,7 @@ mod tests {
             bounds,
             "metrics_missing",
             tracing::Level::TRACE,
-            confirmed(512, 0),
+            confirmed(2048, 0),
             vec![Ok(None)],
             |_request| unreachable_resize(),
         )
@@ -8830,10 +8875,10 @@ mod tests {
             bounds,
             "invalid_recovery_limit",
             tracing::Level::TRACE,
-            recovering(1024, 0, 2048),
+            recovering(2048, 0, 2304),
             vec![Ok(Some(MemorySample {
-                memory_limit_bytes: 1024 * MIB + 1,
-                memory_available_bytes: Some(896 * MIB),
+                memory_limit_bytes: 2048 * MIB + 1,
+                memory_available_bytes: Some(1920 * MIB),
             }))],
             |_request| unreachable_resize(),
         )
@@ -8841,14 +8886,14 @@ mod tests {
         events.extend(capture.events());
 
         // A live apply that fails before any effect.
-        let vm = FakeVm::new(512, 512);
+        let vm = FakeVm::new(2048, 2048);
         vm.with_live_fault(LiveFault::NoEffect);
         let (capture, state) = capture_run(
             bounds,
             "modify_error_live_apply",
             tracing::Level::TRACE,
-            confirmed(512, 0),
-            samples_of(&[(512, 400)]),
+            confirmed(2048, 0),
+            samples_of(&[(2048, 400)]),
             fake_resize!(vm, bounds),
         )
         .await;
@@ -8866,14 +8911,14 @@ mod tests {
                 PrepareFault::ErrorAfterPersist,
             ),
         ] {
-            let vm = FakeVm::new(512, 1024);
+            let vm = FakeVm::new(2048, 2560);
             vm.with_prepare_fault(fault);
             let (capture, state) = capture_run(
                 bounds,
                 case_id,
                 tracing::Level::TRACE,
-                recovering(512, 0, 1024),
-                samples_of(&[(512, 400)]),
+                recovering(2048, 0, 2560),
+                samples_of(&[(2048, 400)]),
                 fake_resize!(vm, bounds),
             )
             .await;
@@ -8889,14 +8934,14 @@ mod tests {
                 PrepareFault::LiveStatusReported,
             ),
         ] {
-            let vm = FakeVm::new(512, 1024);
+            let vm = FakeVm::new(2048, 2560);
             vm.with_prepare_fault(fault);
             let (capture, state) = capture_run(
                 bounds,
                 case_id,
                 tracing::Level::TRACE,
-                recovering(512, 0, 1024),
-                samples_of(&[(512, 400)]),
+                recovering(2048, 0, 2560),
+                samples_of(&[(2048, 400)]),
                 fake_resize!(vm, bounds),
             )
             .await;
@@ -8942,8 +8987,8 @@ mod tests {
                 bounds,
                 case_id,
                 tracing::Level::TRACE,
-                confirmed(512, 0),
-                samples_of(&[(512, 400)]),
+                confirmed(2048, 0),
+                samples_of(&[(2048, 400)]),
                 move |request| {
                     let plan = decoder_plan.clone();
                     async move {
@@ -8988,7 +9033,7 @@ mod tests {
                 "unconfirmed_duplicate_row",
                 "more than one memory resize status",
             ),
-            ("unconfirmed_out_of_range", "outside 512..=8192 MiB"),
+            ("unconfirmed_out_of_range", "outside 2048..=8192 MiB"),
         ];
         // The untouched capture passes. A suppressed category, a raised level or a lost
         // correlation fails the same validator: these are oracle controls, not production
@@ -9118,9 +9163,12 @@ mod tests {
             "memory-only spare"
         );
         assert!(sizing(1, 4, 512, 8192).monitor_needed(), "both spare");
-        // Every production launch with a memory ceiling above the boot commitment starts
-        // the task; `--memory 1` is not a no-resize axis.
-        for gib in [1u32, 2, 8] {
+        // 1 and 2 GiB boot at their ceiling; above the floor the monitor still starts.
+        for gib in [1u32, 2] {
+            let ceiling = ResourceCeiling::from_launch_options(gib, 1).expect("accepted");
+            assert!(!ceiling.monitor_needed(), "{gib} GiB");
+        }
+        for gib in [3u32, 4, 8] {
             let ceiling = ResourceCeiling::from_launch_options(gib, 1).expect("accepted");
             assert!(ceiling.monitor_needed(), "{gib} GiB");
         }
@@ -9137,8 +9185,8 @@ mod tests {
             let _receipt = DropReceipt::new(drop_tx);
             drive_memory(
                 adjustable(),
-                confirmed(512, 0),
-                futures::stream::iter(samples_of(&[(512, 400)])),
+                confirmed(2048, 0),
+                futures::stream::iter(samples_of(&[(2048, 400)])),
                 move |_request| {
                     counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let signal = entered.lock().expect("entered lock").take();
@@ -9174,7 +9222,7 @@ mod tests {
     #[tokio::test]
     async fn monitor_cancellation_after_prepare_preserves_saved_seed() {
         let bounds = adjustable();
-        let vm = FakeVm::new(512, 1024);
+        let vm = FakeVm::new(2048, 2560);
         let (persisted_tx, persisted_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         {
@@ -9188,8 +9236,8 @@ mod tests {
             let _receipt = DropReceipt::new(drop_tx);
             drive_fake(
                 bounds,
-                recovering(512, 0, 1024),
-                samples_of(&[(512, 400)]),
+                recovering(2048, 0, 2560),
+                samples_of(&[(2048, 400)]),
                 driven,
             )
             .await;
@@ -9200,9 +9248,9 @@ mod tests {
         await_or_fail(drop_rx, "the monitor's task is destroyed").await;
         // The deterministic window between persisting the seed and returning the prepare
         // plan: abort cannot roll the configuration write back, and no live seed was sent.
-        assert_eq!(vm.sdk_actions(), vec![(ResourceApplyMode::NextStart, 640)]);
+        assert_eq!(vm.sdk_actions(), vec![(ResourceApplyMode::NextStart, 2176)]);
         assert!(vm.control_requests().is_empty());
-        assert_eq!(vm.snapshot(), (512, 512, 640));
+        assert_eq!(vm.snapshot(), (2048, 2048, 2176));
         drop(release_tx);
     }
 

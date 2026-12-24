@@ -121,7 +121,7 @@ Configuration is host-managed under `$HOME/.config/agent-vm/`:
   - `protected_config_dir.rs` blocks writable live binds exposing `~/.config/agent-vm`, `projects/`, `MSB_HOME`, or `<hash>.sessions`, and rejects authority files with `nlink != 1`.
   - `protected_host_files.rs` blocks live binds exposing any protected host credential file (canonical list and severity: [Protected host paths](docs/operations/mounts.md#protected-host-paths); ADR-0020, ADR-0091) by canonical `(dev, ino)` and containment; `:fork` omits them from copies.
 - **Direct commands and signals:** Streamed direct commands use a detached `std::thread` stdin reader (`direct_input.rs`) with a 1-chunk channel so `Runtime::drop` never hangs on an open FIFO. Guest bootstrap isolates setup (IPv6 cleanup and image seed hooks) in `{ ... } </dev/null` so the command owns stdin exclusively. Direct PTY sessions manage raw mode over a duplicated tty descriptor with bounded output draining. `host_signals.rs` installs self-pipe `SIGINT`/`SIGTERM` handlers with a 5-second grace window; guest exit signal identity (`WTERMSIG`) flows from `agentd` through the SDK and outranks host signals.
-- **Dynamic resources:** Sessions boot at 512 MiB / 1 vCPU and scale within `--memory` / `--cpus` ceilings via a 200 ms monitor (`resources.rs`) keeping `max(2 GiB, 25% used)` memory free and scaling vCPUs on sustained load. Guest `vm.overcommit_memory=1` allows large virtual mappings without physical backing.
+- **Dynamic resources:** Sessions boot at `min(ceiling, max(2 GiB, ceiling / 4))` memory / 1 vCPU and scale within `--memory` / `--cpus` ceilings via a 200 ms monitor (`resources.rs`) keeping `max(2 GiB, 25% used)` memory free and scaling vCPUs on sustained load. Guest `vm.overcommit_memory=1` allows large virtual mappings without physical backing, and `vm.lowmem_reserve_ratio` keeps a reserve for the boot zone.
 - **Liveness:** Heartbeat checks answer only idle vs active (active exec sessions are never idle; stale heartbeats never kill a session). Boot timeout (180 s) belongs to the agent relay. Streaming exec races events against `Sandbox::wait()` to catch VMM death.
 
 ## Boot images and approval
@@ -239,6 +239,7 @@ Pure security-boundary predicates (path containment, mount validation, allowance
 | `agy` shares the Antigravity credential | [ADR-0089](docs/adr/0089-agy-shares-the-antigravity-credential.md) |
 | Selective GitHub repository approval with declined repositories | [ADR-0090](docs/adr/0090-selective-github-repo-approval.md) |
 | Remove the project runtime hook | [ADR-0092](docs/adr/0092-remove-project-runtime-hook.md) |
+| Raise boot memory floor and reserve boot zone | [ADR-0094](docs/adr/0094-raise-boot-memory-floor-and-reserve-boot-zone.md) |
 
 ## Deliberate non-goals
 

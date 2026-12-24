@@ -291,7 +291,7 @@
   },
   "resources": {
     "cpus": 1,
-    "memory_mib": 512,
+    "memory_mib": 2048,
     "max_cpus": 2,
     "max_memory_mib": 8192
   },

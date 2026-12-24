@@ -88,7 +88,7 @@ Place these before `<tool>`, `run`, or `--`.
 
 | Flag | Effect |
 |---|---|
-| `--memory <GIB>` | Maximum VM memory in GiB (default `8`; env `AGENT_VM_MEMORY_GIB`). Boots at 512 MiB and scales up to this ceiling. See [Resources](docs/operations/resources.md) |
+| `--memory <GIB>` | Maximum VM memory in GiB (default `8`; env `AGENT_VM_MEMORY_GIB`). Boots at `min(ceiling, max(2 GiB, ceiling / 4))` and scales up to this ceiling. See [Resources](docs/operations/resources.md) |
 | `--cpus <N>` | Maximum vCPUs (default `2`; env `AGENT_VM_CPUS`). Boots with 1 vCPU and scales on sustained load |
 | `--root-disk <GIB>` | Ephemeral writable root-disk size in GiB (default `16`; env `AGENT_VM_ROOT_DISK_GIB`). Discarded on exit; put caches in `$HOME`, the project, or a `--mount` |
 
@@ -529,7 +529,7 @@ Boolean switches parse ASCII case-insensitive values listed in their row. Variab
 - **Config directory or state root exposure error:** Run from a project directory instead of `$HOME`, use `:ro`, or move `AGENT_VM_STATE_DIR` outside the project. See [Moving the state root](docs/operations/troubleshooting.md#moving-the-state-root).
 - **Config file rejected (symlink, permissions, or hard links):** Inspect the file, replace symlinks with a regular file, run `chmod go-w`, and remove extra hard links (`find "$HOME" -xdev -samefile <file>`).
 - **`RegisterNetDevice(IrqsExhausted)`:** Remove an extra `--mount`, or pass `--cpus 1` to free a device slot.
-- **`handshake read id_offset: timed out`:** Free host memory; launches always boot with 512 MiB regardless of `--memory`.
+- **`handshake read id_offset: timed out`:** Free host memory; launches boot at their `--memory` ceiling when it is 2 GiB or less, and at a backing commitment of at least 2 GiB or a quarter of the ceiling above that.
 - **GitHub `403`:** The repo is not in the launch allow-list. Run `agent-vm config repos approve --expect OWNER/REPO`, pass `--repo OWNER/REPO` for one launch, or pass `--no-git`.
 - **Undecided repository refusal:** Approve it with `agent-vm config repos approve --expect OWNER/REPO`, decline it with `agent-vm config repos decline --expect OWNER/REPO`, or pass `--no-git` (optionally with `--repo OWNER/REPO`).
 - **Forward-migrated `msb.db`:** Run `agent-vm doctor --reset-msb-db`.

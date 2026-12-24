@@ -97,8 +97,8 @@ async fn a_nondefault_ceiling_reaches_the_builder_and_cli_beats_env() {
     let plan = expect_plan(result, "a nondefault ceiling");
     assert_eq!(
         resources_of(&plan),
-        expected_resources(1, 512, 4, 16 * 1024),
-        "the boot commitment stays 1 vCPU / 512 MiB and the flags set the ceiling"
+        expected_resources(1, 4096, 4, 16 * 1024),
+        "the boot commitment stays 1 vCPU / 4096 MiB and the flags set the ceiling"
     );
     assert_eq!(
         sandbox_config(&plan)["runtime"]["metrics_sample_interval_ms"],
@@ -108,7 +108,7 @@ async fn a_nondefault_ceiling_reaches_the_builder_and_cli_beats_env() {
     // the notice's source clause differs from the old `--image` launch; the
     // resource-owned parenthetical is pinned whole.
     assert!(
-        notice_text(&plan).contains("(512..=16384 MiB, 1..=4 vCPU)"),
+        notice_text(&plan).contains("(4096..=16384 MiB, 1..=4 vCPU)"),
         "the boot notice names the configured range: {}",
         notice_text(&plan)
     );
@@ -134,11 +134,11 @@ async fn a_single_vcpu_ceiling_boots_one_vcpu_and_collapses_its_axis() {
     let plan = expect_plan(result, "a single-vCPU ceiling");
     assert_eq!(
         resources_of(&plan),
-        expected_resources(1, 512, 1, 4 * 1024),
+        expected_resources(1, 2048, 1, 4 * 1024),
         "the ceiling collapses onto the single boot vCPU"
     );
     assert!(
-        notice_text(&plan).contains("(512..=4096 MiB, 1 vCPU)"),
+        notice_text(&plan).contains("(2048..=4096 MiB, 1 vCPU)"),
         "a collapsed axis prints one number: {}",
         notice_text(&plan)
     );

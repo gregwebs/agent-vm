@@ -404,7 +404,7 @@ The maximum memory (`--memory`) and vCPUs (`--cpus`) a session may scale to.
 
 ### Boot commitment
 
-The initial online memory (512 MiB) and vCPUs (1) a fresh session starts with, also serving as its floor.
+The initial online memory (`min(ceiling, max(2 GiB, ceiling / 4))`) and vCPUs (1) a fresh session starts with, also serving as its floor.
 
 ### Resource commitment
 
