@@ -152,11 +152,11 @@ Real secrets never enter the VM, its environment, or durable sandbox config.
 - **Shared allowance stack:** `egress_policy` -> `egress_hostname` -> `dns_name`, with both sharing `egress_grammar`.
 - **Default-deny:** Launch egress starts empty and composes CLI flags, verified `[network]`, declared tool `network_requests`, `set:` closures, and adopted project allowances (`allowances.json`).
 - **Refusal feed:** The launcher tails microsandbox's `network.log` into `<state-root>/<hash>.sessions/refusals.json` (self-healing display store), coalesces by `(session, kind, destination[, credential])` with a stable 8-hex ID, applies declared, session, and project (`ignores.json`) ignores with ingest-ordered cutoffs and a first-write visibility fence across hints, prompts, and notifications, and exposes live queries/mutations over `<hash>.sessions/<sid>.sock`.
-- **Live policy swaps:** `LiveAllowances` computes `session U project` through `EgressAuthority`, verifies intercepted ports do not widen, and calls `Sandbox::update_network_policy` (monotonic revision). Interactive direct launches prompt in-terminal via the same live path; macOS bundles post notifications via `lib/AgentVMNotifier.app`.
+- **Live policy swaps:** `LiveAllowances` computes `session U project` through `EgressAuthority`, verifies intercepted ports do not widen, and calls `Sandbox::update_network_policy_with_passthrough` (monotonic revision) so placeholder passthrough hosts track the projected egress allowlist. Interactive direct launches prompt in-terminal via the same live path; macOS bundles post notifications via `lib/AgentVMNotifier.app`.
 
 ## Runtime vendoring and state
 
-- **Submodule pin:** `vendor/microsandbox` is a git submodule pinned to `gregwebs/microsandbox` (upstream v0.7.4 + fork credential/interception/network features) building against crates.io `msb_krun*`.
+- **Submodule pin:** `vendor/microsandbox` is a git submodule pinned to `gregwebs/microsandbox` (upstream v0.8.7 + fork credential/interception/network features) building against crates.io `msb_krun*` 0.1.48. Startup forces upstream's owner-private file host secret store (`MSB_SECRET_STORE=file`) so launches never prompt for macOS Keychain access.
 - **Private `MSB_HOME`:** Every invocation verifies the bundled `msb` version and points `MSB_PATH`/`MSB_HOME` at agent-vm's private directory (`~/.local/state/agent-vm/msb-home` on Linux; `~/.agent-vm-msb` on macOS to stay under the 104-byte `sun_path` limit).
 - **Forward-migration preflight:** `msb_preflight` detects forward-migrated `msb.db` files before boot or `agent-vm msb` passthrough and directs operators to `agent-vm doctor --reset-msb-db`, which moves `db/` aside reversibly.
 - **Single-binary form:** Optional `--single-binary` builds embed `msb` and `libkrunfw` and unpack them into `<cache_root>/runtime/<id>/` on first use.
@@ -187,7 +187,7 @@ Pure security-boundary predicates (path containment, mount validation, allowance
 | Host-side secret inventory for `agent-vm secret` | [ADR-0024](docs/adr/0024-host-secret-inventory.md) |
 | User-authorized YAML credential shielding | [ADR-0025](docs/adr/0025-yaml-credential-shielding.md) |
 | Accept Basic auth in header substitution scope | [ADR-0026](docs/adr/0026-accept-basic-auth-in-header-substitution-scope.md) |
-| Vendored microsandbox v0.7.4 fork baseline | [ADR-0027](docs/adr/0027-adopt-v0.7.4-fork-baseline.md) |
+| Vendored microsandbox v0.8.7 fork baseline | [Fork inventory](docs/operations/microsandbox-fork.md) (supersedes [ADR-0027](docs/adr/0027-adopt-v0.7.4-fork-baseline.md)) |
 | Consume finished user-owned boot images | [ADR-0035](docs/adr/0035-consume-user-owned-boot-images.md) |
 | Default-deny launch egress | [ADR-0036](docs/adr/0036-default-deny-launch-egress.md) |
 | Exact TLS hostname egress allowances | [ADR-0037](docs/adr/0037-hostname-egress-allowances.md) |

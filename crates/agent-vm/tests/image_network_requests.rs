@@ -1313,6 +1313,20 @@ fn tree(root: &Path) -> Vec<(PathBuf, String)> {
                 // A live session's control socket (ADR-0064): the kernel does not
                 // allow reading one.
                 out.push((path, format!("<socket> {stamp}")));
+            } else if metadata.len() > 8 * 1024 * 1024 {
+                // Sandbox runtime disks are sparse multi-gigabyte files; their
+                // metadata and allocated blocks detect writes without reading
+                // the whole sparse extent into memory.
+                out.push((
+                    path,
+                    format!(
+                        "<large file len={} blocks={} ctime={}.{} {stamp}>",
+                        metadata.len(),
+                        metadata.blocks(),
+                        metadata.ctime(),
+                        metadata.ctime_nsec()
+                    ),
+                ));
             } else {
                 out.push((
                     path.clone(),

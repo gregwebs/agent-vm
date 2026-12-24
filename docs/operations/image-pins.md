@@ -42,3 +42,35 @@ If you need to return to a v1 release, close every `agent-vm` session, back up a
 
 Find one project's records with `printf %s "$(pwd -P)" | shasum -a 256` run in
 that project.
+
+## Images cached before microsandbox v0.8
+
+The SDK records how each cached image arrived and boots only anonymously pulled
+or locally built and imported ones without going back to the registry. Older
+entries record nothing, so the first launch after upgrading needs:
+
+| Image | What happens |
+|---|---|
+| Registry image | Fetched again by its approved digest. Needs registry access once. |
+| `--dockerfile` or project Dockerfile | Exported from Docker and published again. |
+| `image build --tag`, `image import` | The launch fails. Run the same command again. |
+
+`agent-vm` never marks an old entry as local on its own: nothing proves it was
+not pulled with credentials. Images pulled with credentials need their registry
+at every launch.
+
+## Cache entries overwritten by an archive
+
+An imported archive can name itself `repo@digest` and overwrite that cache
+entry. The next launch restores the approved content, and the record of how it
+arrived, from two directories of the image cache:
+
+```text
+agent-vm-content-metadata/     content receipts
+agent-vm-content-provenance/   how each receipt's content arrived
+```
+
+So anonymous and local images still boot offline, and images pulled with
+credentials still need their registry. With no record, as after an earlier
+release, the image is handled as in the table above. Earlier releases ignore the
+second directory, so a downgrade reads the receipts as before.

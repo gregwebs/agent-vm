@@ -201,6 +201,17 @@ system-configuration = "0.7"
 keyring = { version = "3.6.3", features = ["crypto-rust", "linux-native-sync-persistent"] }
 
 [dev-dependencies]
+# Names the saved-config compatibility check so an integration test can prove
+# a v0.7.13 database refuses fork-only secret fields on downgrade. Already in
+# the graph through the vendored SDK, so this only names the crate.
+microsandbox-db = { path = "../../vendor/microsandbox/crates/db" }
+# Matches the sea-orm major used by the vendored migration and compatibility
+# crates; the shipped binary keeps its 1.1 dependency for raw preflight SQL.
+# Already in the graph through the vendored workspace.
+sea-orm-v2 = { package = "sea-orm", version = "2.0", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls"] }
+# Needed to pass a target release to the saved-config compatibility check
+# above. Already in the graph through the vendored workspace.
+semver = "1"
 # `test-util` adds `tokio::time::pause`, so the bounded exec-teardown deadlines
 # (10 s stop, 5 s kill/reap/remove) are reached deterministically instead of by
 # sleeping. Cargo adds features from a duplicate declaration for test targets

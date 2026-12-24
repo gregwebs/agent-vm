@@ -244,6 +244,8 @@ pub(super) struct FakeState {
     pub(super) requests: Mutex<Vec<Request>>,
     /// The config `start` reads the exec PATH from.
     pub(super) config: microsandbox::sandbox::SandboxConfig,
+    /// When set, the created-config inspection fails.
+    pub(super) config_fails: AtomicBool,
     /// The answer to the non-ASCII project-path probe.
     pub(super) path_exists: AtomicBool,
     /// The one attach answer: a code, or the SDK error to fail with.
@@ -323,6 +325,7 @@ impl FakeState {
             guest: Lane::default(),
             requests: Mutex::new(Vec::new()),
             config,
+            config_fails: AtomicBool::new(false),
             path_exists: AtomicBool::new(true),
             attach: Mutex::new(None),
             exec: Mutex::new(None),
@@ -545,6 +548,23 @@ impl Created for FakeCreated {
         note(&self.state.launch, "follow");
     }
 
+    async fn config_env(&self) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        let state = Arc::clone(&self.state);
+        note(&state.launch, "config");
+        if state.config_fails.load(Ordering::SeqCst) {
+            anyhow::bail!("injected created-config inspection failure");
+        }
+        Ok(Some(
+            state
+                .config
+                .spec
+                .env
+                .iter()
+                .map(|entry| (entry.key.clone(), entry.value.clone()))
+                .collect(),
+        ))
+    }
+
     fn monitor(&self, ceiling: &ResourceCeiling) -> crate::resources::ResourceMonitor {
         assert!(
             std::ptr::eq(ceiling, Arc::as_ptr(&self.state.ceiling)),
@@ -557,11 +577,6 @@ impl Created for FakeCreated {
             .expect("the monitor slot")
             .take()
             .expect("one monitor")
-    }
-
-    fn config(&self) -> &microsandbox::sandbox::SandboxConfig {
-        note(&self.state.launch, "config");
-        &self.state.config
     }
 
     fn execution(&self) -> FakeOps {

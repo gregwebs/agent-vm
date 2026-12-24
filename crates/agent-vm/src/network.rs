@@ -450,6 +450,12 @@ impl Plan {
         self.egress.covers_tls(request.name(), request.port())
     }
 
+    /// Host patterns whose placeholder-bearing requests may pass without secret
+    /// substitution, projected from this launch's egress allowlist.
+    pub(crate) fn placeholder_passthrough_hosts(&self) -> Vec<String> {
+        self.egress.placeholder_passthrough_hosts()
+    }
+
     pub(crate) fn apply_to(&self, builder: SandboxBuilder) -> SandboxBuilder {
         let policy = self.egress.policy();
         let publish_ports = self.publish_ports.clone();
@@ -892,6 +898,12 @@ impl LivePolicyPlan {
     /// authority, and after boot adoption `configured ∪ adopted`.
     pub(crate) fn policy(&self) -> microsandbox::NetworkPolicy {
         self.egress.policy()
+    }
+
+    /// Placeholder passthrough hosts projected from this derived plan's egress
+    /// authority; recomputed for every live policy update.
+    pub(crate) fn placeholder_passthrough_hosts(&self) -> Vec<String> {
+        self.egress.placeholder_passthrough_hosts()
     }
 
     /// Whether the launch's own configured authority names this allowance. A live

@@ -24,58 +24,58 @@ fn root_pins() -> Pins {
     pins(&[
         (
             "msb_krun",
-            "0.1.42",
-            "9cc8c72e61d6342ed8f381f049e5659c3c3c7a2d589eb2407f4abecc5aa633f2",
+            "0.1.48",
+            "2f326a4fda41a975e1f1ff52ffb250d3d98e15f6ff6e32c797c349d4684a0cbd",
         ),
         (
             "msb_krun_arch",
-            "0.1.42",
-            "ac38ac5290daf53011289f0b3420ce69e577db101b39fa4ac8c73869635dc9e1",
+            "0.1.48",
+            "cedc42791ff59b392297569838f20ec02077f30c473659238634beb81e85865d",
         ),
         (
             "msb_krun_arch_gen",
-            "0.1.45",
-            "bc601bbe7784c2858abd909a4ef7afa79f9f4d5d941e2e21fedb5ca0d4ad46b2",
+            "0.1.48",
+            "f0694c8c52e85804bfdba188ce3d98659cf901740233e257b1f54b0d810a5c91",
         ),
         (
             "msb_krun_cpuid",
-            "0.1.45",
-            "2692ad93a9f3da926d50d5f21e83984fa4fe2345727394da41a4b484e8c7935e",
+            "0.1.48",
+            "9012f3e41d6d50d3bbb49124eb88a358e056d808449a66da6d95d8598e3bba9e",
         ),
         (
             "msb_krun_devices",
-            "0.1.42",
-            "a030aa4be892ea9b2215c2828d2ce02d77d4b02133f0af6dc842bae5a802ed87",
+            "0.1.48",
+            "f3ac4e83516467b5006bf31100a01af2b23695aaf10b9d4d0e5b08acc545412a",
         ),
         (
             "msb_krun_hvf",
-            "0.1.42",
-            "b7eafee262ce993bafc612abb3dd6582c102f0f462f15fb22159bf04184dc908",
+            "0.1.48",
+            "f128a9d3876b7b51fcaed531e39cdd9f7dbadf32aa9140568d17725828a40d14",
         ),
         (
             "msb_krun_kernel",
-            "0.1.42",
-            "51ad8e40e3fe51a18effce0245e099c318e8302e851e7917eef296d46bbe143d",
+            "0.1.48",
+            "23fb8151cb0eec40fa8cdf28fc1f6e9a7b1226229b9c2a751920268ed9bfb24a",
         ),
         (
             "msb_krun_polly",
-            "0.1.42",
-            "fad6d7aae45e030546e31349f1c8fe2d257223b95360f84ca80b6bc0ef232f22",
+            "0.1.48",
+            "7c152c069bf8de0ccbf9a27f690a770e7e102f61359f74ce2aed556ddbc47bad",
         ),
         (
             "msb_krun_smbios",
-            "0.1.45",
-            "9a86f61e2babd56b34a1a09fbcd5991b8299f93066b6af897f62b520085f3312",
+            "0.1.48",
+            "e0289b579f929bcaee63cfb7d128b7829c0071acfcf02f778fed454b4c9fd775",
         ),
         (
             "msb_krun_utils",
-            "0.1.42",
-            "4b4ecd659171dc62624ff73007f5abdf4fffaf48131ef00fed1ea3d164fb2e6f",
+            "0.1.48",
+            "d3dce7dbf82c7d72c3365f820c875bff897d814cc90e790b6e1eb996a4917732",
         ),
         (
             "msb_krun_vmm",
-            "0.1.42",
-            "284e283d6f1b5e5496afe615c6a4912e41b8b0210d40b1e7d4e0647a59ed6175",
+            "0.1.48",
+            "d3cb64130a6204165365d19a12cc355026fc4520d49fbc44e77bdb50365f6531",
         ),
     ])
 }
@@ -84,58 +84,58 @@ fn nested_pins() -> Pins {
     pins(&[
         (
             "msb_krun",
-            "0.1.42",
-            "9cc8c72e61d6342ed8f381f049e5659c3c3c7a2d589eb2407f4abecc5aa633f2",
+            "0.1.48",
+            "2f326a4fda41a975e1f1ff52ffb250d3d98e15f6ff6e32c797c349d4684a0cbd",
         ),
         (
             "msb_krun_arch",
-            "0.1.42",
-            "ac38ac5290daf53011289f0b3420ce69e577db101b39fa4ac8c73869635dc9e1",
+            "0.1.48",
+            "cedc42791ff59b392297569838f20ec02077f30c473659238634beb81e85865d",
         ),
         (
             "msb_krun_arch_gen",
-            "0.1.42",
-            "372c943ecdd64cc741630ff76a4763aad41732f62dba368be0f530b83373ec85",
+            "0.1.48",
+            "f0694c8c52e85804bfdba188ce3d98659cf901740233e257b1f54b0d810a5c91",
         ),
         (
             "msb_krun_cpuid",
-            "0.1.42",
-            "ef38e1dc441567a43111aceade3837b7111d29c1f8c1ca6dd5f4ff82e92b6824",
+            "0.1.48",
+            "9012f3e41d6d50d3bbb49124eb88a358e056d808449a66da6d95d8598e3bba9e",
         ),
         (
             "msb_krun_devices",
-            "0.1.42",
-            "a030aa4be892ea9b2215c2828d2ce02d77d4b02133f0af6dc842bae5a802ed87",
+            "0.1.48",
+            "f3ac4e83516467b5006bf31100a01af2b23695aaf10b9d4d0e5b08acc545412a",
         ),
         (
             "msb_krun_hvf",
-            "0.1.42",
-            "b7eafee262ce993bafc612abb3dd6582c102f0f462f15fb22159bf04184dc908",
+            "0.1.48",
+            "f128a9d3876b7b51fcaed531e39cdd9f7dbadf32aa9140568d17725828a40d14",
         ),
         (
             "msb_krun_kernel",
-            "0.1.42",
-            "51ad8e40e3fe51a18effce0245e099c318e8302e851e7917eef296d46bbe143d",
+            "0.1.48",
+            "23fb8151cb0eec40fa8cdf28fc1f6e9a7b1226229b9c2a751920268ed9bfb24a",
         ),
         (
             "msb_krun_polly",
-            "0.1.42",
-            "fad6d7aae45e030546e31349f1c8fe2d257223b95360f84ca80b6bc0ef232f22",
+            "0.1.48",
+            "7c152c069bf8de0ccbf9a27f690a770e7e102f61359f74ce2aed556ddbc47bad",
         ),
         (
             "msb_krun_smbios",
-            "0.1.42",
-            "fdd434257469b722d2920d179a5a927b09e795c95035eca01674c5033bf83caa",
+            "0.1.48",
+            "e0289b579f929bcaee63cfb7d128b7829c0071acfcf02f778fed454b4c9fd775",
         ),
         (
             "msb_krun_utils",
-            "0.1.42",
-            "4b4ecd659171dc62624ff73007f5abdf4fffaf48131ef00fed1ea3d164fb2e6f",
+            "0.1.48",
+            "d3dce7dbf82c7d72c3365f820c875bff897d814cc90e790b6e1eb996a4917732",
         ),
         (
             "msb_krun_vmm",
-            "0.1.42",
-            "284e283d6f1b5e5496afe615c6a4912e41b8b0210d40b1e7d4e0647a59ed6175",
+            "0.1.48",
+            "d3cb64130a6204165365d19a12cc355026fc4520d49fbc44e77bdb50365f6531",
         ),
     ])
 }
@@ -589,12 +589,12 @@ fn self_test(root: &Path) -> Result<(), String> {
     let root_version = mutate_package(
         &root_lock,
         "msb_krun",
-        "version = \"0.1.42\"",
-        "version = \"0.1.40\"",
+        "version = \"0.1.48\"",
+        "version = \"0.1.46\"",
     );
     expect_lock_failure(
         "root version",
-        "msb_krun is 0.1.40",
+        "msb_krun is 0.1.46",
         &case,
         &root_version,
         true,
@@ -622,15 +622,15 @@ fn self_test(root: &Path) -> Result<(), String> {
     );
     expect_lock_failure(
         "root checksum",
-        "msb_krun 0.1.42 has checksum",
+        "msb_krun 0.1.48 has checksum",
         &case,
         &root_checksum,
         true,
     )?;
 
     for (side, lock, package, version) in [
-        (true, &root_lock, "msb_krun_arch_gen", "0.1.45"),
-        (false, &nested_lock, "msb_krun_smbios", "0.1.42"),
+        (true, &root_lock, "msb_krun_arch_gen", "0.1.48"),
+        (false, &nested_lock, "msb_krun_smbios", "0.1.48"),
     ] {
         let mutated = mutate_package(lock, package, "checksum = \"", "checksum = \"different-");
         expect_lock_failure(
@@ -645,13 +645,13 @@ fn self_test(root: &Path) -> Result<(), String> {
     expect_text_failure(
         "patch override",
         "overrides cohort crate",
-        &(root_manifest + "\n[patch.crates-io]\nmsb_krun = \"0.1.42\"\n"),
+        &(root_manifest + "\n[patch.crates-io]\nmsb_krun = \"0.1.48\"\n"),
         TextInput::RootManifest,
     )?;
 
     for (side, lock, package, from, target) in [
-        (true, &root_lock, "msb_krun_arch_gen", "0.1.45", "0.1.42"),
-        (false, &nested_lock, "msb_krun_smbios", "0.1.42", "0.1.45"),
+        (true, &root_lock, "msb_krun_arch_gen", "0.1.48", "0.1.42"),
+        (false, &nested_lock, "msb_krun_smbios", "0.1.48", "0.1.45"),
     ] {
         for target in [target, "0.1.44"] {
             let mutated = mutate_package(
@@ -691,7 +691,7 @@ fn self_test(root: &Path) -> Result<(), String> {
     );
     expect_lock_failure(
         "nested checksum",
-        "msb_krun_utils 0.1.42 has checksum",
+        "msb_krun_utils 0.1.48 has checksum",
         &case,
         &nested_checksum,
         false,

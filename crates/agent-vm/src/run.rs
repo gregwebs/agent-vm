@@ -934,6 +934,7 @@ pub(crate) async fn hand_off_created<W, R, O, E, G, S>(
     failed: impl FnOnce(anyhow::Error) -> anyhow::Error,
     live: &LiveSession,
     ceiling: &ResourceCeiling,
+    config: &microsandbox::sandbox::SandboxConfig,
     logs: impl FnOnce() -> String,
     launch: SessionLaunch<'_>,
     notices: &mut LaunchNotices<W>,
@@ -956,8 +957,10 @@ where
     )
     .await
     .context("creating sandbox")?;
-    crate::session_runner::run_created(result, failed, live, ceiling, logs, launch, notices, host)
-        .await
+    crate::session_runner::run_created(
+        result, failed, live, ceiling, config, logs, launch, notices, host,
+    )
+    .await
 }
 
 async fn boot(
@@ -996,6 +999,7 @@ async fn boot(
     // `(PullProgressHandle, JoinHandle)` shape.
     crate::image_acquire::gate_before_sdk_consume().context("preparing sandbox creation")?;
     let resolver = credentials.take_sdk_resolver();
+    let exec_config = config.clone();
     #[cfg(test)]
     let (progress, task) = match take_create_failure_for_tests() {
         Some(message) => {
@@ -1022,10 +1026,15 @@ async fn boot(
     // See pull.rs: await render before propagating errors so finish()
     // clears the bars, and use the logging helper so render-task panics
     // are visible instead of silently swallowed.
+    let create_hint = image_barrier.create_failure_hint();
     let result = task
         .await
         .context("create-with-pull-progress join")
-        .and_then(|inner| inner.context("creating sandbox"));
+        .and_then(|inner| inner.context("creating sandbox"))
+        .map_err(|error| match create_hint {
+            Some(hint) => error.context(hint),
+            None => error,
+        });
     // The post-create tail is one `hand_off_created` call. The seam test
     // observes that function: barrier release, credential close, render, image
     // gate and the mandatory handoff after a successful create are guarded
@@ -1048,6 +1057,7 @@ async fn boot(
         },
         &live,
         &resources,
+        &exec_config,
         || sandbox_log_dir(&session.sandbox_name).display().to_string(),
         SessionLaunch {
             execution,

@@ -14,13 +14,13 @@ use crate::boot_image::{BootImage, ConfiguredTiers};
 use crate::image_acquire::OciTarget;
 use crate::image_acquire::test_adapter::{FixtureImage, MemoryImageAdapter, PullStep};
 
-fn project_at(root: &Path) -> ProjectDir {
+pub(super) fn project_at(root: &Path) -> ProjectDir {
     let dir = root.join("project");
     std::fs::create_dir_all(&dir).unwrap();
     ProjectDir::from_path_for_tests(&dir).unwrap()
 }
 
-fn boot_for(reference: &str) -> BootImage {
+pub(super) fn boot_for(reference: &str) -> BootImage {
     let requested = crate::boot_image::env_override(Some(reference))
         .unwrap()
         .expect("an explicit override is present");
@@ -30,7 +30,7 @@ fn boot_for(reference: &str) -> BootImage {
     .unwrap()
 }
 
-fn authority_with(
+pub(super) fn authority_with(
     root: &Path,
     home: &Path,
     cache_name: &str,
@@ -40,7 +40,7 @@ fn authority_with(
     ImageAuthority::rooted(home.to_path_buf(), root.join(cache_name), adapter)
 }
 
-fn write_fixture_archive(root: &Path, name: &str, fixture: &FixtureImage) -> PathBuf {
+pub(super) fn write_fixture_archive(root: &Path, name: &str, fixture: &FixtureImage) -> PathBuf {
     let path = root.join(name);
     std::fs::write(&path, fixture.bytes.as_slice()).unwrap();
     path

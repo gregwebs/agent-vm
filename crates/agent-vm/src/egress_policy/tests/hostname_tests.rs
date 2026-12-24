@@ -357,8 +357,10 @@ fn hostname_runtime_differential_with_dns_cache() {
                                 );
                             }
                             let base = allowed_oracle(&auth, ip, label, protocol, Some(port));
-                            let domain =
-                                protocol == Protocol::Tcp && binding && [443, 8443].contains(&port);
+                            // A domain allow rule defers until the hostname is
+                            // observable even without a cached DNS binding, so the
+                            // TLS proxy can resolve and revalidate the binding.
+                            let domain = protocol == Protocol::Tcp && [443, 8443].contains(&port);
                             assert_eq!(
                                 policy.evaluate_egress_with_source(
                                     SocketAddr::new(ip, port),

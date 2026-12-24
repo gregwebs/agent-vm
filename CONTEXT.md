@@ -314,7 +314,7 @@ _Avoid_: "location-scoped refusal" (the rejected upstream alternative).
 
 ### Credential refusal
 
-A `403` (`secret_policy_denied`) proxy refusal when a guest sends a placeholder to an unauthorized destination or when its host secret cannot be read.
+A `403` (`secret_policy_denied`) proxy refusal when a guest sends a placeholder to a destination that neither owns the credential nor accepts placeholder passthrough, or when its host secret cannot be read.
 
 _Avoid_: "secret violation".
 

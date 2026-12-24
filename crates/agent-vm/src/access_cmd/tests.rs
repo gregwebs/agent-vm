@@ -1464,7 +1464,7 @@ impl Updater {
                 if updater.fail.load(Ordering::SeqCst) {
                     return Err(microsandbox::MicrosandboxError::ControlStateChanged);
                 }
-                updater.seen.lock().unwrap().push(policy);
+                updater.seen.lock().unwrap().push(policy.policy);
                 let previous = updater.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(previous as u64 + 2)
             })
@@ -5752,7 +5752,7 @@ async fn boot_pending_durable_receipt_uses_real_launcher_split_seam() {
         matches!(queued, crate::allowances::GrantResult::QueuedForBoot { .. }),
         "{queued:?}"
     );
-    let updater = Arc::new(|_policy: microsandbox::NetworkPolicy| {
+    let updater = Arc::new(|_policy: microsandbox::sandbox::NetworkPolicyUpdate| {
         Box::pin(async move { Ok(2u64) })
             as futures::future::BoxFuture<'static, microsandbox::MicrosandboxResult<u64>>
     });

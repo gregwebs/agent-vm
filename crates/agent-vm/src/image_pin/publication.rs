@@ -157,6 +157,7 @@ async fn approve(
         Some(pin) if pin.digest == candidate.digest => Approval::equivalent(&pin, &candidate),
         Some(pin) => {
             if same_cached_content(authority, &pin, &candidate, label).await? {
+                adopt_provenance(authority, &pin, published, label).await?;
                 Approval::equivalent(&pin, &candidate)
             } else {
                 approval::approve_publication(&candidate, Some(pin), label.text())?
@@ -184,6 +185,27 @@ async fn approve(
     };
     drop(prepared);
     Ok(report)
+}
+
+/// An equivalent publication keeps the approved digest, so that entry is the one
+/// a launch boots and the one that must learn where its content came from.
+async fn adopt_provenance(
+    authority: &ImageAuthority,
+    pin: &ApprovedPin,
+    published: &Published,
+    label: &ImageLabel,
+) -> Result<()> {
+    let approved = pin.immutable_reference()?;
+    let target = OciTarget::parse(approved.as_str()).map_err(|_| approval_unusable())?;
+    let approved = target
+        .canonical()
+        .with_digest(&pin.digest)
+        .map_err(|_| approval_unusable())?;
+    authority
+        .acquisition()
+        .adopt_provenance(&approved, published.target().canonical())
+        .await
+        .map_err(|error| render_failure(label, Rendering::Publication, target.source_text(), error))
 }
 
 /// Cache-only equivalence: an approved digest whose content is not in this cache

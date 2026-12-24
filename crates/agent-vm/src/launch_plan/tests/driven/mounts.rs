@@ -1363,6 +1363,14 @@ async fn tool_mount_inheritance_changes_binds_not_other_provisioning_rules() {
     // the provider-produced state as the *first* launch left it.
     let strip = |mut config: serde_json::Value| {
         config["mounts"] = serde_json::json!([]);
+        // Default mount ownership is derived from the bind list, so the mount
+        // opt-out removes its inherited entries with the binds themselves.
+        if let Some(presence) = config
+            .get_mut("field_presence")
+            .and_then(|presence| presence.as_object_mut())
+        {
+            presence.remove("default_mount_ownership");
+        }
         config
     };
     assert_eq!(

@@ -47,7 +47,9 @@ jobs:
       matrix:
         shard: [1, 2, 3]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Each shard compiles its share of the mutation rows in changed files, at
+    # 70-90s a row. A PR that selects 115 rows needs about 80 minutes.
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

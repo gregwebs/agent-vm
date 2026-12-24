@@ -141,8 +141,8 @@ pub(crate) async fn read_back_unpinned_in(
 pub(crate) enum ProbedCache {
     /// The cache already holds `repo@D`: boot it; no export, no publication.
     Cached(BuiltImage),
-    /// The cache holds no complete, identity-consistent `repo@D`
-    /// ([`AcquireError::NotCached`]): export and publish.
+    /// The cache holds no complete, identity-consistent, SDK-servable `repo@D`:
+    /// export and publish.
     Miss,
 }
 
@@ -152,9 +152,9 @@ pub(crate) enum ProbedCache {
 /// boot. The shared barrier is released before returning; preparation re-takes it
 /// through create.
 ///
-/// [`ProbedCache::Miss`] only for [`AcquireError::NotCached`]; any other failure is
-/// an error the caller falls back on. The internal tag is never read and never
-/// moved.
+/// [`ProbedCache::Miss`] for [`AcquireError::NotCached`] or an entry the SDK
+/// will not serve; any other failure is an error the caller falls back on. The
+/// internal tag is never read and never moved.
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // test-facing alias of the launch-build decision
 pub(crate) async fn cached_unpinned(
@@ -211,8 +211,18 @@ async fn cached_unpinned_in(
             // that validation cannot call content other than the probe's a hit;
             // this failure is safe, because the caller exports.
             let holds_probed = prepared.image().acquired_digest() == probed;
+            // An entry the SDK will not serve cannot boot under `Never`; only a
+            // new export records provenance for it.
+            let servable = authority
+                .acquisition()
+                .sdk_serves(prepared.image().acquired())
+                .map_err(|error| {
+                    render_failure(label, Rendering::Publication, target.source_text(), error)
+                })?;
             drop(prepared); // releases the shared barrier; prepare_unpinned re-takes it through create
-            if holds_probed {
+            if holds_probed && !servable {
+                Ok(ProbedCache::Miss)
+            } else if holds_probed {
                 Ok(ProbedCache::Cached(built))
             } else {
                 Err(anyhow!(

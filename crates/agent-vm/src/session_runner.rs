@@ -65,13 +65,25 @@ const FALLBACK_GUEST_PATH: &str = "/usr/local/bin:/usr/bin:/usr/sbin:/bin";
 /// empty value is preserved (an image that truly sets `PATH=` means it), and only
 /// *absence* falls back to [`FALLBACK_GUEST_PATH`].
 fn resolved_exec_path(config: &microsandbox::sandbox::SandboxConfig) -> String {
-    config
-        .spec
-        .env
-        .iter()
+    resolved_exec_path_entries(
+        config
+            .spec
+            .env
+            .iter()
+            .map(|entry| (entry.key.as_str(), entry.value.as_str())),
+    )
+}
+
+/// Resolve the last `PATH` entry from a created sandbox's effective guest
+/// environment, preserving an explicitly empty value and falling back only
+/// when the environment declares none.
+fn resolved_exec_path_entries<'a>(
+    entries: impl DoubleEndedIterator<Item = (&'a str, &'a str)>,
+) -> String {
+    entries
         .rev()
-        .find(|entry| entry.key == "PATH")
-        .map(|entry| entry.value.clone())
+        .find(|(key, _)| *key == "PATH")
+        .map(|(_, value)| value.to_owned())
         .unwrap_or_else(|| FALLBACK_GUEST_PATH.to_string())
 }
 
@@ -361,26 +373,43 @@ pub(crate) struct SessionRunner<'a, S: Created + 'a> {
 }
 
 impl<'a, S: Created + 'a> SessionRunner<'a, S> {
-    /// Take ownership of a created sandbox. Synchronous and infallible: the feed
-    /// follows first, the monitor is handed to the teardown value in the same
-    /// breath, and nothing fallible or awaited comes between them.
-    pub(crate) fn start(
+    /// Take ownership of a created sandbox. The refusal feed follows first and
+    /// the monitor is handed to the teardown value in the same breath, before
+    /// any await; the created handle's resolved config is then read for the exec
+    /// `PATH`.
+    pub(crate) async fn start(
         sandbox: &'a S,
+        config: &microsandbox::sandbox::SandboxConfig,
         live: &'a LiveSession,
         ceiling: &ResourceCeiling,
         logs: impl FnOnce() -> String,
-    ) -> Self {
+    ) -> Result<Self> {
         sandbox.follow(live);
         let teardown = LaunchTeardown::new(sandbox, live, sandbox.monitor(ceiling));
         let log_dir = logs();
-        let exec_path = resolved_exec_path(sandbox.config());
-        Self {
+        // The created sandbox's persisted config carries the acquired image's OCI
+        // env defaults; the pre-create clone (`config`) lacks them.
+        let resolved_env = match sandbox.config_env().await {
+            Ok(env) => env,
+            Err(error) => {
+                let error = error.context("reading created sandbox configuration");
+                return Err(finish_failed_exec(&teardown, error, &log_dir).await);
+            }
+        };
+        let exec_path = resolved_env.map(|env| {
+            resolved_exec_path_entries(
+                env.iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+        });
+        let exec_path = exec_path.unwrap_or_else(|| resolved_exec_path(config));
+        Ok(Self {
             ops: sandbox.execution(),
             teardown,
             live,
             exec_path,
             log_dir,
-        }
+        })
     }
 }
 
@@ -891,6 +920,7 @@ pub(crate) async fn run_created<W, R, O, E, G, S>(
     failed: impl FnOnce(anyhow::Error) -> anyhow::Error,
     live: &LiveSession,
     ceiling: &ResourceCeiling,
+    config: &microsandbox::sandbox::SandboxConfig,
     logs: impl FnOnce() -> String,
     launch: SessionLaunch<'_>,
     notices: &mut LaunchNotices<W>,
@@ -908,7 +938,8 @@ where
         Ok(sandbox) => sandbox,
         Err(error) => return Err(failed(error)),
     };
-    SessionRunner::start(&sandbox, live, ceiling, logs)
+    SessionRunner::start(&sandbox, config, live, ceiling, logs)
+        .await?
         .run(launch, notices, host)
         .await
 }

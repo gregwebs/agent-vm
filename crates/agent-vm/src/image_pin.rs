@@ -69,6 +69,8 @@ mod completion;
 mod default_selection;
 #[cfg(test)]
 mod in_process_tests;
+#[cfg(test)]
+mod legacy_cache_tests;
 mod presentation;
 mod project_default;
 mod publication;
@@ -457,6 +459,19 @@ impl PreparedSelection {
         }
     }
 
+    /// Why the SDK's create may need a registry even though the content is
+    /// cached, to explain a failed create.
+    pub(crate) fn create_failure_hint(&self) -> Option<&'static str> {
+        self.native
+            .as_ref()
+            .is_some_and(PreparedNativeImage::pulled_with_credentials)
+            .then_some(
+                "this image was pulled with registry credentials, so creating a sandbox from it \
+                 contacts its registry even though it is cached; check that the registry is \
+                 reachable and you are logged in",
+            )
+    }
+
     fn cache_only(mut self) -> Self {
         self.cache_only = true;
         self
@@ -696,6 +711,7 @@ async fn prepare_selected_in(
         Rendering::Selection,
     )
     .await?;
+    let prepared = with_provenance(authority, prepared, &label).await?;
     // Acquisition and validation succeeded, so this warm use is an affirmative
     // Boot claim (plus any eligible S2 default work). Reporting issues after the
     // commit are consumed here, not returned as a failed preparation.
@@ -729,6 +745,7 @@ async fn prepare_first_pin(
         AcquireMode::CachedOrAcquire,
     )
     .await?;
+    let prepared = with_provenance(authority, prepared, label).await?;
     let candidate = ValidatedCandidate::from_image(prepared.image(), &key.project)?;
     store::candidate_ready()?;
     let action = project_default::establishment(boot)?;
@@ -764,6 +781,7 @@ async fn prepare_first_pin(
                         Rendering::Selection,
                     )
                     .await?;
+                    let prepared = with_provenance(authority, prepared, label).await?;
                     record_prepared(authority, boot, &pin)?;
                     let approved = pin.immutable_reference()?;
                     Ok(PreparedSelection::immutable_content(
@@ -779,6 +797,47 @@ async fn prepare_first_pin(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Re-fetch, by digest, content the SDK would refuse to serve because an
+/// earlier release cached it without provenance. The SDK would contact the same
+/// registry at create; doing it here lets the failure name the recovery.
+async fn with_provenance(
+    authority: &ImageAuthority,
+    prepared: PreparedNativeImage,
+    label: &ImageLabel,
+) -> Result<PreparedNativeImage> {
+    let acquired = prepared.image().acquired();
+    let acquisition = authority.acquisition();
+    if !acquisition
+        .lacks_provenance(acquired)
+        .map_err(|error| render_failure(label, Rendering::Selection, &acquired.whole(), error))?
+    {
+        return Ok(prepared);
+    }
+    let digest = prepared.image().acquired_digest().clone();
+    let target = OciTarget::parse(&acquired.whole()).map_err(|_| approval_unusable())?;
+    drop(prepared); // the re-fetch takes the shared barrier itself
+    let prepared = acquire_or_render(
+        authority,
+        &target,
+        label,
+        Rendering::Selection,
+        AcquireMode::ResolveCurrent,
+    )
+    .await
+    .map_err(|error| {
+        error.context(
+            "an earlier agent-vm release cached this image without recording where it came \
+             from, and its registry did not supply it again; if it came from `agent-vm image \
+             build` or `agent-vm image import`, re-run that command, otherwise check registry \
+             access",
+        )
+    })?;
+    if prepared.image().acquired_digest() != &digest {
+        return Err(immutable_integrity_failure());
+    }
+    Ok(prepared)
 }
 
 /// Acquire and validate exactly the approved `repo@digest`, cache-first.

@@ -215,10 +215,10 @@ mod tests {
     fn recording_updater() -> (Arc<Mutex<Vec<NetworkPolicy>>>, PolicyUpdater) {
         let seen: Arc<Mutex<Vec<NetworkPolicy>>> = Arc::new(Mutex::new(Vec::new()));
         let recorder = Arc::clone(&seen);
-        let updater: PolicyUpdater = Arc::new(move |policy| {
+        let updater: PolicyUpdater = Arc::new(move |update| {
             let recorder = Arc::clone(&recorder);
             Box::pin(async move {
-                recorder.lock().unwrap().push(policy);
+                recorder.lock().unwrap().push(update.policy);
                 Ok(2u64)
             })
         });

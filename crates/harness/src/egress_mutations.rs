@@ -235,8 +235,12 @@ fn ledger() -> Vec<Row> {
         Row {
             name: r#"profiles"#,
             path: r#"crates/agent-vm/src/egress_policy.rs"#,
-            old: r#"let emitted = group_rules(self.groups);"#,
-            new: r#"if self.groups.lan || self.groups.host || self.groups.internet {
+            old: r#"    pub(crate) fn policy(&self) -> microsandbox::NetworkPolicy {
+        use microsandbox_network::policy::{Action, Destination, DestinationGroup, Rule};
+        let emitted = group_rules(self.groups);"#,
+            new: r#"    pub(crate) fn policy(&self) -> microsandbox::NetworkPolicy {
+        use microsandbox_network::policy::{Action, Destination, DestinationGroup, Rule};
+        if self.groups.lan || self.groups.host || self.groups.internet {
             use microsandbox_network::policy::NetworkProfile;
             return microsandbox::NetworkPolicy::from_profiles([
                 NetworkProfile::Public, NetworkProfile::Private, NetworkProfile::Host]);
@@ -3680,13 +3684,13 @@ fn ledger() -> Vec<Row> {
         if !self.admit_irrevocable() {
             return Vec::new();
         }
-        match updater(policy).await {"#,
+        match updater(update).await {"#,
             new: r#"        #[cfg(test)]
         self.pause_at_dispatch_gate().await;
         if false && !self.admit_irrevocable() {
             return Vec::new();
         }
-        match updater(policy).await {"#,
+        match updater(update).await {"#,
             run: Run::AgentBin(
                 r#"allowances::tests::abandonment_wins_dispatch_boundary_across_threads"#,
             ),

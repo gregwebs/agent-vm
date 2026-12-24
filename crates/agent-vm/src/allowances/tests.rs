@@ -1565,6 +1565,7 @@ fn live_plan(allow_egress: &[&str], host_proxy_used: bool) -> crate::network::Li
 /// Every policy handed to the runtime, with a monotonic revision.
 struct Recorder {
     policies: Mutex<Vec<(NetworkPolicy, u64)>>,
+    passthroughs: Mutex<Vec<Option<Vec<microsandbox::HostPattern>>>>,
     fail: std::sync::atomic::AtomicBool,
     unsupported: Mutex<bool>,
 }
@@ -1573,6 +1574,7 @@ impl Recorder {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             policies: Mutex::new(Vec::new()),
+            passthroughs: Mutex::new(Vec::new()),
             fail: std::sync::atomic::AtomicBool::new(false),
             unsupported: Mutex::new(false),
         })
@@ -1586,9 +1588,13 @@ impl Recorder {
         self.policies.lock().unwrap().last().cloned()
     }
 
+    fn last_passthrough(&self) -> Option<Option<Vec<microsandbox::HostPattern>>> {
+        self.passthroughs.lock().unwrap().last().cloned()
+    }
+
     fn updater(self: &Arc<Self>) -> crate::allowances::PolicyUpdater {
         let recorder = Arc::clone(self);
-        Arc::new(move |policy: NetworkPolicy| {
+        Arc::new(move |update: microsandbox::sandbox::NetworkPolicyUpdate| {
             let recorder = Arc::clone(&recorder);
             Box::pin(async move {
                 if *recorder.unsupported.lock().unwrap() {
@@ -1602,7 +1608,12 @@ impl Recorder {
                 }
                 let mut policies = recorder.policies.lock().unwrap();
                 let revision = policies.len() as u64 + 2;
-                policies.push((policy, revision));
+                recorder
+                    .passthroughs
+                    .lock()
+                    .unwrap()
+                    .push(update.placeholder_passthrough_hosts);
+                policies.push((update.policy, revision));
                 Ok(revision)
             })
         })
@@ -1831,6 +1842,86 @@ async fn live_grant_rederives_through_egress_authority_policy() {
         format!("{policy:?}"),
         format!("{expected:?}"),
         "one computation produced this policy"
+    );
+    // The live address grant widens reach to any destination, so the
+    // projected passthrough is the unrestricted wildcard even though the
+    // launch also named a configured host.
+    assert_eq!(
+        recorder.last_passthrough(),
+        Some(Some(vec![microsandbox::HostPattern::Any]))
+    );
+}
+
+#[tokio::test]
+async fn unsupported_runtime_records_grant_for_next_launch() {
+    let project = live_project("unsupported-runtime");
+    let (controller, root) = live(&project, live_plan(&[], false));
+    let recorder = Recorder::new();
+    *recorder.unsupported.lock().unwrap() = true;
+    assert!(!controller.attach_updater(recorder.updater()));
+
+    let result = controller
+        .grant(
+            Some("tcp://[203.0.113.90/32]:443"),
+            AllowanceScope::Project,
+            1_000,
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            GrantResult::NextLaunch {
+                reason: NextLaunchReason::RuntimeUnsupported,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    assert!(
+        controller.snapshot().session.is_empty(),
+        "no live success is claimed"
+    );
+    let view = ProjectView::at_dir_for_tests(root.path(), &ProjectId::of(&project));
+    assert_eq!(view.allowances().len(), 1, "recorded for the next launch");
+}
+
+#[tokio::test]
+async fn live_policy_update_carries_recorded_placeholder_passthrough_hosts() {
+    let project = live_project("live-passthrough");
+    let (controller, _root) = live(&project, live_plan(&["api.example.com"], false));
+    let recorder = Recorder::new();
+    assert!(!controller.attach_updater(recorder.updater()));
+
+    let granted = controller
+        .grant(Some("other.example"), AllowanceScope::Session, 1_000)
+        .await;
+    assert!(
+        matches!(granted, GrantResult::Applied { .. }),
+        "{granted:?}"
+    );
+    assert_eq!(
+        recorder.last_passthrough(),
+        Some(Some(vec![
+            microsandbox::HostPattern::Exact("api.example.com".into()),
+            microsandbox::HostPattern::Exact("other.example".into())
+        ]))
+    );
+
+    let revoked = controller
+        .revoke(
+            &crate::egress_policy::Allowance::parse("other.example").unwrap(),
+            AllowanceScope::Session,
+        )
+        .await;
+    assert!(
+        matches!(revoked, RevokeResult::Revoked { .. }),
+        "{revoked:?}"
+    );
+    assert_eq!(
+        recorder.last_passthrough(),
+        Some(Some(vec![microsandbox::HostPattern::Exact(
+            "api.example.com".into()
+        )]))
     );
 }
 
@@ -3238,7 +3329,7 @@ async fn a_prompt_p_after_a_cli_session_grant_is_answered_elsewhere_and_writes_n
     let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
     let controller = LiveAllowances::new(&project, store, plan, &[]);
     let (_refusals, _id, destination) = feed_with_refusal("203.0.113.10", 443);
-    let updater = Arc::new(|policy: microsandbox::NetworkPolicy| {
+    let updater = Arc::new(|policy: microsandbox::sandbox::NetworkPolicyUpdate| {
         Box::pin(async move {
             let _ = policy;
             Ok(2u64)
@@ -3283,7 +3374,7 @@ async fn a_cli_session_grant_after_a_prompt_p_keeps_the_prompts_record_and_adds_
     let plan = crate::network::plan_for_tests(&[], false).live_policy_plan(None);
     let controller = LiveAllowances::new(&project, store, plan, &[]);
     let (_refusals, _id, destination) = feed_with_refusal("203.0.113.10", 443);
-    let updater = Arc::new(|policy: microsandbox::NetworkPolicy| {
+    let updater = Arc::new(|policy: microsandbox::sandbox::NetworkPolicyUpdate| {
         Box::pin(async move {
             let _ = policy;
             Ok(2u64)

@@ -303,8 +303,13 @@ async fn verify_image(
         .context("create-with-pull-progress join")
         .and_then(|inner| inner.context("booting verify sandbox"));
     crate::pull_progress::await_render(render_task).await;
-    let sandbox = result
-        .map_err(|error| label.redact_error("booting the verification sandbox from", error))?;
+    let sandbox = result.map_err(|error| {
+        let error = label.redact_error("booting the verification sandbox from", error);
+        match prepared.create_failure_hint() {
+            Some(hint) => error.context(hint),
+            None => error,
+        }
+    })?;
     // The verification create consumed the cache; the barrier is released
     // before the in-guest probes, which touch no cache metadata.
     drop(prepared);

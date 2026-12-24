@@ -104,14 +104,21 @@ pub(crate) trait Created: crate::teardown::ExecTeardown {
     /// Hand the created sandbox's refusal feed to this session (ADR-0064).
     fn follow(&self, live: &crate::session_control::LiveSession);
 
+    /// The created sandbox's effective guest environment, read once for the exec
+    /// `PATH`.
+    ///
+    /// Production reads the persisted config back from the SDK inspection API
+    /// after create, so image OCI `ENV` defaults (including `PATH`) are present.
+    /// Inspection errors are returned, not treated as an absent config.
+    /// `None` is only used when the created handle exposes no local config; the
+    /// runner then falls back to the launch config it was given.
+    async fn config_env(&self) -> anyhow::Result<Option<Vec<(String, String)>>>;
+
     /// Start the per-launch resource monitor (ADR-0070 D2).
     fn monitor(
         &self,
         ceiling: &crate::resources::ResourceCeiling,
     ) -> crate::resources::ResourceMonitor;
-
-    /// The resolved config, read once for the exec `PATH`.
-    fn config(&self) -> &microsandbox::sandbox::SandboxConfig;
 
     /// The execution projection for this session.
     fn execution(&self) -> Self::Ops<'_>;
@@ -218,15 +225,24 @@ impl Created for microsandbox::Sandbox {
         live.follow(self);
     }
 
+    async fn config_env(&self) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        let inspection = self.config().await.map_err(anyhow::Error::new)?;
+        let Some(spec) = inspection.local_spec() else {
+            return Ok(None);
+        };
+        Ok(Some(
+            spec.env
+                .iter()
+                .map(|entry| (entry.key.clone(), entry.value.clone()))
+                .collect(),
+        ))
+    }
+
     fn monitor(
         &self,
         ceiling: &crate::resources::ResourceCeiling,
     ) -> crate::resources::ResourceMonitor {
         ceiling.monitor(self)
-    }
-
-    fn config(&self) -> &microsandbox::sandbox::SandboxConfig {
-        microsandbox::Sandbox::config(self)
     }
 
     fn execution(&self) -> Self::Ops<'_> {
