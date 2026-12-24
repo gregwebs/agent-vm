@@ -1029,10 +1029,11 @@ pub fn program_path() -> String {
 /// The `harness` binary this process's subcommands belong to.
 ///
 /// A production process *is* that binary. Under `cargo test` it is the test
-/// harness in `target/debug/deps`, which rejects a shim's or a fixture's
-/// subcommand as an unknown libtest option, so the sibling `target/debug/harness`
-/// is the right answer there: everything that spawns this binary means the real
-/// one.
+/// harness in `target/debug/deps` (Cargo before 1.100) or
+/// `target/debug/build/<package>/<hash>/out` (Cargo 1.100), which rejects a
+/// shim's or a fixture's subcommand as an unknown libtest option, so the
+/// profile's `target/debug/harness` is the right answer there: everything that
+/// spawns this binary means the real one.
 pub fn harness_binary() -> std::path::PathBuf {
     let current = match std::env::current_exe() {
         Ok(current) => current,
@@ -1042,7 +1043,8 @@ pub fn harness_binary() -> std::path::PathBuf {
         return current;
     }
     if let Some(parent) = current.parent() {
-        for candidate in [parent.join("harness"), parent.join("../harness")] {
+        for ancestor in parent.ancestors().take(6) {
+            let candidate = ancestor.join("harness");
             if candidate.is_file() {
                 return candidate;
             }

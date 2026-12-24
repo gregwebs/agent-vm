@@ -12,7 +12,7 @@ SCRIPT_DIR="$(cd "$script_dir_path" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
-RUST_TOOLCHAIN=1.98.1
+RUST_TOOLCHAIN=1.100.1
 
 usage() {
     cat <<'EOF'
@@ -92,7 +92,7 @@ preflight() {
     # toolchain via `rustup run "$RUST_TOOLCHAIN"` with RUSTUP_AUTO_INSTALL=0,
     # so this is only a coarse "grossly old toolchain" backstop. The
     # `major != needed_major` arm deliberately rejects a *newer* major too
-    # (rustc 2.0.0 against a 1.98.1 pin reads "Rust 1.98.1 or newer is
+    # (rustc 2.0.0 against a 1.100.1 pin reads "Rust 1.100.1 or newer is
     # required"); an edition/major jump is not something this script waves
     # through.
     needed_major="${RUST_TOOLCHAIN%%.*}"

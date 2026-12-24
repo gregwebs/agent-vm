@@ -277,24 +277,47 @@ impl Fixture {
         }
     }
 
+    /// Watched paths recorded in build-script fingerprints.
+    ///
+    /// Cargo 1.100 moved fingerprints from `debug/.fingerprint/<unit>/` to
+    /// `debug/build/<package>/<hash>/fingerprint/`. Scan both layouts so the
+    /// helper does not depend on Cargo's internal directory names.
     fn fingerprint_paths(&self, target: &Path) -> HashSet<String> {
-        let mut paths = HashSet::new();
-        for entry in fs::read_dir(target.join("debug/.fingerprint")).expect("read fingerprints") {
-            let entry = entry.expect("read fingerprint entry");
-            if !entry.file_type().expect("fingerprint file type").is_dir() {
-                continue;
+        let debug = target.join("debug");
+        let mut stack = Vec::new();
+        let legacy = debug.join(".fingerprint");
+        if legacy.is_dir() {
+            stack.push(legacy);
+        }
+        let build = debug.join("build");
+        if build.is_dir() {
+            for package in fs::read_dir(&build).expect("read build directory") {
+                let package = package.expect("read build package").path();
+                if !package.is_dir() {
+                    continue;
+                }
+                for unit in fs::read_dir(&package).expect("read build units") {
+                    let fingerprint = unit.expect("read build unit").path().join("fingerprint");
+                    if fingerprint.is_dir() {
+                        stack.push(fingerprint);
+                    }
+                }
             }
-            for file in fs::read_dir(entry.path()).expect("read fingerprint directory") {
-                let file = file.expect("read fingerprint file");
-                if file
-                    .path()
-                    .extension()
-                    .is_none_or(|extension| extension != "json")
-                {
+        }
+        let mut paths = HashSet::new();
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).expect("read fingerprint directory") {
+                let entry = entry.expect("read fingerprint entry");
+                let path = entry.path();
+                if entry.file_type().expect("fingerprint file type").is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|extension| extension != "json") {
                     continue;
                 }
                 let json: serde_json::Value =
-                    serde_json::from_slice(&fs::read(file.path()).expect("read fingerprint JSON"))
+                    serde_json::from_slice(&fs::read(&path).expect("read fingerprint JSON"))
                         .expect("parse fingerprint JSON");
                 let Some(local) = json.get("local").and_then(serde_json::Value::as_array) else {
                     continue;
@@ -351,7 +374,7 @@ fn rebuild_events(output: &Output) -> (usize, usize) {
     let log = [output.stdout.as_slice(), output.stderr.as_slice()].concat();
     let text = String::from_utf8_lossy(&log);
     (
-        text.matches("build-script-build").count(),
+        text.matches("build_script_build").count(),
         text.matches("--crate-name agent_vm ").count(),
     )
 }

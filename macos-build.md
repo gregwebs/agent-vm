@@ -4,7 +4,7 @@ Supported on Apple Silicon Macs (`arm64`, M1 or newer). Intel macOS is not suppo
 
 ## Prerequisites
 
-Install Xcode Command Line Tools, `rustup` with Rust 1.98.1, and Docker Desktop (Docker compiles the Linux guest agent; Apple's `container` CLI is also supported for building the firmware kernel):
+Install Xcode Command Line Tools, `rustup` with Rust 1.100.1, and Docker Desktop (Docker compiles the Linux guest agent; Apple's `container` CLI is also supported for building the firmware kernel):
 
 ```bash
 xcode-select --install
@@ -12,7 +12,7 @@ brew install rustup
 brew install --cask docker
 rustup-init -y
 source "$HOME/.cargo/env"
-rustup toolchain install 1.98.1
+rustup toolchain install 1.100.1
 ```
 
 Start Docker Desktop, initialize the `vendor/microsandbox` submodule, and verify the toolchain:
@@ -20,11 +20,11 @@ Start Docker Desktop, initialize the `vendor/microsandbox` submodule, and verify
 ```bash
 docker info
 git submodule update --init --recursive vendor/microsandbox
-RUSTUP_AUTO_INSTALL=0 rustup run 1.98.1 rustc --version
-RUSTUP_AUTO_INSTALL=0 rustup run 1.98.1 cargo --version
+RUSTUP_AUTO_INSTALL=0 rustup run 1.100.1 rustc --version
+RUSTUP_AUTO_INSTALL=0 rustup run 1.100.1 cargo --version
 ```
 
-The build selects Rust 1.98.1 explicitly without changing your global default toolchain and does not require `just`.
+The build selects Rust 1.100.1 explicitly without changing your global default toolchain and does not require `just`.
 
 For the firmware kernel build, set `LIBKRUNFW_BUILD_BACKEND=auto|container|docker` (`auto` prefers Apple's `container` CLI, then Docker). If Apple's `container` runtime cannot resolve mirrors, pass an explicit IPv4 resolver: `LIBKRUNFW_BUILD_BACKEND=container LIBKRUNFW_BUILD_DNS=1.1.1.1 ./script/build/macos.sh`.
 
@@ -116,20 +116,20 @@ All binaries must report `arm64` only, and `msb` must carry `true` for `com.appl
 
 An unqualified image name like `my-image:dev` resolves to Docker Hub (`index.docker.io/library/...`) if not imported into the active `msb` cache. Check `--image` and `AGENT_VM_IMAGE_TAG`, use a fully qualified reference (`ghcr.io/gregwebs/agent-vm-standard:v0.1.3`), or import the local Docker image with `agent-vm image import --docker my-image:dev`.
 
-### Missing or corrupted Rust 1.98.1 toolchain or Cargo
+### Missing or corrupted Rust 1.100.1 toolchain or Cargo
 
 ```bash
-rustup toolchain install 1.98.1
+rustup toolchain install 1.100.1
 # Or restore Cargo only:
-rustup component add cargo --toolchain 1.98.1
+rustup component add cargo --toolchain 1.100.1
 ```
 
 On rustup 1.29 for macOS, if channel sync fails with `invalid peer certificate ... OSStatus -26276`, retry once with the curl backend (do not export it permanently):
 
 ```bash
-RUSTUP_USE_CURL=1 rustup toolchain install 1.98.1
+RUSTUP_USE_CURL=1 rustup toolchain install 1.100.1
 # Or:
-RUSTUP_USE_CURL=1 rustup component add cargo --toolchain 1.98.1
+RUSTUP_USE_CURL=1 rustup component add cargo --toolchain 1.100.1
 ```
 
 If Cargo's Git transport fails TLS, pass `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
