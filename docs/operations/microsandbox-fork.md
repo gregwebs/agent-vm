@@ -5,7 +5,7 @@ Every feature `gregwebs/microsandbox` carries on top of upstream
 [ADR-0093](../adr/0093-prefer-upstream-mechanisms-over-fork-patches.md).
 Update this table on each re-apply.
 
-- **Fork baseline:** v0.8.7 fork merged on `main` at `663af1ef5` (`a76bcbe57` plus PR #137 fixes), plus `3a55effc` (`feat/guest-lowmem-reserve`).
+- **Fork baseline:** v0.8.7 fork merged on `main` at `4a15fac2` (`663af1ef5` plus PR #138 low-memory reserve and Clippy 1.101 fix).
 - **Next target:** next upstream release.
 
 ## Buckets
