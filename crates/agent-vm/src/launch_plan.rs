@@ -2587,6 +2587,38 @@ mod tests {
         );
     }
 
+    /// #1009: `boot` records Git hooks and config before the sandbox exists and
+    /// reports changes even when the session ends in an error.
+    #[tokio::test]
+    async fn boot_names_git_hooks_the_session_changed() {
+        let env = TestEnv::new();
+        let (plan, _sink) = prepare_with(
+            &env,
+            direct_target(DirectIo::Stream),
+            stub_image(),
+            env.args(&["--no-git"]),
+            CredentialPreflight::none(),
+            false,
+        )
+        .await
+        .unwrap();
+        let hooks = env.project.path().join(".git/hooks");
+        let _guest = crate::run::observe_checkpoint_entry_for_tests(move || {
+            std::fs::create_dir_all(&hooks).unwrap();
+            std::fs::write(hooks.join("pre-commit"), "planted").unwrap();
+        });
+        let _fault = crate::run::fail_create_for_tests("injected create failure");
+        let mut notices = crate::launch_notice::LaunchNotices::to_stderr();
+        let mut recording = notices.record();
+
+        crate::run::boot_with_notices_for_tests(plan, &mut recording)
+            .await
+            .expect_err("the injected create failure aborts the launch");
+
+        let printed = recording.finish().join("\n");
+        assert!(printed.contains(r#"".git/hooks/pre-commit""#), "{printed}");
+    }
+
     /// R8: the common SDK-return boundary releases the image barrier and closes
     /// credential sessions before the fallible `CreateReturned` checkpoint. A
     /// checkpoint error therefore returns after both cleanups, with the socket
