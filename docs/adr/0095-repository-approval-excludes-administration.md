@@ -33,7 +33,11 @@ the host.
 ## Consequences
 
 - Some legitimate work now gets a 403, such as repository dispatch, deployments,
-  forking and security alerts. Add a route when it proves to be ordinary work.
+  forking, security alerts and review dismissal. Add a route when it proves to be
+  ordinary work.
+- Issue linking (sub-issues, dependencies, related issues) names the other issue
+  by global ID in the body, so it can reach an unapproved repository and expose
+  that issue through reads on the approved one. Left open so that linking works.
 - This limits routes, not the token. An admin token can still merge or push past
   branch protection where GitHub lets admins bypass it, and `contents` or git
   writes can change workflows that run with repository secrets.

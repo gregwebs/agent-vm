@@ -137,7 +137,6 @@ const WRITE_ROUTES: &[(&str, &str)] = &[
     ("POST", "pulls/*/reviews"),
     ("PUT", "pulls/*/reviews/*"),
     ("DELETE", "pulls/*/reviews/*"),
-    ("PUT", "pulls/*/reviews/*/dismissals"),
     ("POST", "pulls/*/reviews/*/events"),
     ("PATCH", "pulls/comments/*"),
     ("DELETE", "pulls/comments/*"),

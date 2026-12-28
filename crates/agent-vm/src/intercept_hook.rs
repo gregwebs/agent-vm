@@ -2119,6 +2119,7 @@ mod tests {
             ("PUT", "/actions/workflows/ci.yml/disable"),
             ("POST", "/actions/runs/5/approve"),
             ("POST", "/actions/runs/5/pending_deployments"),
+            ("PUT", "/pulls/7/reviews/9/dismissals"),
         ] {
             assert_route_denied(method, &format!("/repos/allowed/repo{route}"));
         }
