@@ -1542,6 +1542,31 @@ impl GuestStateDir {
         }
     }
 
+    /// Create the directory `relative` and any missing ancestor, refusing a
+    /// symlink in any component.
+    pub(crate) fn create_dir_all(&self, relative: &Path) -> Result<()> {
+        self.walk_dirs(&validated_components(relative)?, true)?;
+        Ok(())
+    }
+
+    /// Create a symlink at `relative` that stores `target` verbatim. The parent
+    /// must exist and the entry must not.
+    pub(crate) fn symlink(&self, target: &str, relative: &Path) -> Result<()> {
+        let parts = validated_components(relative)?;
+        let (parent, name) = self
+            .parent_for(&parts, false)?
+            .ok_or_else(|| anyhow!("{} has no parent directory", self.display_path(relative)))?;
+        rfs::symlinkat(target, &parent, name)
+            .map_err(|error| anyhow!(error))
+            .with_context(|| {
+                format!(
+                    "symlinking {} -> {}",
+                    self.display_path(relative),
+                    one_line::text(target)
+                )
+            })
+    }
+
     pub(crate) fn remove_empty_dir(&self, relative: &Path) -> Result<bool> {
         let parts = validated_components(relative)?;
         let Some((parent, name)) = self.parent_for(&parts, false)? else {
@@ -1707,45 +1732,55 @@ impl GuestStateDir {
         parts: &'a [OsString],
         create: bool,
     ) -> Result<Option<(OwnedFd, &'a OsStr)>> {
-        let final_name = parts.last().expect("validated path has a final component");
-        let mut parent = rio::dup(&self.root).context("duplicating guest state root")?;
-        for component in &parts[..parts.len() - 1] {
-            parent = match rfs::openat(
-                &parent,
-                component,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(next) => next,
-                Err(Errno::NOENT) if create => {
-                    match rfs::mkdirat(&parent, component, Mode::from_raw_mode(0o700)) {
-                        Ok(()) | Err(Errno::EXIST) => {}
-                        Err(error) => {
-                            return Err(anyhow!(error)).with_context(|| {
-                                self.operation_path("creating directory", Path::new(component))
-                            });
-                        }
+        let (final_name, ancestors) = parts
+            .split_last()
+            .expect("validated path has a final component");
+        Ok(self
+            .walk_dirs(ancestors, create)?
+            .map(|parent| (parent, final_name.as_os_str())))
+    }
+
+    /// Open the directory `parts` names, one `O_NOFOLLOW` component at a time.
+    /// `None` when a component is missing and `create` is false.
+    fn walk_dirs(&self, parts: &[OsString], create: bool) -> Result<Option<OwnedFd>> {
+        let mut current = rio::dup(&self.root).context("duplicating guest state root")?;
+        let mut walked = PathBuf::new();
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        for component in parts {
+            walked.push(component);
+            let mut opened = rfs::openat(&current, component, flags, Mode::empty());
+            if create && matches!(opened, Err(Errno::NOENT)) {
+                match rfs::mkdirat(&current, component, Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(error) => {
+                        return Err(anyhow!(error))
+                            .with_context(|| self.operation_path("creating directory", &walked));
                     }
-                    rfs::openat(
-                        &parent,
-                        component,
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    )
-                    .map_err(|error| anyhow!(error))
-                    .with_context(|| {
-                        self.operation_path("opening directory", Path::new(component))
-                    })?
                 }
-                Err(Errno::NOENT) => return Ok(None),
+                opened = rfs::openat(&current, component, flags, Mode::empty());
+            }
+            current = match opened {
+                Ok(next) => next,
+                Err(Errno::NOENT) if !create => return Ok(None),
                 Err(error) => {
-                    return Err(anyhow!(error)).with_context(|| {
-                        self.operation_path("opening directory", Path::new(component))
-                    });
+                    let is_symlink = rfs::statat(&current, component, AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|stat| {
+                            FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+                        });
+                    let mut error = anyhow!(error);
+                    if is_symlink {
+                        error = error.context(one_line::text(&format!(
+                            "{} is a symlink, and agent-vm does not follow symlinks in guest \
+                             state; remove it on the host and re-run",
+                            self.display_path(&walked)
+                        )));
+                    }
+                    return Err(error)
+                        .with_context(|| self.operation_path("opening directory", &walked));
                 }
             };
         }
-        Ok(Some((parent, final_name)))
+        Ok(Some(current))
     }
 
     /// The host-side spelling of `relative`, for a caller that measures the path
