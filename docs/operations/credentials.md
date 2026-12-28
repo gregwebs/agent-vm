@@ -113,3 +113,16 @@ credentials:
         - domain: api.deepseek.com
           scheme: bearer
 ```
+
+## What the guest never sees in GitHub responses
+
+GitHub repository objects can carry `temp_clone_token`, a live clone credential. The host replaces its value with `null` at any depth in `api.github.com` responses. GraphQL refuses the equivalent field. Media types that are not API objects (archives, diffs, raw and HTML file renderings, logs) pass through unread.
+
+A response the host cannot check is withheld with a `502` that names the reason. GitHub has already acted on the request by then, so check before you retry a write. The host withholds:
+
+- Invalid JSON, or an unsupported `Content-Encoding`. The host asks GitHub for `gzip` or no compression.
+- A gzip JSON response over 32 MiB decompressed. Every response is also limited to 2 MiB on the wire.
+- A `206` partial or multipart range of JSON, which could cut out the token alone.
+- A JSONP (`?callback=`) response.
+
+Signed URLs pass through: a private file's `download_url` carries a `?token=`, and archive, log, artifact and release-asset downloads redirect (`Location`) to signed URLs. This is an accepted risk. `gh` and other clients need them to download, they are temporary, and they come from repositories you approved. A guest can use one outside the proxy until it expires.
