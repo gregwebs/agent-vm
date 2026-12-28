@@ -91,7 +91,7 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// `.git` itself. A directory is not listed: only [`WATCHED`] matters. A
+    /// `.git` itself. A directory is not listed: see [`Self::git_dir`]. A
     /// pointer file or symlink is recorded as what it is and not followed.
     fn git_node(&mut self, project: &OwnedFd) {
         let path = PathBuf::from(".git");
@@ -107,10 +107,52 @@ impl Walk<'_> {
         let Ok(git_dir) = open_directory(project, name) else {
             return self.record(path, Entry::Unchecked);
         };
-        for watched in WATCHED {
-            self.entry(&git_dir, OsStr::new(watched), path.join(watched), 0);
-        }
+        self.git_dir(&git_dir, &path, 0);
         self.record(path, Entry::Directory);
+    }
+
+    /// One Git directory: [`WATCHED`], and the Git directories of its
+    /// submodules and added worktrees.
+    fn git_dir(&mut self, directory: &OwnedFd, path: &Path, depth: usize) {
+        for watched in WATCHED {
+            self.entry(directory, OsStr::new(watched), path.join(watched), depth);
+        }
+        for nested in ["modules", "worktrees"] {
+            self.nested(directory, OsStr::new(nested), path.join(nested), depth);
+        }
+    }
+
+    /// `modules` or `worktrees`, or a directory under one. With a `HEAD` it is a
+    /// Git directory; otherwise it is searched, since submodule names may
+    /// contain slashes.
+    fn nested(&mut self, parent: &OwnedFd, name: &OsStr, path: PathBuf, depth: usize) {
+        let stat = match rfs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return,
+            Err(_) => return self.record(path, Entry::Unchecked),
+        };
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => {}
+            // Recorded, not followed.
+            FileType::Symlink => return self.entry(parent, name, path, depth),
+            _ => return,
+        }
+        if depth >= MAX_DEPTH {
+            return self.record(path, Entry::Unchecked);
+        }
+        let Ok(directory) = open_directory(parent, name) else {
+            return self.record(path, Entry::Unchecked);
+        };
+        if rfs::statat(&directory, "HEAD", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+            return self.git_dir(&directory, &path, depth + 1);
+        }
+        let Ok(Some(names)) = list(&directory, self.remaining) else {
+            return self.record(path, Entry::Unchecked);
+        };
+        self.remaining -= names.len();
+        for child in names {
+            self.nested(&directory, &child, path.join(&child), depth + 1);
+        }
     }
 
     /// When `.git` is missing or invalid, Git takes the project itself for a
@@ -318,8 +360,21 @@ impl GitExecWatch {
         })
     }
 
-    /// Call after the session, however it ended. Silent when nothing changed.
-    pub(crate) fn report<W: std::io::Write>(self, notices: &mut LaunchNotices<W>) -> Result<()> {
+    /// Call after the session, however it ended. Silent when the guest has
+    /// stopped and nothing changed.
+    pub(crate) fn report<W: std::io::Write>(
+        self,
+        may_still_run: bool,
+        notices: &mut LaunchNotices<W>,
+    ) -> Result<()> {
+        if may_still_run {
+            notices.emit(format!(
+                "==> WARNING: could not conclusively check Git hooks and config in {}: the \
+                 sandbox is not confirmed stopped and may still change them. Make sure it is \
+                 stopped, then review them before you use Git in this project.",
+                crate::one_line::path(&self.project_dir)
+            ))?;
+        }
         let after = match Snapshot::take(&self.project_dir) {
             Ok(after) => after,
             Err(error) => {

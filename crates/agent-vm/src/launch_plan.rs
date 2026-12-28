@@ -2617,6 +2617,8 @@ mod tests {
 
         let printed = recording.finish().join("\n");
         assert!(printed.contains(r#"".git/hooks/pre-commit""#), "{printed}");
+        // No sandbox was created, so none can still be running.
+        assert!(!printed.contains("not confirmed stopped"), "{printed}");
     }
 
     /// R8: the common SDK-return boundary releases the image barrier and closes

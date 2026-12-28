@@ -23,8 +23,55 @@ fn report(project: &Path, session: impl FnOnce(&Path)) -> String {
     let watch = GitExecWatch::start(project).unwrap();
     session(project);
     let mut output = Vec::new();
-    watch.report(&mut LaunchNotices::new(&mut output)).unwrap();
+    watch
+        .report(false, &mut LaunchNotices::new(&mut output))
+        .unwrap();
     String::from_utf8(output).unwrap()
+}
+
+#[test]
+fn a_guest_not_confirmed_stopped_is_warned_about_even_without_a_change() {
+    let project = project();
+    let watch = GitExecWatch::start(project.path()).unwrap();
+    let mut output = Vec::new();
+    watch
+        .report(true, &mut LaunchNotices::new(&mut output))
+        .unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("could not conclusively check"), "{output}");
+    assert!(output.contains("not confirmed stopped"), "{output}");
+}
+
+#[test]
+fn submodule_and_worktree_git_directories_are_watched() {
+    let project = project();
+    let git = project.path().join(".git");
+    // A submodule whose name has a slash, with a nested one.
+    let outer = git.join("modules/vendor/lib");
+    let inner = outer.join("modules/inner");
+    let worktree = git.join("worktrees/topic");
+    for directory in [&outer, &inner, &worktree] {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(directory.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+    fs::write(outer.join("config"), "[core]\n").unwrap();
+
+    let output = report(project.path(), |_| {
+        fs::write(outer.join("config"), "[core]\nfsmonitor=x\n").unwrap();
+        fs::create_dir(inner.join("hooks")).unwrap();
+        fs::write(inner.join("hooks/post-checkout"), "x").unwrap();
+        fs::write(worktree.join("config.worktree"), "x").unwrap();
+        fs::write(outer.join("index"), "other state").unwrap();
+    });
+    assert_eq!(
+        rows(&output),
+        [
+            r#"changed ".git/modules/vendor/lib/config""#,
+            r#"added ".git/modules/vendor/lib/modules/inner/hooks""#,
+            r#"added ".git/modules/vendor/lib/modules/inner/hooks/post-checkout""#,
+            r#"added ".git/worktrees/topic/config.worktree""#,
+        ]
+    );
 }
 
 /// The `label "path"` rows of a report.

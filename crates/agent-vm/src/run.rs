@@ -1048,6 +1048,7 @@ async fn boot(
     // observes that function: barrier release, credential close, render, image
     // gate and the mandatory handoff after a successful create are guarded
     // there.
+    let sandbox_created = result.is_ok();
     let status = hand_off_created(
         result,
         image_barrier,
@@ -1088,10 +1089,11 @@ async fn boot(
         HostIo::stdio(),
     )
     .await;
-    // However the session ended. A blocking write is safe: the sandbox is torn
-    // down and the signal handlers are gone, so a stalled stderr can be
+    // However the session ended. A blocking write is safe: teardown has had its
+    // turn and the signal handlers are gone, so a stalled stderr can be
     // interrupted.
-    let reported = git_watch.report(notices);
+    let may_still_run = sandbox_created && !live.guest_stopped();
+    let reported = git_watch.report(may_still_run, notices);
     // The snapshot guard still checks host credentials on every return.
     match (status, reported) {
         (status, Ok(())) => status,

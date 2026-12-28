@@ -166,6 +166,8 @@ pub(crate) struct LiveSession {
     /// the handle never waits on `op_lock`.
     attach_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     finished: AtomicBool,
+    /// Teardown saw the guest stop. Until then it may still write to the host.
+    guest_stopped: AtomicBool,
     /// A test-only observer of this session's real boundary calls. Shared behind
     /// an `Arc` so a spawned attach task's submitter observes the same installed
     /// observer as the notifier/finish hooks. Absent from every production build.
@@ -393,6 +395,7 @@ impl LiveSession {
                     following: Mutex::new(None),
                     attach_task: Mutex::new(None),
                     finished: AtomicBool::new(false),
+                    guest_stopped: AtomicBool::new(false),
                     #[cfg(test)]
                     observer: Arc::new(Mutex::new(None)),
                     #[cfg(test)]
@@ -422,6 +425,7 @@ impl LiveSession {
                     following: Mutex::new(None),
                     attach_task: Mutex::new(None),
                     finished: AtomicBool::new(false),
+                    guest_stopped: AtomicBool::new(false),
                     #[cfg(test)]
                     observer: Arc::new(Mutex::new(None)),
                     #[cfg(test)]
@@ -441,6 +445,7 @@ impl LiveSession {
                 following: Mutex::new(None),
                 attach_task: Mutex::new(None),
                 finished: AtomicBool::new(false),
+                guest_stopped: AtomicBool::new(false),
                 #[cfg(test)]
                 observer: Arc::new(Mutex::new(None)),
                 #[cfg(test)]
@@ -552,6 +557,11 @@ impl LiveSession {
                 narrowing,
             )
         })
+    }
+
+    /// Whether a teardown step saw the guest stop.
+    pub(crate) fn guest_stopped(&self) -> bool {
+        self.guest_stopped.load(Ordering::SeqCst)
     }
 
     /// The session's own ID. Read by the teardown tests and by any caller that
@@ -2306,10 +2316,20 @@ impl<'a, S: crate::teardown::ExecTeardown> LaunchTeardown<'a, S> {
     }
 }
 
+impl<S: crate::teardown::ExecTeardown> LaunchTeardown<'_, S> {
+    /// Record a step whose success means the guest has stopped.
+    fn confirm_stopped(&self, step: Result<()>) -> Result<()> {
+        if step.is_ok() {
+            self.live.guest_stopped.store(true, Ordering::SeqCst);
+        }
+        step
+    }
+}
+
 impl<S: crate::teardown::ExecTeardown> crate::teardown::ExecTeardown for LaunchTeardown<'_, S> {
     async fn stop_and_wait(&self) -> Result<()> {
         self.stop_resources().await;
-        crate::teardown::ExecTeardown::stop_and_wait(self.sandbox).await
+        self.confirm_stopped(crate::teardown::ExecTeardown::stop_and_wait(self.sandbox).await)
     }
     async fn stop_only(&self) -> Result<()> {
         self.stop_resources().await;
@@ -2317,11 +2337,12 @@ impl<S: crate::teardown::ExecTeardown> crate::teardown::ExecTeardown for LaunchT
     }
     async fn kill_with_timeout(&self, timeout: Duration) -> Result<()> {
         self.stop_resources().await;
-        crate::teardown::ExecTeardown::kill_with_timeout(self.sandbox, timeout).await
+        let killed = crate::teardown::ExecTeardown::kill_with_timeout(self.sandbox, timeout).await;
+        self.confirm_stopped(killed)
     }
     async fn wait(&self) -> Result<()> {
         self.stop_resources().await;
-        crate::teardown::ExecTeardown::wait(self.sandbox).await
+        self.confirm_stopped(crate::teardown::ExecTeardown::wait(self.sandbox).await)
     }
     async fn remove(&self) -> Result<()> {
         // Repeated on purpose: a cancelled or timed-out earlier hook must not leave a
