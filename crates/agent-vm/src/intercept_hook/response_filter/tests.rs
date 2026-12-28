@@ -43,11 +43,14 @@ impl Upstream {
 
     /// Run the real forwarder and split what the guest would receive.
     fn forward(&self, request_headers: &str) -> (String, Vec<u8>) {
+        self.get("/repos/allowed/repo", request_headers)
+    }
+
+    fn get(&self, path: &str, request_headers: &str) -> (String, Vec<u8>) {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = state_dir_with_gh(dir.path());
-        let request = format!(
-            "GET /repos/allowed/repo HTTP/1.1\r\nHost: api.github.com\r\n{request_headers}\r\n"
-        );
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: api.github.com\r\n{request_headers}\r\n");
         let response = forward_github_api_with(
             request.as_bytes(),
             &["allowed/repo".to_string()],
@@ -70,7 +73,11 @@ impl Upstream {
     }
 
     fn assert_untouched(&self) {
-        let (head, body) = self.forward("");
+        self.assert_untouched_at("/repos/allowed/repo");
+    }
+
+    fn assert_untouched_at(&self, path: &str) {
+        let (head, body) = self.get(path, "");
         assert!(head.starts_with(&format!("HTTP/1.1 {} ", self.status)));
         assert_eq!(body, self.body);
         for (name, value) in &self.headers {
@@ -170,24 +177,110 @@ fn leaves_a_response_without_a_token_byte_identical() {
     Upstream::new(304, &[("etag", "\"abc\"")], "").assert_untouched();
 }
 
+const FILE_TYPES: [&str; 6] = [
+    "application/vnd.github.raw+json; charset=utf-8",
+    "application/vnd.github.v3.raw+json",
+    "application/vnd.github.html+json; charset=utf-8",
+    "application/vnd.github.v3.html+json",
+    "application/vnd.github.v3.raw; charset=utf-8",
+    "application/octet-stream",
+];
+
 #[test]
-fn passes_non_json_media_types_unread() {
-    let body = repository_body();
+fn forwards_file_downloads_unread() {
+    for path in [
+        "/repos/allowed/repo/contents/README.md",
+        "/repos/allowed/repo/contents/a%20dir/caf%C3%A9.json?ref=main",
+        "/repos/allowed/repo/contents/100%25.json",
+        "/repos/allowed/repo/readme",
+        "/repos/allowed/repo/readme/docs",
+        "/repos/allowed/repo/license",
+        "/repos/allowed/repo/git/blobs/0123abc",
+    ] {
+        for media_type in FILE_TYPES {
+            // A repository's own JSON file may use the key.
+            Upstream::new(200, &[("content-type", media_type)], repository_body())
+                .assert_untouched_at(path);
+        }
+    }
+}
+
+#[test]
+fn redacts_a_file_media_type_outside_a_plain_file_endpoint() {
+    for path in [
+        "/repos/allowed/repo",
+        "/repos/allowed/repo/forks",
+        "/repos/allowed/repo/contents",
+        "/repos/allowed/repo/contents/",
+        "/repos/allowed/repo/contents//a",
+        "/repos/allowed/repo//contents/a",
+        "/repos/allowed/repo/contents/./a",
+        "/repos/allowed/repo/contents/a%252e",
+        "/repos/allowed/repo/Contents/a",
+        "/repos/allowed/repo/cont%65nts/a",
+        "/repos/allowed/repo/pulls?x=/contents/a",
+        "/repos/allowed/repo/git/blobs/a/b",
+    ] {
+        for media_type in FILE_TYPES {
+            let upstream = Upstream::new(200, &[("content-type", media_type)], repository_body());
+            let (_, got) = upstream.get(path, "");
+            assert!(
+                !String::from_utf8(got).unwrap().contains(TOKEN),
+                "{path} {media_type}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_a_get_of_an_unambiguous_path_serves_file_bytes() {
+    let path = "/repos/allowed/repo/contents/a";
+    assert!(serves_file_bytes("GET", path));
+    assert!(!serves_file_bytes("PUT", path));
+    // The forwarder rejects these before the filter sees them.
+    for path in [
+        "/repos/allowed/repo/contents/../a",
+        "/repos/allowed/repo/contents/%2e%2e",
+        "/repos/allowed/repo/contents/a%2Fb",
+        "/repos/allowed/repo/contents/a%5cb",
+    ] {
+        assert!(!serves_file_bytes("GET", path), "{path}");
+    }
+}
+
+#[test]
+fn redacts_json_mislabelled_as_another_type_even_when_gzipped() {
+    for media_type in ["text/plain", "application/vnd.github.diff"] {
+        let upstream = Upstream::new(
+            200,
+            &[("content-type", media_type), ("content-encoding", "gzip")],
+            gzip(repository_body().as_bytes()),
+        );
+        let (head, got) = upstream.forward("Accept-Encoding: gzip\r\n");
+        assert!(!String::from_utf8(got).unwrap().contains(TOKEN));
+        assert!(!head.contains("content-encoding"), "{head}");
+    }
+}
+
+#[test]
+fn forwards_other_media_types_that_are_not_json_as_they_came() {
+    let diff = format!("+{}\n", repository_body());
     for media_type in [
         "text/html; charset=utf-8",
         "application/zip",
-        "application/octet-stream",
         "application/vnd.github.diff; charset=utf-8",
         "application/vnd.github.patch; charset=utf-8",
         "application/vnd.github.sha; charset=utf-8",
-        // A file's own bytes, despite the suffix: a `.md` file is not JSON.
-        "application/vnd.github.raw+json; charset=utf-8",
-        "application/vnd.github.v3.raw; charset=utf-8",
-        "application/vnd.github.html+json; charset=utf-8",
     ] {
-        Upstream::new(200, &[("content-type", media_type)], body.clone()).assert_untouched();
+        Upstream::new(200, &[("content-type", media_type)], diff.clone()).assert_untouched();
+        Upstream::new(
+            200,
+            &[("content-type", media_type), ("content-encoding", "gzip")],
+            gzip(diff.as_bytes()),
+        )
+        .assert_untouched();
     }
-    // Not even decompressed: this is not gzip at all.
+    // Being undecodable is not grounds to withhold these.
     Upstream::new(
         200,
         &[
@@ -287,7 +380,10 @@ fn withholds_a_json_response_it_cannot_inspect() {
     }
 
     // A range holding the token alone is valid JSON.
-    Upstream::new(206, &[("content-type", JSON_TYPE)], format!("\"{TOKEN}\"")).assert_withheld();
+    for media_type in [JSON_TYPE, "text/plain"] {
+        Upstream::new(206, &[("content-type", media_type)], format!("\"{TOKEN}\""))
+            .assert_withheld();
+    }
     for media_type in [
         "application/javascript; charset=utf-8",
         "text/javascript",

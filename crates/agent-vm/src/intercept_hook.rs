@@ -1259,7 +1259,7 @@ fn forward_github_api_with(
         resp.body.len() <= MAX_UPSTREAM_RESPONSE_BYTES,
         "upstream response body exceeds the {MAX_UPSTREAM_RESPONSE_BYTES}-byte limit"
     );
-    let resp = match response_filter::redact(resp) {
+    let resp = match response_filter::redact(resp, method, &path) {
         Ok(resp) => resp,
         Err(why) => {
             return http::Response::error(

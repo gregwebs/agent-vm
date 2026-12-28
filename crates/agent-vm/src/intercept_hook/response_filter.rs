@@ -1,9 +1,10 @@
 //! Keeps GitHub's `temp_clone_token`, a live clone credential that repository
 //! objects carry, out of every `api.github.com` response the guest receives.
 //!
-//! A response that cannot be inspected is withheld rather than forwarded. Only
-//! media types that cannot be an API object skip inspection, so archives, raw
-//! files, diffs and logs are never parsed or decompressed.
+//! The guest picks `Accept`, so a response's media type alone never proves it is
+//! not an API object. Only the endpoints that serve a file's bytes are trusted
+//! with it. Elsewhere a JSON response that cannot be inspected is withheld, and
+//! any other media type is redacted if its body turns out to be JSON.
 
 use std::io::Read as _;
 
@@ -35,17 +36,50 @@ pub(super) fn upstream_accept_encoding<'a>(guest: impl Iterator<Item = &'a str>)
     if accepts_gzip { "gzip" } else { "identity" }
 }
 
+/// How far a response is inspected.
+#[derive(Clone, Copy)]
+enum Inspection {
+    /// A file's bytes: forwarded unread.
+    Skip,
+    /// Labelled as something other than JSON. Redacted if it parses as JSON,
+    /// and forwarded as it came otherwise.
+    IfJson,
+    /// Could be an API object: withheld if it cannot be inspected.
+    Required,
+}
+
 /// Return `response` with every `temp_clone_token` value replaced by `null`.
 ///
 /// A response without one comes back byte-identical, still compressed. A
 /// rewritten one is sent uncompressed. `Err` means the response must not reach
-/// the guest.
-pub(super) fn redact(mut response: UpstreamResponse) -> Result<UpstreamResponse> {
-    if response.body.is_empty() || !needs_inspection(&response.headers)? {
+/// the guest. `method` and `target` are those of the upstream request.
+pub(super) fn redact(
+    mut response: UpstreamResponse,
+    method: &str,
+    target: &str,
+) -> Result<UpstreamResponse> {
+    if response.body.is_empty() {
+        return Ok(response);
+    }
+    let inspection = inspection(&response.headers, serves_file_bytes(method, target))?;
+    if matches!(inspection, Inspection::Skip) {
         return Ok(response);
     }
     // A range can cut out the token alone, which parses as a harmless string.
-    anyhow::ensure!(response.status != 206, "partial JSON response");
+    anyhow::ensure!(response.status != 206, "partial response");
+    match (redacted_body(&response), inspection) {
+        (Ok(Some(redacted)), _) => {
+            response.body = redacted;
+            describe_rewritten_body(&mut response.headers);
+        }
+        (Err(why), Inspection::Required) => return Err(why),
+        _ => {}
+    }
+    Ok(response)
+}
+
+/// The decoded body with the credential nulled, or `None` if it holds none.
+fn redacted_body(response: &UpstreamResponse) -> Result<Option<Vec<u8>>> {
     let decoded;
     let body = match content_encoding(&response.headers)? {
         Encoding::Identity => &response.body,
@@ -54,11 +88,32 @@ pub(super) fn redact(mut response: UpstreamResponse) -> Result<UpstreamResponse>
             &decoded
         }
     };
-    if let Some(redacted) = null_credential_values(body)? {
-        response.body = redacted;
-        describe_rewritten_body(&mut response.headers);
-    }
-    Ok(response)
+    null_credential_values(body)
+}
+
+/// Whether `target` is a REST endpoint that returns a file's own bytes or its
+/// rendering. Only a plain spelling of the route counts, so that no server-side
+/// normalization can turn a match into another route.
+fn serves_file_bytes(method: &str, target: &str) -> bool {
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    let segments: Vec<&str> = path.split('/').collect();
+    let plain = |segment: &&str| {
+        let decoded: Vec<u8> = percent_encoding::percent_decode_str(segment).collect();
+        let twice: Vec<u8> = percent_encoding::percent_decode(&decoded).collect();
+        !matches!(decoded.as_slice(), b"" | b"." | b"..")
+            && !decoded.iter().any(|byte| b"/\\".contains(byte))
+            // A second round of decoding would read it differently.
+            && twice == decoded
+    };
+    method == "GET"
+        && segments.iter().skip(1).all(plain)
+        && matches!(
+            segments.as_slice(),
+            ["", "repos", _, _, "contents", _, ..]
+                | ["", "repos", _, _, "readme", ..]
+                | ["", "repos", _, _, "license"]
+                | ["", "repos", _, _, "git", "blobs", _]
+        )
 }
 
 fn header_values<'a>(
@@ -71,9 +126,9 @@ fn header_values<'a>(
         .map(|(_, value)| value.as_str())
 }
 
-/// Whether the body could be a GitHub API object. A missing or repeated
-/// `Content-Type` proves nothing, so those are inspected too.
-fn needs_inspection(headers: &[(String, String)]) -> Result<bool> {
+/// A missing or repeated `Content-Type` proves nothing, so it requires
+/// inspection even on a file endpoint.
+fn inspection(headers: &[(String, String)], file_endpoint: bool) -> Result<Inspection> {
     let types: Vec<String> = header_values(headers, "content-type")
         .map(|value| {
             let essence = value.split(';').next().unwrap_or("");
@@ -90,15 +145,20 @@ fn needs_inspection(headers: &[(String, String)]) -> Result<bool> {
     );
     Ok(match types.as_slice() {
         [only] if !only.is_empty() => {
-            only.ends_with("/json") || only.ends_with("+json") && !is_file_rendering(only)
+            let json = only.ends_with("/json") || only.ends_with("+json");
+            match (file_endpoint, json) {
+                (true, false) => Inspection::Skip,
+                (true, true) if is_file_rendering(only) => Inspection::Skip,
+                (false, false) => Inspection::IfJson,
+                (_, true) => Inspection::Required,
+            }
         }
-        _ => true,
+        _ => Inspection::Required,
     })
 }
 
 /// GitHub labels a file's own bytes, and its HTML rendering, with these media
-/// types even when they end in `+json`. API objects requested with the same
-/// `Accept` come back as `application/json`.
+/// types even when they end in `+json`.
 fn is_file_rendering(media_type: &str) -> bool {
     let Some(rest) = media_type.strip_prefix("application/vnd.github.") else {
         return false;
