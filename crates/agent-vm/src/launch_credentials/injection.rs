@@ -6,7 +6,7 @@ use microsandbox::sandbox::SandboxBuilder;
 use microsandbox_network::builder::NetworkBuilder;
 
 use super::provisioning::CredsState;
-use crate::credential_provider::{self, CredentialProvider, ProviderSet};
+use crate::credential_provider::{self, AUTHORIZATION_ONLY, CredentialProvider, ProviderSet};
 use crate::credential_resolver::{LaunchCredentials, ReadyCredential};
 use crate::secrets;
 
@@ -82,6 +82,7 @@ struct FileSecret {
     placeholder: String,
     path: PathBuf,
     hosts: Vec<&'static str>,
+    header_fields: &'static [&'static str],
 }
 
 #[derive(Clone, Copy)]
@@ -162,6 +163,7 @@ impl Plan {
                         placeholder: spec.placeholder.into(),
                         path: path.to_path_buf(),
                         hosts,
+                        header_fields: spec.header_fields,
                     });
                     if let Some((host, path)) = spec.oauth_token_route {
                         routes.push(Route {
@@ -192,6 +194,10 @@ impl Plan {
                                 secrets::GITHUB_RAW_HOST,
                                 secrets::GITHUB_OBJECTS_HOST,
                             ],
+                            // The hook strips only `Authorization` from
+                            // unapproved repositories, after substitution
+                            // (#1013).
+                            header_fields: AUTHORIZATION_ONLY,
                         });
                         for method in API_METHODS {
                             routes.push(Route {
@@ -227,6 +233,7 @@ impl Plan {
                 placeholder: provider.placeholder.into(),
                 path: path.clone(),
                 hosts: vec![provider.host],
+                header_fields: provider.header_fields,
             });
         }
 
@@ -321,13 +328,10 @@ impl Plan {
                     .env(secret.env_var)
                     .file(secret.path)
                     .placeholder(secret.placeholder)
-                    // 0.7.4 folds Basic-auth substitution into the header
-                    // scope: `headers` now governs both a plain header and an
-                    // `Authorization: Basic ...` line. agent-vm's per-secret
-                    // `basic_auth` opt-in is gone with it; every secret here
-                    // substitutes in headers only on its allow-listed hosts
+                    // Each secret substitutes only in its own header fields,
+                    // which includes decoding `Authorization: Basic`
                     // (ADR-0026).
-                    .substitute_in_headers(true)
+                    .substitute_in_header_fields(secret.header_fields.iter().copied())
                     .substitute_in_query(false)
                     .substitute_in_body(false)
                     .require_tls_identity(true);
@@ -432,6 +436,8 @@ fn intercepted_ports_with(
 
 #[cfg(test)]
 mod tests {
+    mod header_scope;
+
     use std::path::PathBuf;
 
     use microsandbox_network::{
@@ -1082,6 +1088,7 @@ mod tests {
                 .collect(),
             gh_token_file: Some(file("gh")),
             copilot_token_file: Some(file("copilot")),
+            antigravity_token_file: Some(file("antigravity")),
             ..CredsState::default()
         };
         let inputs = Inputs {

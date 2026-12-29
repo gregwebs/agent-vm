@@ -30,6 +30,14 @@ Every security boundary that limits where a secret value can go stays unchanged:
 - **TLS identity:** Every built-in secret keeps `require_tls_identity`, so plain
   HTTP never receives a value. Passthrough still forwards the placeholder there.
 - **Query and body scopes:** Both remain disabled.
+- **Header fields:** Each built-in secret is substituted only in the fields its
+  clients authenticate with: `Authorization`, plus `x-api-key` for
+  Anthropic-protocol OpenCode providers (`kimi-for-coding`). Elsewhere the
+  placeholder is forwarded unchanged. Basic decoding applies only if
+  `Authorization` is listed. An empty list means every field, so each secret
+  must name at least one. This matters most for GitHub: the intercept hook runs
+  after substitution and strips only `Authorization` from unapproved
+  repositories.
 - **Refusal diagnostics:** On refusal, the engine returns `403` (`code:
   secret_policy_denied`) naming the credential env var (or `"a credential"` when
   masked), placeholder location, destination, and reason, and writes those
@@ -57,7 +65,9 @@ unaffected.
 ## Consequences
 
 - All built-in secrets in `credential_provider.rs` and
-  `launch_credentials::injection` share one `headers`-only shape.
+  `launch_credentials::injection` share one `headers`-only shape, restricted to
+  named fields. A client that sends a placeholder in another field
+  authenticates with the placeholder and is refused upstream.
 - `launch_credentials::injection::tests` pins host-scoped, TLS-bound Basic
   substitution and cross-secret isolation against the vendored `SecretsHandler`.
 - If upstream reintroduces a separate Basic scope later, these tests preserve
