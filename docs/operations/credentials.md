@@ -35,7 +35,7 @@ Approval grants day-to-day work on the repository, not administration ([ADR-0095
 |---|---|---|
 | `git` clone, fetch, push | yes | yes |
 | Contents, commits, branches, tags, git data | yes | yes; not branch protection or branch rename |
-| Issues, comments, labels, milestones | yes | yes |
+| Issues, comments, labels, milestones | yes | yes; not dependencies or related issues |
 | Pull requests, reviews, merge | yes | yes; not review dismissal |
 | Check runs, check suites, commit statuses | yes | yes |
 | Releases | yes | yes |
@@ -47,11 +47,11 @@ Every other REST route gets a `403` that names it, and all GraphQL mutations are
 
 This limits routes, not what the token may do on them: an admin token can still bypass branch protection when it pushes or merges. Use a [fine-grained token](https://github.com/settings/personal-access-tokens) limited to the repositories you approve, with read and write on Contents, Issues, Pull requests, Actions and Commit statuses, and no Administration permission. `gh` prefers `GH_TOKEN` over its stored login:
 
-Linking issues (sub-issues, dependencies, related issues) takes a global issue ID in the request body, which the proxy does not check. A guest could link an issue from an unapproved repository that the token can see, then read it, body included, through the approved repository. GitHub requires a sub-issue to have the same repository owner; its API description states no limit for the others. A fine-grained token limits which repositories are exposed.
-
 ```bash
 GH_TOKEN="$MY_FINE_GRAINED_TOKEN" agent-vm claude
 ```
+
+Issue dependencies (`blocked_by`) and related issues (`relates_to`) are read-only: a write names the other issue by global ID, which could expose an issue from an unapproved repository. Set these links on the host. Sub-issue writes are allowed and carry the same risk for repositories of the same owner; a fine-grained token limits which are exposed.
 
 ### Agent notes (`pi`, `dsh`, `agy`)
 

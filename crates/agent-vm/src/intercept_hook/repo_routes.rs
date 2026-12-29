@@ -81,7 +81,9 @@ const WRITE_ROUTES: &[(&str, &str)] = &[
     ("DELETE", "comments/*"),
     ("POST", "comments/*/reactions"),
     ("DELETE", "comments/*/reactions/*"),
-    // issues
+    // issues. `dependencies/blocked_by` and `relates_to` are read-only: a write
+    // names the other issue by global ID, so it could pull an issue from an
+    // unapproved repository into this one's reads.
     ("POST", "issues"),
     ("PATCH", "issues/*"),
     ("POST", "issues/*/comments"),
@@ -98,13 +100,9 @@ const WRITE_ROUTES: &[(&str, &str)] = &[
     ("POST", "issues/*/sub_issues"),
     ("PATCH", "issues/*/sub_issues/priority"),
     ("DELETE", "issues/*/sub_issue"),
-    ("POST", "issues/*/dependencies/blocked_by"),
-    ("DELETE", "issues/*/dependencies/blocked_by/*"),
     ("POST", "issues/*/issue-field-values"),
     ("PUT", "issues/*/issue-field-values"),
     ("DELETE", "issues/*/issue-field-values/*"),
-    ("POST", "issues/*/relates_to"),
-    ("DELETE", "issues/*/relates_to/*"),
     ("POST", "issues/*/suggestions/*/approve"),
     ("POST", "issues/*/suggestions/*/dismiss"),
     ("POST", "issues/*/artifacts"),

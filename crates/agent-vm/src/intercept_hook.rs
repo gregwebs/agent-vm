@@ -2030,9 +2030,8 @@ mod tests {
             ("POST", "/issues/7/comments"),
             ("POST", "/issues/7/labels"),
             ("POST", "/issues/7/sub_issues"),
-            ("POST", "/issues/7/dependencies/blocked_by"),
-            ("POST", "/issues/7/relates_to"),
-            ("DELETE", "/issues/7/relates_to/9"),
+            ("GET", "/issues/7/dependencies/blocked_by"),
+            ("GET", "/issues/7/relates_to"),
             ("POST", "/issues/7/suggestions/9/approve"),
             ("PATCH", "/issues/7/artifacts/1"),
             ("PUT", "/pulls/7/artifacts/report"),
@@ -2138,6 +2137,11 @@ mod tests {
             ("POST", "/actions/runs/5/approve"),
             ("POST", "/actions/runs/5/pending_deployments"),
             ("PUT", "/pulls/7/reviews/9/dismissals"),
+            // The body names the other issue by global ID, in any repository.
+            ("POST", "/issues/7/dependencies/blocked_by"),
+            ("DELETE", "/issues/7/dependencies/blocked_by/9"),
+            ("POST", "/issues/7/relates_to"),
+            ("DELETE", "/issues/7/relates_to/9"),
         ] {
             assert_route_denied(method, &format!("/repos/allowed/repo{route}"));
         }
