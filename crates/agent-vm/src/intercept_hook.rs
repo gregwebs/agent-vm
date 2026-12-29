@@ -1702,7 +1702,7 @@ fn set_connection_close(request: &[u8]) -> Vec<u8> {
     out
 }
 
-fn strip_authorization_from_request(request: &[u8]) -> Vec<u8> {
+pub(crate) fn strip_authorization_from_request(request: &[u8]) -> Vec<u8> {
     let hdr_end = match request.windows(4).position(|w| w == b"\r\n\r\n") {
         Some(p) => p,
         None => return request.to_vec(), // malformed; pass through

@@ -232,10 +232,6 @@
       {
         "kind": "secret_violation_action",
         "guest_env": "MSB_AGENT_VM_ANTHROPIC_UNUSED"
-      },
-      {
-        "kind": "secret_header_fields",
-        "guest_env": "MSB_AGENT_VM_ANTHROPIC_UNUSED"
       }
     ]
   },
@@ -464,6 +460,9 @@
           ],
           "substitution": {
             "headers": true,
+            "header_fields": [
+              "authorization"
+            ],
             "query": false,
             "body": false
           },
