@@ -11000,12 +11000,12 @@ mod tests {
     /// on the operator's filesystem.
     #[test]
     fn documented_tool_mount_catalog_preserves_shipped_nonmount_fields() {
-        const USAGE: &str = include_str!("../../../docs/operations/mounts.md");
+        const GUIDE: &str = include_str!("../../../docs/operations/mounts.md");
         const START: &str = "<!-- tool-mount-catalog -->";
         const END: &str = "<!-- /tool-mount-catalog -->";
-        let start = USAGE.find(START).expect("the documented catalog marker") + START.len();
-        let end = start + USAGE[start..].find(END).expect("the closing marker");
-        let block = USAGE[start..end].trim();
+        let start = GUIDE.find(START).expect("the documented catalog marker") + START.len();
+        let end = start + GUIDE[start..].find(END).expect("the closing marker");
+        let block = GUIDE[start..end].trim();
         // The markers wrap one fenced TOML block; strip the fence so the assertion
         // below is about the catalog alone.
         let block = block
@@ -11014,9 +11014,11 @@ mod tests {
             .strip_suffix("```")
             .expect("the fenced block is closed")
             .trim();
-        let _: toml::Table = block
+        let table: toml::Table = block
             .parse()
             .unwrap_or_else(|error| panic!("the documented catalog is not TOML: {error}"));
+        // The assertions below read only the per-tool mounts.
+        assert!(!table.contains_key("mounts"), "no every-launch mounts");
 
         let f = Fixture::new();
         f.user(block);
@@ -11072,55 +11074,43 @@ mod tests {
         }
         // The mounts are the intended difference: the six agent tools select the
         // `agent` set, Pi adds the fork, and the declared shell's wildcard inherits
-        // all of them.
+        // all of them. The exact lists, with modes, keep the copyable catalog free
+        // of credential mounts and writable host binds (#1014).
         let catalog = report.catalog().unwrap();
-        let agent = |name: &str| guest_mounts(catalog, name);
+        // (guest, read-only, fork)
+        let mounts = |name: &str| -> Vec<(String, bool, bool)> {
+            entry_mounts(catalog, name)
+                .into_iter()
+                .map(|(_, guest, read_only, fork)| (guest, read_only, fork))
+                .collect()
+        };
+        let agent_set = [
+            ("/synthetic-home/.agents".to_string(), true, false),
+            ("/synthetic-home/.agents/skills".to_string(), true, false),
+        ];
         for name in ["dsh", "codex", "opencode", "claude", "copilot"] {
-            assert_eq!(
-                agent(name),
-                [
-                    "/synthetic-home/.agents",
-                    "/synthetic-home/.agents/skills",
-                    "/synthetic-home/.config/github-app"
-                ],
-                "{name}"
-            );
+            assert_eq!(mounts(name), agent_set, "{name}");
         }
-        assert_eq!(
-            agent("pi"),
-            [
-                "/synthetic-home/.agents",
-                "/synthetic-home/.agents/skills",
-                "/synthetic-home/.config/github-app",
-                "/synthetic-home/.pi",
-            ]
-        );
+        let mut with_fork = agent_set.to_vec();
+        with_fork.push(("/synthetic-home/.pi".to_string(), false, true));
+        assert_eq!(mounts("pi"), with_fork);
         // The affordance is the shipped fallback (E3: a user-declared `shell` stays
         // qualified), and the documented `default_tools` header is what grants it
         // the agent set and the Pi fork.
         assert!(catalog.has_shell_fallback());
-        let shell = agent("shell");
-        assert!(
-            shell.contains(&"/synthetic-home/.pi".to_string()),
-            "{shell:?}"
-        );
-        assert!(
-            shell.contains(&"/synthetic-home/.agents".to_string()),
-            "{shell:?}"
-        );
-        // Client-visible mounts only: the set's read-only leaf keeps its mode.
-        let read_only = entry_of(catalog, "codex")
-            .mounts()
-            .requests()
-            .find(|request| request.mount.guest.ends_with("github-app"))
-            .map(|request| {
-                matches!(
-                    request.mount.policy,
-                    crate::mount::MountPolicy::BindReadOnly { .. }
-                )
-            })
-            .expect("the read-only leaf is selected");
-        assert!(read_only);
+        assert_eq!(mounts("shell"), with_fork);
+
+        // The shorter examples repeat the set and must not drift from it.
+        for (doc, copies) in [(GUIDE, 2), (include_str!("../../../USAGE.md"), 1)] {
+            let sets: Vec<&str> = doc
+                .lines()
+                .filter(|line| line.starts_with("agent = "))
+                .collect();
+            assert_eq!(
+                sets,
+                vec![r#"agent = ["~/.agents:ro", "~/.agents/skills:ro"]"#; copies]
+            );
+        }
     }
 
     // -- fixture helpers ---------------------------------------------------

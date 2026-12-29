@@ -160,11 +160,23 @@ pub const COPILOT_TOKEN_PLACEHOLDER: &str = "msb-copilot-placeholder-v2";
 pub const ANTIGRAVITY_ACCESS_PLACEHOLDER: &str = "msb-antigravity-placeholder-a-v1";
 pub const ANTIGRAVITY_REFRESH_PLACEHOLDER: &str = "msb-antigravity-placeholder-r-v1";
 
+/// Header fields for a secret whose clients authenticate with `Authorization`.
+///
+/// Every built-in secret names its fields: substituting in any header lets a
+/// guest move the real value into one the hook does not strip or the upstream
+/// echoes. The SDK reads an empty list as "every field".
+pub(crate) const AUTHORIZATION_ONLY: &[&str] = &["authorization"];
+
+/// For Anthropic-protocol providers, whose clients send an API key in
+/// `x-api-key`.
+const ANTHROPIC_API_KEY_HEADERS: &[&str] = &["authorization", "x-api-key"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpencodeApiProvider {
     pub id: &'static str,
     pub placeholder: &'static str,
     pub host: &'static str,
+    pub header_fields: &'static [&'static str],
 }
 
 impl OpencodeApiProvider {
@@ -181,36 +193,43 @@ pub const OPENCODE_API_PROVIDERS: [OpencodeApiProvider; 7] = [
         id: "zai",
         placeholder: "msb-zai-placeholder-k-v1",
         host: "api.z.ai",
+        header_fields: AUTHORIZATION_ONLY,
     },
     OpencodeApiProvider {
         id: "zai-coding-plan",
         placeholder: "msb-zai-coding-placeholder-k-v1",
         host: "api.z.ai",
+        header_fields: AUTHORIZATION_ONLY,
     },
     OpencodeApiProvider {
         id: "zhipuai",
         placeholder: "msb-zhipuai-placeholder-k-v1",
         host: "open.bigmodel.cn",
+        header_fields: AUTHORIZATION_ONLY,
     },
     OpencodeApiProvider {
         id: "zhipuai-coding-plan",
         placeholder: "msb-zhipuai-coding-placeholder-k-v1",
         host: "open.bigmodel.cn",
+        header_fields: AUTHORIZATION_ONLY,
     },
     OpencodeApiProvider {
         id: "kimi-for-coding",
         placeholder: "msb-kimi-coding-placeholder-k-v1",
         host: "api.kimi.com",
+        header_fields: ANTHROPIC_API_KEY_HEADERS,
     },
     OpencodeApiProvider {
         id: "moonshotai",
         placeholder: "msb-moonshot-placeholder-k-v1",
         host: "api.moonshot.ai",
+        header_fields: AUTHORIZATION_ONLY,
     },
     OpencodeApiProvider {
         id: "moonshotai-cn",
         placeholder: "msb-moonshot-cn-placeholder-k-v1",
         host: "api.moonshot.cn",
+        header_fields: AUTHORIZATION_ONLY,
     },
 ];
 
@@ -510,13 +529,14 @@ pub(crate) fn oauth_rotation(provider: CredentialProvider) -> Option<&'static OA
 }
 
 /// A proxy-substitution entry: the env var it is registered under, the
-/// placeholder the guest sees, the exact hosts it may substitute on, and an
-/// optional OAuth token route.
+/// placeholder the guest sees, the exact hosts and header fields it may
+/// substitute in, and an optional OAuth token route.
 #[derive(Debug, Clone)]
 pub(crate) struct ProxySecret {
     pub(crate) env_var: &'static str,
     pub(crate) placeholder: &'static str,
     pub(crate) hosts: &'static [&'static str],
+    pub(crate) header_fields: &'static [&'static str],
     pub(crate) oauth_token_route: Option<(&'static str, &'static str)>,
 }
 
@@ -617,6 +637,7 @@ const SPECS: [ProviderSpec; 5] = [
                 ANTHROPIC_OAUTH_HOST,
                 ANTHROPIC_MCP_PROXY_HOST,
             ],
+            header_fields: AUTHORIZATION_ONLY,
             oauth_token_route: Some((ANTHROPIC_OAUTH_HOST, ANTHROPIC_OAUTH_TOKEN_PATH)),
         }),
         missing_credential_error: Some(ANTHROPIC_MISSING),
@@ -645,6 +666,7 @@ const SPECS: [ProviderSpec; 5] = [
             env_var: "MSB_AGENT_VM_OPENAI_UNUSED",
             placeholder: OPENAI_ACCESS_PLACEHOLDER,
             hosts: &[OPENAI_API_HOST, OPENAI_CHATGPT_HOST, OPENAI_OAUTH_HOST],
+            header_fields: AUTHORIZATION_ONLY,
             oauth_token_route: Some((OPENAI_OAUTH_HOST, OPENAI_OAUTH_TOKEN_PATH)),
         }),
         missing_credential_error: None,
@@ -685,6 +707,7 @@ const SPECS: [ProviderSpec; 5] = [
             env_var: "MSB_AGENT_VM_OPENCODE_OPENAI_UNUSED",
             placeholder: OPENCODE_OPENAI_ACCESS_PLACEHOLDER,
             hosts: &[OPENAI_API_HOST, OPENAI_CHATGPT_HOST],
+            header_fields: AUTHORIZATION_ONLY,
             oauth_token_route: None,
         }),
         missing_credential_error: None,
@@ -722,6 +745,7 @@ const SPECS: [ProviderSpec; 5] = [
             env_var: "MSB_AGENT_VM_COPILOT_UNUSED",
             placeholder: COPILOT_TOKEN_PLACEHOLDER,
             hosts: &[COPILOT_API_HOST, COPILOT_API_INDIVIDUAL_HOST],
+            header_fields: AUTHORIZATION_ONLY,
             oauth_token_route: None,
         }),
         missing_credential_error: Some(COPILOT_MISSING),
@@ -758,6 +782,7 @@ const SPECS: [ProviderSpec; 5] = [
                 ANTIGRAVITY_SANDBOX_API_HOST,
                 ANTIGRAVITY_OAUTH_HOST,
             ],
+            header_fields: AUTHORIZATION_ONLY,
             oauth_token_route: Some((ANTIGRAVITY_OAUTH_HOST, ANTIGRAVITY_OAUTH_TOKEN_PATH)),
         }),
         // No Google login is a normal state (not every user has one), and the
