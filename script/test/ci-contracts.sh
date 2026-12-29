@@ -55,6 +55,7 @@ contract_scripts=(
     '3:script/test/build-workflow.sh'
     '3:script/test/rust-toolchain-consistency.sh'
     '3:script/test/retry-abandoned-legs-contract.sh'
+    '3:script/test/audit-rust-deps-contract.sh'
     '3:script/test/standard-release-pin.sh'
     '3:script/test/standard-release-pin-test.sh'
     '3:script/test/no-image-source-dependency.sh'
@@ -83,11 +84,11 @@ validate_contract_scripts() {
     counts=(0 0 0)
 
     # A deletion must fail the guard-only seam rather than making a shard green
-    # by running no contracts. The 26 entries reflect the retired
+    # by running no contracts. The 27 entries reflect the retired
     # pin-store-upgrade-contract.sh after three controls were added to #549's
     # original 24-script measurement.
-    [[ ${#contract_scripts[@]} -eq 26 ]] ||
-        fail "contract script list has ${#contract_scripts[@]} entries, expected 26"
+    [[ ${#contract_scripts[@]} -eq 27 ]] ||
+        fail "contract script list has ${#contract_scripts[@]} entries, expected 27"
 
     for ((index = 0; index < ${#contract_scripts[@]}; index++)); do
         entry="${contract_scripts[index]}"
@@ -371,6 +372,8 @@ syntax_check=(
     script/test/ci-legs.sh
     script/retry-abandoned-legs.sh
     script/test/retry-abandoned-legs-contract.sh
+    script/audit-rust-deps.sh
+    script/test/audit-rust-deps-contract.sh
     script/test/fixtures/fake-gh.sh
     script/test/fixtures/stub-harness.sh
     "$self_relative"
@@ -448,6 +451,8 @@ shellcheck_files=(
     script/test/ci-legs.sh
     script/retry-abandoned-legs.sh
     script/test/retry-abandoned-legs-contract.sh
+    script/audit-rust-deps.sh
+    script/test/audit-rust-deps-contract.sh
     script/test/fixtures/fake-gh.sh
     script/test/fixtures/stub-harness.sh
     "$self_relative"
