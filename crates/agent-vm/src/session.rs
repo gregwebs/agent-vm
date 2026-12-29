@@ -89,7 +89,7 @@ impl ProjectSession {
     ///
     /// Before #96 the non-root guest HOME (`<state>/home`, persistent) held
     /// Pi's user state as a real directory, because nothing mapped it. #96
-    /// maps `.pi` as a *compiled* link, and [`force_symlink`] deliberately
+    /// maps `.pi` as a *compiled* link, and [`Self::force_symlink`] deliberately
     /// refuses to remove a real directory -- so without this, the first launch
     /// after the upgrade would fail on EVERY verb (including the `shell` a
     /// user would reach for to fix it) for any project where Pi had ever run.
@@ -247,8 +247,7 @@ impl ProjectSession {
     /// provisioning for a brand-new project. Afterwards every link target's
     /// parent is created (see the loop below).
     pub fn ensure_dirs(&self, links: &[GuestHomeLink]) -> Result<()> {
-        std::fs::create_dir_all(&self.state_dir)
-            .with_context(|| format!("creating {}", crate::one_line::path(&self.state_dir)))?;
+        self.create_state_dir()?;
         for name in crate::credential_provider::eager_state_dirs() {
             let dir = self.state_dir.join(name);
             std::fs::create_dir_all(&dir)
@@ -262,14 +261,23 @@ impl ProjectSession {
         // runs in **both** modes: root mode does not call
         // `provision_guest_home`, but its `.patch()`-baked symlinks still need
         // their targets' parents to exist on the host.
+        //
+        // The guest can write to the state dir, so these go through
+        // `GuestStateDir`: a symlink it planted must not redirect them.
+        let guest = GuestStateDir::open(&self.state_dir)?;
         for link in links {
-            let target = self.state_dir.join(&link.state_relative);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("creating {}", crate::one_line::path(parent)))?;
+            match link.state_relative.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => guest.create_dir_all(parent)?,
+                _ => {}
             }
         }
         Ok(())
+    }
+
+    /// The one path here the guest cannot redirect: it is its own mount root.
+    fn create_state_dir(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.state_dir)
+            .with_context(|| format!("creating {}", crate::one_line::path(&self.state_dir)))
     }
 
     /// Host-managed fork state, deliberately a sibling of the guest-visible
@@ -294,7 +302,7 @@ impl ProjectSession {
     /// `user.rs`'s `core_dir_volumes` and
     /// `docs/adr/0002-mirror-host-home-and-username.md`.
     pub fn guest_home_dir(&self) -> PathBuf {
-        self.state_dir.join("home")
+        self.state_dir.join(GUEST_HOME_DIR)
     }
 
     /// Create the non-root guest's HOME directory and dotfile symlinks,
@@ -316,64 +324,129 @@ impl ProjectSession {
     /// links already dangle host-side when no gh token was captured.
     ///
     /// Call only in non-root mode, any time after [`Self::ensure_dirs`].
+    ///
+    /// The guest can write to all of the state dir, so every step goes through
+    /// [`GuestStateDir`]. It refuses a symlinked component at the moment of
+    /// use, so a symlink the guest planted cannot make the host create, move or
+    /// link anything outside the state dir.
     pub fn provision_guest_home(&self, links: &[GuestHomeLink]) -> Result<()> {
-        let home = self.guest_home_dir();
-        std::fs::create_dir_all(&home)
-            .with_context(|| format!("creating {}", crate::one_line::path(&home)))?;
+        self.create_state_dir()?;
+        self.link_guest_home(links).with_context(|| {
+            format!(
+                "provisioning guest home in {}",
+                crate::one_line::path(&self.guest_home_dir())
+            )
+        })
+    }
+
+    fn link_guest_home(&self, links: &[GuestHomeLink]) -> Result<()> {
+        let guest = GuestStateDir::open(&self.state_dir)?;
+        let home = Path::new(GUEST_HOME_DIR);
+        guest.create_dir_all(home)?;
         for dir in guest_home::link_parent_dirs(links) {
-            let dir = home.join(dir);
-            create_dir_all_beneath(&home, &dir)?;
+            guest.create_dir_all(&home.join(dir))?;
         }
-        for (link, (link_path, target)) in links.iter().zip(guest_home_symlinks(&home, links)) {
+        for (link, (link_path, target)) in links.iter().zip(guest_home_symlinks(home, links)) {
             match link.source {
                 LinkSource::Compiled => {
-                    force_symlink(&target, &link_path).with_context(|| {
-                        format!(
-                            "provisioning guest home in {}",
-                            crate::one_line::path(&home)
-                        )
-                    })?;
+                    self.force_symlink(&guest, &target, &link_path)?;
                 }
                 LinkSource::Declared => {
-                    let target_path = self.state_dir.join(&link.state_relative);
-                    link_declared_persist(&target_path, &target, &link_path).with_context(
-                        || {
-                            format!(
-                                "provisioning guest home in {}",
-                                crate::one_line::path(&home)
-                            )
-                        },
-                    )?;
+                    self.link_declared_persist(&guest, &link.state_relative, &target, &link_path)?;
                 }
             }
         }
         Ok(())
     }
-}
 
-/// Create `dir` and its parents, refusing to descend through a symlink at or
-/// below `home`. [`std::fs::create_dir_all`] follows symlinks in *parent*
-/// components, so a guest-planted symlink (the non-root guest HOME is a bind
-/// mount the in-guest agent writes to freely) could redirect host-side
-/// provisioning outside the state dir — e.g. `~/.cache -> /etc`. This is the
-/// guard that makes [`link_declared_persist`]'s "both paths are under the
-/// project state dir" argument true rather than assumed, and it also covers the
-/// compiled links' ancestors (`.local`, `.config`).
-fn create_dir_all_beneath(home: &Path, dir: &Path) -> Result<()> {
-    let relative = dir.strip_prefix(home).unwrap_or(dir);
-    let mut current = home.to_path_buf();
-    for component in relative.components() {
-        current.push(component);
-        if std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            anyhow::bail!(
-                "refusing to provision {}: {} is a symlink, not a directory; a \
-                 symlinked path under the guest HOME must not redirect host-side provisioning",
-                crate::one_line::path(dir),
-                crate::one_line::path(&current)
-            );
-        }
+    /// Link a tool-declared `persist` path, migrating whatever is already there.
+    /// `link` and `persisted` are relative to the state dir.
+    ///
+    /// A regular file or directory at `link` is the user's data: in non-root
+    /// mode the guest HOME is itself persistent, so the first launch after
+    /// adding a `persist` entry finds real content that a previous launch wrote.
+    /// It is *moved* to `persisted` rather than deleted (`force_symlink`'s
+    /// file-replacing behaviour would be data loss here) and rather than refused
+    /// (a hard error would fail every launch whose provisioning closure reaches
+    /// this tool — including the `shell` a user would reach for to fix it).
+    ///
+    /// `rename` never destroys: both paths are under the project state dir, so
+    /// it is same-filesystem and atomic, and a destination that already exists
+    /// is an ambiguity (two sources of truth) that is reported, not resolved.
+    fn link_declared_persist(
+        &self,
+        guest: &GuestStateDir,
+        persisted: &Path,
+        target: &str,
+        link: &Path,
+    ) -> Result<()> {
+        self.link_declared_persist_impl(guest, persisted, target, link, || {})
     }
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", crate::one_line::path(dir)))
+
+    /// `after_inspect` is a test seam: it fires between the checks and the move.
+    fn link_declared_persist_impl(
+        &self,
+        guest: &GuestStateDir,
+        persisted: &Path,
+        target: &str,
+        link: &Path,
+        after_inspect: impl FnOnce(),
+    ) -> Result<()> {
+        // These paths mix a measured prefix (the state dir) with a
+        // config-chosen component (a `persist` entry's relative path), and these
+        // sentences operate on one file rather than comparing declarations, so
+        // the whole path takes the one-line policy: a non-ASCII `$HOME` must not
+        // print as `\xd0\xbf…` here and as itself everywhere else. Control
+        // characters are still escaped, so no `persist` value can forge a line.
+        match guest.entry_type(link)? {
+            // Idempotent relaunch, or a retarget: replace the link.
+            Some(EntryType::Symlink) => {
+                guest.remove_file(link)?;
+            }
+            Some(_) => {
+                if guest.entry_type(persisted)?.is_some() {
+                    anyhow::bail!(
+                        "guest home path {} holds real content and its persist target {} also \
+                         exists; move or remove one of them",
+                        crate::one_line::path(&self.state_dir.join(link)),
+                        crate::one_line::path(&self.state_dir.join(persisted))
+                    );
+                }
+                after_inspect();
+                guest.rename_entry(link, persisted)?;
+            }
+            None => {}
+        }
+        guest.symlink(target, link)
+    }
+
+    /// Create a symlink at `link` (relative to the state dir) pointing at
+    /// `target`, replacing whatever (if anything) already occupies `link`.
+    /// Idempotent across repeated launches — a bare `symlink` errors
+    /// `AlreadyExists` on the second launch in the same project otherwise.
+    ///
+    /// Only ever removes a *file or symlink* at `link` — never a real
+    /// directory. A directory at a mapped link path is unexpected (nothing in
+    /// `provision_guest_home` creates one there) and is left alone with a
+    /// clear error rather than silently `remove_dir_all`'d: recursing into an
+    /// unknown directory on every relaunch is a destructive-by-default footgun
+    /// (e.g. stale/corrupted state, or something a user put there deliberately)
+    /// with no upside — nothing in this codebase intentionally puts a directory
+    /// at one of these paths.
+    fn force_symlink(&self, guest: &GuestStateDir, target: &str, link: &Path) -> Result<()> {
+        match guest.entry_type(link)? {
+            Some(EntryType::Directory) => anyhow::bail!(
+                "{} is a real directory, not a symlink or file — refusing to \
+                 remove it automatically; move or delete it manually and re-run",
+                crate::one_line::path(&self.state_dir.join(link))
+            ),
+            Some(_) => {
+                guest.remove_file(link)?;
+            }
+            None => {}
+        }
+        guest.symlink(target, link)
+    }
 }
 
 /// Pure mapping from the resolved [`GuestHomeLink`] list to
@@ -387,96 +460,8 @@ fn guest_home_symlinks(home: &Path, links: &[GuestHomeLink]) -> Vec<(PathBuf, St
         .collect()
 }
 
-/// Link a tool-declared `persist` path, migrating whatever is already there.
-///
-/// A regular file or directory at the path is the user's data: in non-root mode
-/// the guest HOME is itself persistent, so the first launch after adding a
-/// `persist` entry finds real content that a previous launch wrote. It is
-/// *moved* into the state dir rather than deleted (`force_symlink`'s
-/// file-replacing behaviour would be data loss here) and rather than refused
-/// (a hard error would fail every launch whose provisioning closure reaches
-/// this tool — including the `shell` a user would reach for to fix it).
-///
-/// `rename` never destroys: both paths are under the project state dir, so it
-/// is same-filesystem and atomic, and a destination that already exists is an
-/// ambiguity (two sources of truth) that is reported, not resolved.
-fn link_declared_persist(target_path: &Path, target: &str, link: &Path) -> Result<()> {
-    // These paths mix a measured prefix (`home`, the state dir) with a
-    // config-chosen component (a `persist` entry's relative path), and these
-    // sentences operate on one file rather than comparing declarations, so the
-    // whole path takes the one-line policy: a non-ASCII `$HOME` must not print as
-    // `\xd0\xbf…` here and as itself everywhere else. Control characters are still
-    // escaped, so no `persist` value can forge a line.
-    match std::fs::symlink_metadata(link) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            // Idempotent relaunch, or a retarget: replace the link.
-            std::fs::remove_file(link)
-                .with_context(|| format!("removing existing {}", crate::one_line::path(link)))?;
-        }
-        Ok(_) => {
-            if std::fs::symlink_metadata(target_path).is_ok() {
-                anyhow::bail!(
-                    "guest home path {} holds real content and its persist target {} also exists; \
-                     move or remove one of them",
-                    crate::one_line::path(link),
-                    crate::one_line::path(target_path)
-                );
-            }
-            std::fs::rename(link, target_path).with_context(|| {
-                format!(
-                    "migrating {} into {}",
-                    crate::one_line::path(link),
-                    crate::one_line::path(target_path)
-                )
-            })?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("stat {}", crate::one_line::path(link)));
-        }
-    }
-    std::os::unix::fs::symlink(target, link).with_context(|| {
-        format!(
-            "symlinking {} -> {}",
-            crate::one_line::path(link),
-            crate::one_line::text(target)
-        )
-    })
-}
-
-/// Create a symlink at `link` pointing at `target`, replacing whatever
-/// (if anything) already occupies `link`. Idempotent across repeated
-/// launches — a bare `std::os::unix::fs::symlink` errors `AlreadyExists`
-/// on the second launch in the same project otherwise.
-///
-/// Only ever removes a *file or symlink* at `link` — never a real
-/// directory. A directory at a mapped link path is unexpected (nothing in
-/// `provision_guest_home` creates one there) and is left alone with a
-/// clear error rather than silently `remove_dir_all`'d: recursing into an
-/// unknown directory on every relaunch is a destructive-by-default footgun
-/// (e.g. stale/corrupted state, or something a user put there deliberately)
-/// with no upside — nothing in this codebase intentionally puts a directory
-/// at one of these paths.
-fn force_symlink(target: &str, link: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(link) {
-        Ok(meta) if meta.is_dir() => anyhow::bail!(
-            "{} is a real directory, not a symlink or file — refusing to \
-             remove it automatically; move or delete it manually and re-run",
-            crate::one_line::path(link)
-        ),
-        Ok(_) => std::fs::remove_file(link)
-            .with_context(|| format!("removing existing {}", crate::one_line::path(link)))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("stat {}", crate::one_line::path(link))),
-    }
-    std::os::unix::fs::symlink(target, link).with_context(|| {
-        format!(
-            "symlinking {} -> {}",
-            crate::one_line::path(link),
-            crate::one_line::text(target)
-        )
-    })
-}
+/// The non-root guest HOME, relative to the state dir.
+const GUEST_HOME_DIR: &str = "home";
 
 /// Basename of the host-only advisory lock serializing the one-shot #96
 /// Pi-home migration within one project (see [`crate::secrets::ProjectLock`]).
@@ -1222,7 +1207,13 @@ mod tests {
         std::fs::create_dir_all(link.join("nested")).unwrap();
         std::fs::write(link.join("nested/real-file"), "do not delete me").unwrap();
 
-        let err = force_symlink("/agent-vm-state/gitconfig", &link)
+        let guest = GuestStateDir::open(&session.state_dir).unwrap();
+        let err = session
+            .force_symlink(
+                &guest,
+                "/agent-vm-state/gitconfig",
+                Path::new("home/.gitconfig"),
+            )
             .expect_err("must refuse to remove a real directory");
         assert!(
             err.to_string().contains("real directory"),
@@ -1251,10 +1242,26 @@ mod tests {
         (session, link, target)
     }
 
+    /// Run the persist link step on host paths under the session's state dir.
+    fn link_persist(
+        session: &ProjectSession,
+        persisted: &Path,
+        target: &str,
+        link: &Path,
+    ) -> Result<()> {
+        let relative = |path: &Path| path.strip_prefix(&session.state_dir).unwrap().to_owned();
+        session.link_declared_persist(
+            &GuestStateDir::open(&session.state_dir).unwrap(),
+            &relative(persisted),
+            target,
+            &relative(link),
+        )
+    }
+
     #[test]
     fn link_declared_persist_creates_a_dangling_link_when_absent() {
         let (session, link, target) = declared_persist_fixture();
-        link_declared_persist(&target, DECLARED_GUEST_TARGET, &link).expect("create");
+        link_persist(&session, &target, DECLARED_GUEST_TARGET, &link).expect("create");
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
             PathBuf::from(DECLARED_GUEST_TARGET)
@@ -1267,9 +1274,9 @@ mod tests {
     #[test]
     fn link_declared_persist_replaces_a_symlink_idempotently() {
         let (session, link, target) = declared_persist_fixture();
-        link_declared_persist(&target, DECLARED_GUEST_TARGET, &link).expect("first");
+        link_persist(&session, &target, DECLARED_GUEST_TARGET, &link).expect("first");
         // A second launch (retarget) must not fail on `AlreadyExists`.
-        link_declared_persist(&target, DECLARED_GUEST_TARGET, &link).expect("second");
+        link_persist(&session, &target, DECLARED_GUEST_TARGET, &link).expect("second");
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
             PathBuf::from(DECLARED_GUEST_TARGET)
@@ -1281,7 +1288,7 @@ mod tests {
     fn link_declared_persist_migrates_a_real_file() {
         let (session, link, target) = declared_persist_fixture();
         std::fs::write(&link, "host content").unwrap();
-        link_declared_persist(&target, DECLARED_GUEST_TARGET, &link).expect("migrate");
+        link_persist(&session, &target, DECLARED_GUEST_TARGET, &link).expect("migrate");
         // The content moved into the state dir (never deleted) and the link
         // now resolves host-side.
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "host content");
@@ -1297,7 +1304,7 @@ mod tests {
         let (session, link, target) = declared_persist_fixture();
         std::fs::create_dir_all(link.join("nested")).unwrap();
         std::fs::write(link.join("nested/file"), "kept").unwrap();
-        link_declared_persist(&target, DECLARED_GUEST_TARGET, &link).expect("migrate");
+        link_persist(&session, &target, DECLARED_GUEST_TARGET, &link).expect("migrate");
         assert_eq!(
             std::fs::read_to_string(target.join("nested/file")).unwrap(),
             "kept"
@@ -1311,7 +1318,7 @@ mod tests {
         let (session, link, target) = declared_persist_fixture();
         std::fs::write(&link, "home copy").unwrap();
         std::fs::write(&target, "state copy").unwrap();
-        let err = link_declared_persist(&target, DECLARED_GUEST_TARGET, &link)
+        let err = link_persist(&session, &target, DECLARED_GUEST_TARGET, &link)
             .expect_err("two real copies is an ambiguity, not a migration");
         let message = err.to_string();
         assert!(message.contains(&link.display().to_string()), "{message}");
@@ -1339,7 +1346,7 @@ mod tests {
         std::fs::write(&link, "home copy").unwrap();
         std::fs::write(&target, "state copy").unwrap();
 
-        let err = link_declared_persist(&target, "ignored", &link)
+        let err = link_persist(&session, &target, "ignored", &link)
             .expect_err("two real copies is an ambiguity, not a migration");
         let message = err.to_string();
         assert!(
@@ -1372,7 +1379,7 @@ mod tests {
         std::fs::write(&link, "home copy").unwrap();
         std::fs::write(&target, "state copy").unwrap();
 
-        let err = link_declared_persist(&target, "ignored", &link)
+        let err = link_persist(&session, &target, "ignored", &link)
             .expect_err("two real copies is an ambiguity, not a migration");
         let message = err.to_string();
         assert!(message.contains("код/настройки.yml"), "{message}");
@@ -1380,21 +1387,23 @@ mod tests {
         std::fs::remove_dir_all(&session.project_dir).ok();
     }
 
-    /// The symlink refusal wraps the same mixed paths in `refusing to provision
-    /// … : … is a symlink` and `creating …`, so it takes the same policy.
+    /// The symlink refusal carries the same mixed paths, so it takes the same
+    /// policy.
     #[test]
-    fn create_dir_all_beneath_prints_a_non_ascii_path_as_itself() {
+    fn symlink_refusal_prints_a_non_ascii_path_as_itself() {
         let session = throwaway_session();
         let home = session.guest_home_dir();
         std::fs::create_dir_all(&home).unwrap();
         let elsewhere = session.project_dir.join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, home.join("код")).unwrap();
+        let links = guest_home::links(&[crate::config::PersistPath::for_test("код/настройки/x")]);
 
-        let err = create_dir_all_beneath(&home, &home.join("код/настройки"))
+        let err = session
+            .provision_guest_home(&links)
             .expect_err("a symlinked ancestor must be refused");
-        let message = err.to_string();
-        assert!(message.contains("код/настройки"), "{message}");
+        let message = format!("{err:#}");
+        assert!(message.contains("код is a symlink"), "{message}");
         assert!(!message.contains("\\xd0"), "byte-escaped: {message}");
         std::fs::remove_dir_all(&session.project_dir).ok();
     }
@@ -1417,8 +1426,8 @@ mod tests {
             .provision_guest_home(&links)
             .expect_err("a symlinked ancestor must be refused, not followed");
         assert!(
-            err.to_string().contains("symlink"),
-            "unexpected error: {err}"
+            format!("{err:#}").contains("symlink"),
+            "unexpected error: {err:#}"
         );
         // The symlink was not traversed: nothing was created under its target.
         assert!(
@@ -1426,6 +1435,128 @@ mod tests {
             "provisioning followed the planted symlink"
         );
         std::fs::remove_dir_all(&session.project_dir).ok();
+    }
+
+    // ── persist paths stay inside the state dir (#1008) ───────────
+
+    /// A host directory outside the state dir, holding one file.
+    fn planted_outside(session: &ProjectSession) -> PathBuf {
+        let outside = session.project_dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("host-file"), b"HOST-SENTINEL").unwrap();
+        outside
+    }
+
+    fn assert_outside_untouched(outside: &Path) {
+        let names: Vec<_> = std::fs::read_dir(outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            ["host-file"],
+            "something was created or moved outside"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("host-file")).unwrap(),
+            b"HOST-SENTINEL"
+        );
+    }
+
+    /// Both host-side steps of a non-root launch must refuse `planted`, a
+    /// symlink the guest left in the state dir, and leave its target alone.
+    fn assert_launch_refuses_symlink(persist: &str, planted: &str) {
+        let session = throwaway_session();
+        let outside = planted_outside(&session);
+        let content = session.guest_home_dir().join(persist);
+        std::fs::create_dir_all(content.parent().unwrap()).unwrap();
+        std::fs::write(&content, "guest content").unwrap();
+        let planted = session.state_dir.join(planted);
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &planted).unwrap();
+        let links = guest_home::links(&[crate::config::PersistPath::for_test(persist)]);
+
+        for result in [
+            session.ensure_dirs(&links),
+            session.provision_guest_home(&links),
+        ] {
+            let message = format!("{:#}", result.expect_err("a symlink must be refused"));
+            assert!(
+                message.contains(&format!("{} is a symlink", planted.display())),
+                "{message}"
+            );
+            assert_outside_untouched(&outside);
+        }
+        assert_eq!(std::fs::read_to_string(&content).unwrap(), "guest content");
+        std::fs::remove_dir_all(&session.project_dir).ok();
+    }
+
+    #[test]
+    fn launch_refuses_a_symlinked_persist_dir() {
+        assert_launch_refuses_symlink(".dsh", "persist");
+    }
+
+    #[test]
+    fn launch_refuses_a_symlinked_ancestor_of_a_nested_persist_path() {
+        assert_launch_refuses_symlink("a/b/c", "persist/a");
+        assert_launch_refuses_symlink("a/b/c", "persist/a/b");
+    }
+
+    /// A symlinked `<state>/home` would otherwise let provisioning move the
+    /// host's real dotfiles into guest-visible state and replace them.
+    #[test]
+    fn provision_guest_home_refuses_a_symlinked_home() {
+        let session = throwaway_session();
+        let outside = planted_outside(&session);
+        std::fs::create_dir_all(session.state_dir.join("persist")).unwrap();
+        std::os::unix::fs::symlink(&outside, session.guest_home_dir()).unwrap();
+        let links = guest_home::links(&[crate::config::PersistPath::for_test("host-file")]);
+
+        session
+            .provision_guest_home(&links)
+            .expect_err("a symlinked home must be refused");
+
+        assert_outside_untouched(&outside);
+        assert!(!session.state_dir.join("persist/host-file").exists());
+        std::fs::remove_dir_all(&session.project_dir).ok();
+    }
+
+    #[test]
+    fn link_declared_persist_refuses_a_swapped_ancestor_after_validation() {
+        for swapped in ["persist", "home"] {
+            let session = throwaway_session();
+            let outside = planted_outside(&session);
+            std::fs::create_dir_all(session.guest_home_dir()).unwrap();
+            std::fs::create_dir_all(session.state_dir.join("persist")).unwrap();
+            std::fs::write(session.guest_home_dir().join(".dsh"), "guest content").unwrap();
+            let ancestor = session.state_dir.join(swapped);
+            let moved = session.project_dir.join("moved-by-attacker");
+
+            session
+                .link_declared_persist_impl(
+                    &GuestStateDir::open(&session.state_dir).unwrap(),
+                    Path::new("persist/.dsh"),
+                    "ignored",
+                    Path::new("home/.dsh"),
+                    || {
+                        std::fs::rename(&ancestor, &moved).unwrap();
+                        std::os::unix::fs::symlink(&outside, &ancestor).unwrap();
+                    },
+                )
+                .expect_err("a redirected ancestor after validation must fail closed");
+
+            assert_outside_untouched(&outside);
+            let home = if swapped == "home" {
+                moved.clone()
+            } else {
+                session.guest_home_dir()
+            };
+            assert_eq!(
+                std::fs::read_to_string(home.join(".dsh")).unwrap(),
+                "guest content"
+            );
+            std::fs::remove_dir_all(&session.project_dir).ok();
+        }
     }
 
     /// The launch scanner and the session's computed state path must agree on

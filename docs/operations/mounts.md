@@ -78,7 +78,7 @@ Declare automatic mounts in the user config, project config, or an `allow = true
 mounts = ["~/reference:ro", "set:agent"]
 
 [mount_sets]
-agent = ["~/.agents", "~/.agents/skills:ro", "~/.config/github-app:ro"]
+agent = ["~/.agents:ro", "~/.agents/skills:ro"]
 
 [[tools]]
 name = "claude"
@@ -92,7 +92,7 @@ mounts = ["set:agent"]
 
 ### Complete copyable catalog
 
-This starter config keeps every shipped tool definition and adds an `agent` mount set plus a `~/.pi:fork` for Pi. Create the referenced paths (`~/.agents`, `~/.config/github-app`, `~/.pi`) or remove entries you do not use. Note that mounting a directory `:ro` exposes its contents to the guest; all host credential files are automatically omitted from any `:fork` copy (including `~/.pi:fork`).
+This starter config keeps every shipped tool definition and adds an `agent` mount set plus a `~/.pi:fork` for Pi. Create the referenced paths (`~/.agents/skills`, `~/.pi`) or remove entries you do not use. Note that mounting a directory `:ro` exposes its contents to the guest; all host credential files are automatically omitted from any `:fork` copy (including `~/.pi:fork`).
 
 <!-- tool-mount-catalog -->
 ```toml
@@ -102,7 +102,7 @@ default_tools = ["dsh", "pi", "codex", "opencode", "claude", "copilot"]
 # mounts = ["~/reference:ro"]
 
 [mount_sets]
-agent = ["~/.agents", "~/.agents/skills:ro", "~/.config/github-app:ro"]
+agent = ["~/.agents:ro", "~/.agents/skills:ro"]
 
 [[tools]]
 name = "dsh"
@@ -171,6 +171,13 @@ interactive_shell = true
 # tools omitted deliberately: `default_tools` above grants the agents' mounts.
 ```
 <!-- /tool-mount-catalog -->
+
+### Opt-in mounts
+
+The examples above do not mount the GitHub App key, and `~/.agents` is read-only in the guest. You can change the `agent` set to get more. Each change applies to every tool that selects the set.
+
+- **Writable `~/.agents`**: remove `:ro` from `"~/.agents:ro"`, so that guest tools can save files there. Risk: the guest can change files that later host agent sessions load. This includes `skills`. Guest root can unmount the nested `:ro` entry and write through the parent mount.
+- **GitHub App key**: add `"~/.config/github-app:ro"`, so that the `github-app` skill works in the guest. Risk: `:ro` only stops writes. The guest can still read and copy the private key, and then act as the App until you revoke the key.
 
 ## Protected host paths
 

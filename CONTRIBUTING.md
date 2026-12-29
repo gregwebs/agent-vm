@@ -73,6 +73,17 @@ bash script/test/verus-verification.sh
 
 Use a dedicated `CARGO_TARGET_DIR` so `cargo verus`'s `RUSTC_WRAPPER` does not invalidate ordinary `target/` builds.
 
+### Dependency advisories
+
+Check both lockfiles (`Cargo.lock` and `vendor/microsandbox/Cargo.lock`, so initialize the submodule first) against the RustSec database:
+
+```bash
+cargo install cargo-audit --locked --version 0.23.0
+bash script/audit-rust-deps.sh
+```
+
+A vulnerability fails the check; unmaintained, unsound and yanked crates only warn. Fix a finding by upgrading, or add its ID to that lockfile's ignore list in [script/audit-rust-deps.sh](script/audit-rust-deps.sh) with a reason and a removal condition.
+
 ### `CARGO_TARGET_DIR` must not be on a tmpfs prefix
 
 Several integration tests place temporary project directories under `CARGO_TARGET_TMPDIR` (`<CARGO_TARGET_DIR>/tmp`) and assert mirrored guest paths. Pointing `CARGO_TARGET_DIR` at `/tmp`, `/run`, `/dev/shm`, or `/var/run` triggers `/workspace` fallback and fails fast in `tests/support::project_tempdir`. Use an off-tmpfs target directory:
@@ -145,6 +156,7 @@ export AGENT_VM_STATE_DIR="$HOME/.avm-wt1"
 - **`ci.yml`:** Runs on `pull_request`, `push` to `main`, and `push` to `ci/*` branches (use `ci/<name>` for pre-PR verification; do not open a PR from a `ci/*` branch to avoid duplicate runs). Jobs: `contracts`, `test` (3 shards), `lint` (fmt, clippy, single-binary contract, release build on `main`), `build-script`, `macos`, aggregated by `build-and-test`.
 - **`verus.yml`:** Verifies all Verus boundary contracts.
 - **`mutation-ledger.yml`:** Compiles every mutation-ledger row nightly on `main` and on `workflow_dispatch`.
+- **`dependency-audit.yml`:** Runs `script/audit-rust-deps.sh` daily and on `workflow_dispatch` (also on PRs that change it). A red run is the only report.
 - **`ci-retry.yml`:** Automatically retries capacity-abandoned zero-step CI jobs.
 - **Action pins:** Pin every GitHub Action `uses:` to a 40-char commit SHA with an exact release tag comment (`# v5.1.0`), or `# v1 (<commit date>)` for moving-tag actions like `dtolnay/rust-toolchain`.
 

@@ -59,3 +59,8 @@ guest. Root mode uses `/root` and `root`.
   `$USER` and `$LOGNAME` are unset.
 - Group names and Git author identity are not mirrored because `agentd` only
   needs numeric `gid` for bind access.
+- The guest can write to `<state_dir>`, so host-side provisioning of HOME and
+  `persist` paths goes through `GuestStateDir` and refuses a symlinked
+  component instead of following it out of the state directory. A guest that
+  turns one of those directories into a symlink makes the next launch fail until
+  the user removes it.

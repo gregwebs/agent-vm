@@ -102,6 +102,7 @@ dependencies = [
  "chrono",
  "clap",
  "console",
+ "flate2",
  "futures",
  "getrandom 0.4.2",
  "indicatif",

@@ -261,7 +261,7 @@ Declare reusable lists once and select them by name (`set:NAME` or `set:ALIAS:NA
 
 ```toml
 [mount_sets]
-agent = ["~/.agents", "~/.agents/skills:ro"]
+agent = ["~/.agents:ro", "~/.agents/skills:ro"]
 everything = ["set:agent", "~/reference:ro"]
 
 [egress_sets]
