@@ -1,0 +1,50 @@
+name: Dependency audit
+
+# Reports Rust dependencies with a RustSec advisory in either lockfile (#1015).
+# A red run is the whole report: nothing opens an issue or a bump PR.
+#
+# Not a gate on ordinary PRs, so a newly published advisory cannot fail
+# unrelated work. The `pull_request` filter covers only changes to the check.
+on:
+  schedule:
+    # Daily, off the hour so it does not queue behind other nightlies.
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/dependency-audit.yml"
+      - "script/audit-rust-deps.sh"
+
+permissions:
+  contents: read
+
+env:
+  # CONTRIBUTING.md names this version for local runs.
+  CARGO_AUDIT_VERSION: "0.23.0"
+  # sha256 of cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz.
+  CARGO_AUDIT_SHA256: "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59"
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # For vendor/microsandbox/Cargo.lock.
+          submodules: true
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        run: |
+          set -euo pipefail
+          name="cargo-audit-x86_64-unknown-linux-gnu-v${CARGO_AUDIT_VERSION}"
+          curl -fSL --retry 3 -o "$RUNNER_TEMP/$name.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/${name}.tgz"
+          echo "${CARGO_AUDIT_SHA256}  $RUNNER_TEMP/$name.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$name.tgz" -C "$RUNNER_TEMP"
+          echo "CARGO_AUDIT=$RUNNER_TEMP/$name/cargo-audit" >> "$GITHUB_ENV"
+
+      - name: Audit both lockfiles
+        run: bash script/audit-rust-deps.sh
