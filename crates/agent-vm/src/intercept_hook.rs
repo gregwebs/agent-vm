@@ -27,6 +27,7 @@ use crate::{host_credential, secret_bytes::SecretBytes, secrets};
 
 mod http;
 mod oauth_refresh;
+mod response_filter;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -1258,6 +1259,15 @@ fn forward_github_api_with(
         resp.body.len() <= MAX_UPSTREAM_RESPONSE_BYTES,
         "upstream response body exceeds the {MAX_UPSTREAM_RESPONSE_BYTES}-byte limit"
     );
+    let resp = match response_filter::redact(resp, method, &path) {
+        Ok(resp) => resp,
+        Err(why) => {
+            return http::Response::error(
+                502,
+                &format!("agent-vm: GitHub response withheld: {why}"),
+            );
+        }
+    };
 
     let mut out_headers: Vec<(String, String)> = Vec::new();
     for (k, v) in &resp.headers {
@@ -1323,6 +1333,8 @@ fn build_upstream_request(
                 | "proxy-authenticate"
                 | "trailer"
                 | "upgrade"
+                // Replaced below.
+                | "accept-encoding"
         ) {
             continue;
         }
@@ -1350,6 +1362,12 @@ fn build_upstream_request(
         let bearer = bearer_value(real_token)?;
         let header = sensitive_header(&bearer)?;
         headers.push(("Authorization".to_string(), header.as_bytes().to_vec()));
+    }
+    // Without the header GitHub already answers uncompressed.
+    if request.header_values("accept-encoding").next().is_some() {
+        let encoding =
+            response_filter::upstream_accept_encoding(request.header_values("accept-encoding"));
+        headers.push(("Accept-Encoding".to_string(), encoding.into()));
     }
     Ok(UpstreamRequest {
         method: request.method().to_string(),
