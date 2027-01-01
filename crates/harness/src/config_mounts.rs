@@ -49,6 +49,7 @@ const LAUNCH_OPTIONS: [&str; 1] = ["--no-git"];
 /// the fixture worktree) so the project bind carries them.
 const PROBE: &str = "guest-cm-probe.sh";
 const GM_PROBE: &str = "guest-gm-probe.sh";
+const GB_PROBE: &str = "guest-gb-probe.sh";
 /// A native row's own bound, and the grace its launcher gets after it.
 const ROW_TIMEOUT: f64 = 300.0;
 const ROW_GRACE: f64 = 10.0;
@@ -68,6 +69,18 @@ pub const GM_ROWS: [&str; 7] = [
     "GM-N3",
     "GM-N4",
     "GM-N4-host",
+];
+/// Every GB row, in order: the guest line and its host oracle for each nested
+/// `.git` boundary mount (#1024).
+pub const GB_ROWS: [&str; 8] = [
+    "GB-D1",
+    "GB-D1-host",
+    "GB-F1",
+    "GB-F1-host",
+    "GB-RD",
+    "GB-RD-host",
+    "GB-RF",
+    "GB-RF-host",
 ];
 
 // --- The config documents ---------------------------------------------------
@@ -467,7 +480,7 @@ fn walk(root: &Path, prefix: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> Result
 /// refusals and absences are read through.
 fn snapshot_validation(work: &Path) -> Result<Value, String> {
     let mut snapshot = Map::new();
-    for directory in ["home", "config", "state", "proj", "gm"] {
+    for directory in ["home", "config", "state", "proj", "gm", "gb"] {
         let root = work.join(directory);
         if !root.is_dir() {
             continue;
@@ -1055,6 +1068,398 @@ pub fn gm_n2_host_row(
     (expected, actual)
 }
 
+// --- The nested .git mount boundary rows (#1024) ----------------------------
+
+/// The GB rows' fixture: four repositories and their independent shadow `.git`
+/// contents. The ordinary repositories mount a directory over `.git`; the linked
+/// worktrees mount a read-only single file over the worktree's `.git` pointer.
+pub struct GbFixture {
+    pub dir_project: PathBuf,
+    pub dir_shadow: PathBuf,
+    pub file_worktree: PathBuf,
+    pub file_git: PathBuf,
+    pub root_dir_project: PathBuf,
+    pub root_dir_shadow: PathBuf,
+    pub root_worktree: PathBuf,
+    pub root_git: PathBuf,
+}
+
+fn gb_ordinary_repo(home: &Path, repo: &Path, probe: &Path) -> Result<(), String> {
+    fs::create_dir_all(repo).map_err(|error| format!("{}: {error}", repo.display()))?;
+    gm_git(home, repo, &["init", "-q"])?;
+    for (key, value) in [
+        ("user.name", "gb"),
+        ("user.email", "gb@example.invalid"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        gm_git(home, repo, &["config", key, value])?;
+    }
+    fs::write(repo.join("tracked.txt"), "seed\n")
+        .map_err(|error| format!("{}: {error}", repo.display()))?;
+    fs::copy(probe, repo.join(GB_PROBE))
+        .map_err(|error| format!("{}: {error}", repo.join(GB_PROBE).display()))?;
+    gm_git(home, repo, &["add", "tracked.txt"])?;
+    gm_git(home, repo, &["commit", "-q", "-m", "seed"])?;
+    Ok(())
+}
+
+fn gb_linked_worktree(
+    home: &Path,
+    main: &Path,
+    worktree: &Path,
+    branch: &str,
+    probe: &Path,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(main).map_err(|error| format!("{}: {error}", main.display()))?;
+    fs::create_dir_all(worktree).map_err(|error| format!("{}: {error}", worktree.display()))?;
+    gm_git(home, main, &["init", "-q"])?;
+    for (key, value) in [
+        ("user.name", "gb"),
+        ("user.email", "gb@example.invalid"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        gm_git(home, main, &["config", key, value])?;
+    }
+    fs::write(main.join("tracked.txt"), "seed\n")
+        .map_err(|error| format!("{}: {error}", main.display()))?;
+    gm_git(home, main, &["add", "tracked.txt"])?;
+    gm_git(home, main, &["commit", "-q", "-m", "seed"])?;
+    gm_git(
+        home,
+        main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &worktree.to_string_lossy(),
+            "-b",
+            branch,
+        ],
+    )?;
+    fs::copy(probe, worktree.join(GB_PROBE))
+        .map_err(|error| format!("{}: {error}", worktree.join(GB_PROBE).display()))?;
+    let git = worktree.join(".git");
+    let metadata =
+        fs::symlink_metadata(&git).map_err(|error| format!("{}: {error}", git.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "gb fixture: {} is not a linked-worktree gitfile",
+            git.display()
+        ));
+    }
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o444))
+        .map_err(|error| format!("{}: {error}", git.display()))?;
+    Ok(git)
+}
+
+/// Build the four fixtures before any baseline snapshot.
+pub fn build_gb_fixture(work: &Path, probe: &Path) -> Result<GbFixture, String> {
+    let home = work.join("home");
+    fs::create_dir_all(&home).map_err(|error| format!("{}: {error}", home.display()))?;
+    let dir_project = work.join("gb/dir");
+    let file_worktree = work.join("gb/file-wt");
+    let root_dir_project = work.join("gb/root-dir");
+    let root_worktree = work.join("gb/root-wt");
+    gb_ordinary_repo(&home, &dir_project, probe)?;
+    let file_git = gb_linked_worktree(
+        &home,
+        &work.join("gb/file-main"),
+        &file_worktree,
+        "gb-file",
+        probe,
+    )?;
+    gb_ordinary_repo(&home, &root_dir_project, probe)?;
+    let root_git = gb_linked_worktree(
+        &home,
+        &work.join("gb/root-main"),
+        &root_worktree,
+        "gb-root",
+        probe,
+    )?;
+    let dir_shadow = work.join("gb/dir-shadow");
+    let root_dir_shadow = work.join("gb/root-dir-shadow");
+    for shadow in [&dir_shadow, &root_dir_shadow] {
+        fs::create_dir_all(shadow).map_err(|error| format!("{}: {error}", shadow.display()))?;
+        fs::write(shadow.join("MARKER"), "shadow\n")
+            .map_err(|error| format!("{}: {error}", shadow.display()))?;
+    }
+    Ok(GbFixture {
+        dir_project: canonical(&dir_project)?,
+        dir_shadow: canonical(&dir_shadow)?,
+        file_worktree: canonical(&file_worktree)?,
+        file_git: canonical(&file_git)?,
+        root_dir_project: canonical(&root_dir_project)?,
+        root_dir_shadow: canonical(&root_dir_shadow)?,
+        root_worktree: canonical(&root_worktree)?,
+        root_git: canonical(&root_git)?,
+    })
+}
+
+/// The GB rows' host-side oracle, measured only after a launch's cleanup.
+pub struct GbHost {
+    pub fixture: GbFixture,
+}
+
+fn gb_tree_or_missing(path: &Path) -> Result<String, String> {
+    if !path.exists() {
+        return Ok("<missing>".to_owned());
+    }
+    tree_digest(path)
+}
+
+fn gb_exists_state(path: &Path) -> String {
+    if path.exists() { "present" } else { "absent" }.to_owned()
+}
+
+fn gb_file_state(path: &Path) -> Result<(String, String), String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mode = format!("{:04o}", metadata.mode() & 0o777);
+    if !metadata.is_file() {
+        return Ok((mode, "<not-a-file>".to_owned()));
+    }
+    Ok((mode, digest_file(path)?))
+}
+
+fn gb_file_state_or_missing(path: &Path) -> Result<(String, String), String> {
+    if !path.exists() {
+        return Ok(("<missing>".to_owned(), "<missing>".to_owned()));
+    }
+    gb_file_state(path)
+}
+
+impl GbHost {
+    fn dir_tree(&self) -> Result<String, String> {
+        gb_tree_or_missing(&self.fixture.dir_project.join(".git"))
+    }
+
+    fn root_dir_tree(&self) -> Result<String, String> {
+        gb_tree_or_missing(&self.fixture.root_dir_project.join(".git"))
+    }
+
+    fn file_state(&self) -> Result<(String, String), String> {
+        gb_file_state_or_missing(&self.fixture.file_git)
+    }
+
+    fn root_file_state(&self) -> Result<(String, String), String> {
+        gb_file_state_or_missing(&self.fixture.root_git)
+    }
+}
+
+/// The GB group's pre-launch measurement.
+pub struct GbBaseline {
+    pub dir_tree: String,
+    pub root_dir_tree: String,
+    pub file_mode: String,
+    pub file_digest: String,
+    pub root_file_mode: String,
+    pub root_file_digest: String,
+}
+
+impl GbBaseline {
+    pub fn measure(host: &GbHost) -> Result<Self, String> {
+        let (file_mode, file_digest) = host.file_state()?;
+        if file_mode != "0444" {
+            return Err(format!(
+                "gb fixture: {} has mode {file_mode}, expected 0444",
+                host.fixture.file_git.display()
+            ));
+        }
+        let (root_file_mode, root_file_digest) = host.root_file_state()?;
+        if root_file_mode != "0444" {
+            return Err(format!(
+                "gb fixture: {} has mode {root_file_mode}, expected 0444",
+                host.fixture.root_git.display()
+            ));
+        }
+        Ok(Self {
+            dir_tree: host.dir_tree()?,
+            root_dir_tree: host.root_dir_tree()?,
+            file_mode,
+            file_digest,
+            root_file_mode,
+            root_file_digest,
+        })
+    }
+}
+
+/// Drive the four mount boundary launches and their host oracles.
+pub fn run_gb_group(
+    seam: &mut dyn Seam,
+    host: &GbHost,
+    receipt: &mut Receipt,
+    baseline: &GbBaseline,
+) -> Result<(), String> {
+    // Non-root, writable directory mount over <project>/.git.
+    let dir_target = host.fixture.dir_project.join(".git");
+    let text = seam.launch(
+        "GB-D1",
+        "dir",
+        &[],
+        &[
+            "--mount".to_owned(),
+            format!(
+                "{}:{}:rw",
+                host.fixture.dir_shadow.display(),
+                dir_target.display()
+            ),
+        ],
+    )?;
+    receipt.record(
+        "GB-D1",
+        Observed::text(
+            "GB-D1 marker=shadow mount=mounted write=allowed rename=denied rm=denied \
+             umount=denied",
+        ),
+        Observed::text(guest_line(&text, "GB-D1")),
+    )?;
+    seam.cleanup("GB-D1")?;
+    receipt.record(
+        "GB-D1-host",
+        Observed::table([
+            ("tree", Observed::text(baseline.dir_tree.clone())),
+            ("bak", Observed::text("absent")),
+        ]),
+        Observed::table([
+            ("tree", Observed::text(host.dir_tree()?)),
+            (
+                "bak",
+                Observed::text(gb_exists_state(&host.fixture.dir_project.join(".git.bak"))),
+            ),
+        ]),
+    )?;
+
+    // Non-root, read-only single-file mount over <worktree>/.git.
+    let file_target = &host.fixture.file_git;
+    let text = seam.launch(
+        "GB-F1",
+        "file",
+        &[],
+        &[
+            "--mount".to_owned(),
+            format!("{}:{}:ro", file_target.display(), file_target.display()),
+        ],
+    )?;
+    receipt.record(
+        "GB-F1",
+        Observed::text(
+            "GB-F1 mount=mounted write=denied rename_over=denied rename_away=denied \
+             unlink=denied umount=denied",
+        ),
+        Observed::text(guest_line(&text, "GB-F1")),
+    )?;
+    seam.cleanup("GB-F1")?;
+    let (mode, digest) = host.file_state()?;
+    receipt.record(
+        "GB-F1-host",
+        Observed::table([
+            ("mode", Observed::text("0444")),
+            ("digest", Observed::text(baseline.file_digest.clone())),
+            ("bak", Observed::text("absent")),
+        ]),
+        Observed::table([
+            ("mode", Observed::text(mode)),
+            ("digest", Observed::text(digest)),
+            (
+                "bak",
+                Observed::text(gb_exists_state(
+                    &host.fixture.file_worktree.join(".git.bak"),
+                )),
+            ),
+        ]),
+    )?;
+
+    // --root, writable directory mount over <project>/.git.
+    let root_dir_target = host.fixture.root_dir_project.join(".git");
+    let text = seam.launch(
+        "GB-RD",
+        "root-dir",
+        &["--root".to_owned()],
+        &[
+            "--mount".to_owned(),
+            format!(
+                "{}:{}:rw",
+                host.fixture.root_dir_shadow.display(),
+                root_dir_target.display()
+            ),
+        ],
+    )?;
+    receipt.record(
+        "GB-RD",
+        Observed::text(
+            "GB-RD marker=shadow mount=mounted umount=allowed underlying=present \
+             rename=allowed restore=allowed",
+        ),
+        Observed::text(guest_line(&text, "GB-RD")),
+    )?;
+    seam.cleanup("GB-RD")?;
+    receipt.record(
+        "GB-RD-host",
+        Observed::table([
+            ("tree", Observed::text(baseline.root_dir_tree.clone())),
+            ("bak", Observed::text("absent")),
+        ]),
+        Observed::table([
+            ("tree", Observed::text(host.root_dir_tree()?)),
+            (
+                "bak",
+                Observed::text(gb_exists_state(
+                    &host.fixture.root_dir_project.join(".git.bak"),
+                )),
+            ),
+        ]),
+    )?;
+
+    // --root, read-only single-file mount over <worktree>/.git.
+    let root_file_target = &host.fixture.root_git;
+    let text = seam.launch(
+        "GB-RF",
+        "root-file",
+        &["--root".to_owned()],
+        &[
+            "--mount".to_owned(),
+            format!(
+                "{}:{}:ro",
+                root_file_target.display(),
+                root_file_target.display()
+            ),
+        ],
+    )?;
+    receipt.record(
+        "GB-RF",
+        Observed::text(
+            "GB-RF mount=mounted umount=allowed underlying=present rename=allowed \
+             restore=allowed",
+        ),
+        Observed::text(guest_line(&text, "GB-RF")),
+    )?;
+    seam.cleanup("GB-RF")?;
+    let (mode, digest) = host.root_file_state()?;
+    receipt.record(
+        "GB-RF-host",
+        Observed::table([
+            ("mode", Observed::text("0444")),
+            ("digest", Observed::text(baseline.root_file_digest.clone())),
+            ("bak", Observed::text("absent")),
+        ]),
+        Observed::table([
+            ("mode", Observed::text(mode)),
+            ("digest", Observed::text(digest)),
+            (
+                "bak",
+                Observed::text(gb_exists_state(
+                    &host.fixture.root_worktree.join(".git.bak"),
+                )),
+            ),
+        ]),
+    )?;
+    Ok(())
+}
+
 // --- Interruption -----------------------------------------------------------
 
 /// The signal that interrupted the run, if any: a handler cannot unwind, so the
@@ -1250,7 +1655,9 @@ impl Driver {
         }
         let guest: Vec<&str> = text
             .lines()
-            .filter(|line| line.starts_with("CM-") || line.starts_with("GM-"))
+            .filter(|line| {
+                line.starts_with("CM-") || line.starts_with("GM-") || line.starts_with("GB-")
+            })
             .collect();
         write_json(
             &self.evidence.join(format!("{row}-after.json")),
@@ -1349,6 +1756,38 @@ impl Driver {
             argv.push(GM_ALIAS.to_owned());
         }
         self.run_row(row, argv, "shell", Some(&gm.worktree))
+    }
+
+    fn launch_gb(
+        &mut self,
+        gb: &GbFixture,
+        row: &str,
+        phase: &str,
+        flags: &[String],
+        extra: &[String],
+    ) -> Result<String, String> {
+        let cwd = match phase {
+            "dir" => &gb.dir_project,
+            "file" => &gb.file_worktree,
+            "root-dir" => &gb.root_dir_project,
+            "root-file" => &gb.root_worktree,
+            _ => return Err(format!("{row}: unknown boundary phase {phase}")),
+        };
+        let mut argv = vec![self.binary.clone()];
+        argv.extend(LAUNCH_OPTIONS.iter().map(|option| (*option).to_owned()));
+        argv.extend(flags.iter().cloned());
+        argv.push("--image".to_owned());
+        argv.push(self.image.clone());
+        argv.extend(extra.iter().cloned());
+        for argument in [
+            "shell".to_owned(),
+            "bash".to_owned(),
+            format!("./{GB_PROBE}"),
+            phase.to_owned(),
+        ] {
+            argv.push(argument);
+        }
+        self.run_row(row, argv, "shell", Some(cwd))
     }
 
     /// Tear one launch down, refusing while a VM that holds the fixtures may
@@ -1519,6 +1958,7 @@ impl Driver {
         self.named_set_rows(receipt)?;
         self.tool_rows(receipt)?;
         self.git_metadata_rows(receipt)?;
+        self.git_boundary_rows(receipt)?;
 
         // The read-only trees are the last thing measured: every row that had a
         // chance to write them is finished and its VM proven absent.
@@ -2097,6 +2537,30 @@ impl Driver {
         Ok(())
     }
 
+    // ---- The nested .git mount boundary rows (#1024) ------------------------
+
+    fn git_boundary_rows(&mut self, receipt: &mut Receipt) -> Result<(), String> {
+        let gb = build_gb_fixture(&self.work, &self.fixtures.join(GB_PROBE))?;
+        let host = GbHost { fixture: gb };
+        let baseline = GbBaseline::measure(&host)?;
+        write_json(
+            &self.evidence.join("gb-before.json"),
+            &json!({
+                "dir-tree": baseline.dir_tree,
+                "root-dir-tree": baseline.root_dir_tree,
+                "file-mode": baseline.file_mode,
+                "file-digest": baseline.file_digest,
+                "root-file-mode": baseline.root_file_mode,
+                "root-file-digest": baseline.root_file_digest,
+            }),
+        )?;
+        let mut seam = LiveGbSeam {
+            driver: self,
+            host: &host,
+        };
+        run_gb_group(&mut seam, &host, receipt, &baseline)
+    }
+
     /// The `finally` block: teardown, then the evidence, then the scratch.
     ///
     /// Receipts and logs survive even when a row fails; nothing here snapshots the
@@ -2150,6 +2614,30 @@ impl Seam for LiveSeam<'_> {
     ) -> Result<String, String> {
         let fixture = &self.host.fixture;
         self.driver.launch_gm(fixture, row, phase, flags, extra)
+    }
+
+    fn cleanup(&mut self, row: &str) -> Result<(), String> {
+        self.driver.cleanup(row)
+    }
+}
+
+/// The live launch half of the GB group: the real candidate, into each fixture
+/// project's cwd.
+struct LiveGbSeam<'a> {
+    driver: &'a mut Driver,
+    host: &'a GbHost,
+}
+
+impl Seam for LiveGbSeam<'_> {
+    fn launch(
+        &mut self,
+        row: &str,
+        phase: &str,
+        flags: &[String],
+        extra: &[String],
+    ) -> Result<String, String> {
+        let fixture = &self.host.fixture;
+        self.driver.launch_gb(fixture, row, phase, flags, extra)
     }
 
     fn cleanup(&mut self, row: &str) -> Result<(), String> {

@@ -352,6 +352,7 @@ syntax_check=(
     script/test/config-mounts-contract.sh
     script/test/fixtures/config-mounts/guest-cm-probe.sh
     script/test/fixtures/config-mounts/guest-gm-probe.sh
+    script/test/fixtures/config-mounts/guest-gb-probe.sh
     script/test/fixtures/config-dir-guard/guest-n1a.sh
     script/test/fixtures/config-dir-guard/guest-n1b.sh
     script/test/fixtures/config-dir-guard/guest-n3.sh
@@ -429,6 +430,7 @@ shellcheck_files=(
     script/test/config-mounts-contract.sh
     script/test/fixtures/config-mounts/guest-cm-probe.sh
     script/test/fixtures/config-mounts/guest-gm-probe.sh
+    script/test/fixtures/config-mounts/guest-gb-probe.sh
     script/test/fixtures/config-dir-guard/guest-n1a.sh
     script/test/fixtures/config-dir-guard/guest-n1b.sh
     script/test/fixtures/config-dir-guard/guest-n3.sh
@@ -547,6 +549,8 @@ assert_listed 'bash -n' 'script/test/fixtures/config-mounts/guest-cm-probe.sh' "
 assert_listed 'shellcheck' 'script/test/config-mounts-live.sh' "${shellcheck_files[@]}"
 assert_listed 'shellcheck' 'script/test/config-mounts-contract.sh' "${shellcheck_files[@]}"
 assert_listed 'shellcheck' 'script/test/fixtures/config-mounts/guest-cm-probe.sh' "${shellcheck_files[@]}"
+assert_listed 'bash -n' 'script/test/fixtures/config-mounts/guest-gb-probe.sh' "${syntax_check[@]}"
+assert_listed 'shellcheck' 'script/test/fixtures/config-mounts/guest-gb-probe.sh' "${shellcheck_files[@]}"
 # #455's sweep lib is sourced by e2e.sh, so both guards need it as an input:
 # the linter resolves a sourced file only when it is one of the inputs. Nothing
 # scans script/test/, so the new contract needs its own pair as well.

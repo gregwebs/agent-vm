@@ -34,8 +34,9 @@ use std::{
 use serde_json::json;
 
 use crate::config_mounts::{
-    BLOCKED_NOTE, Baseline, GM_ROWS, GmFixture, GmHost, GmOutcome, Observed, Receipt, Seam,
-    build_gm_fixture, gm_commit_row, gm_git, gm_n2_host_row, run_gm_group,
+    BLOCKED_NOTE, Baseline, GB_ROWS, GM_ROWS, GbBaseline, GbHost, GmFixture, GmHost, GmOutcome,
+    Observed, Receipt, Seam, build_gb_fixture, build_gm_fixture, gm_commit_row, gm_git,
+    gm_n2_host_row, run_gb_group, run_gm_group,
 };
 use crate::egress_probe::run_command_bounded;
 
@@ -429,6 +430,105 @@ fn dispatch_checks(repo: &Path, scratch: &Path, checks: &mut Checks) -> Result<(
         ],
         seam.cleaned.clone(),
     );
+
+    // (d) The nested .git boundary group's dispatch: fake launches, real host
+    //     oracles over the real GB fixture.
+    let gb = build_gb_fixture(
+        &work,
+        &repo.join("script/test/fixtures/config-mounts/guest-gb-probe.sh"),
+    )?;
+    let host = GbHost { fixture: gb };
+    let baseline = GbBaseline::measure(&host)?;
+    let mut seam = FakeSeam::default();
+    seam.text(
+        "dir",
+        "GB-D1 marker=shadow mount=mounted write=allowed rename=denied rm=denied umount=denied\n",
+    );
+    seam.text(
+        "file",
+        "GB-F1 mount=mounted write=denied rename_over=denied rename_away=denied unlink=denied \
+         umount=denied\n",
+    );
+    seam.text(
+        "root-dir",
+        "GB-RD marker=shadow mount=mounted umount=allowed underlying=present rename=allowed \
+         restore=allowed\n",
+    );
+    seam.text(
+        "root-file",
+        "GB-RF mount=mounted umount=allowed underlying=present rename=allowed restore=allowed\n",
+    );
+    let mut receipt = Receipt::new(&scratch.join("boundary.tsv"), true);
+    checks.check(
+        "(d) boundary dispatch outcome",
+        Ok(()),
+        run_gb_group(&mut seam, &host, &mut receipt, &baseline),
+    );
+    checks.check(
+        "(d) boundary launches",
+        vec![
+            ("GB-D1", "dir"),
+            ("GB-F1", "file"),
+            ("GB-RD", "root-dir"),
+            ("GB-RF", "root-file"),
+        ],
+        seam.launched
+            .iter()
+            .map(|(row, phase, _, _)| (row.as_str(), phase.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    checks.check(
+        "(d) boundary root flags",
+        vec![false, false, true, true],
+        seam.launched
+            .iter()
+            .map(|(_, _, flags, _)| flags.iter().any(|flag| flag == "--root"))
+            .collect::<Vec<_>>(),
+    );
+    checks.check(
+        "(d) boundary totals",
+        json!({"rows": 8, "passed": 8, "blocked": [], "failed": []}),
+        receipt.totals(),
+    );
+    checks.check(
+        "(d) boundary cleanups",
+        vec!["GB-D1", "GB-F1", "GB-RD", "GB-RF"],
+        seam.cleaned.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let boundary = fs::read_to_string(scratch.join("boundary.tsv"))
+        .map_err(|error| format!("{}: {error}", scratch.display()))?;
+    let boundary_statuses: Vec<&str> = boundary
+        .lines()
+        .filter_map(|line| line.rsplit_once('\t').map(|(_, status)| status))
+        .collect();
+    checks.check(
+        "(d) boundary rows",
+        vec!["PASS"; GB_ROWS.len()],
+        boundary_statuses,
+    );
+
+    // (e) A host .git that changed after the baseline must fail the host oracle.
+    let head = host.fixture.dir_project.join(".git/HEAD");
+    fs::write(&head, "changed\n").map_err(|error| format!("{}: {error}", head.display()))?;
+    let mut seam = FakeSeam::default();
+    seam.text(
+        "dir",
+        "GB-D1 marker=shadow mount=mounted write=allowed rename=denied rm=denied umount=denied\n",
+    );
+    let mut receipt = Receipt::new(&scratch.join("boundary-changed.tsv"), true);
+    match run_gb_group(&mut seam, &host, &mut receipt, &baseline) {
+        Err(error) => checks.check(
+            "(e) changed host .git fails the oracle",
+            true,
+            error.starts_with("GB-D1-host: "),
+        ),
+        Ok(()) => checks.fail("(e) a changed host .git passed the oracle".to_owned()),
+    }
+    checks.check(
+        "(e) totals",
+        json!({"rows": 2, "passed": 1, "blocked": [], "failed": ["GB-D1-host"]}),
+        receipt.totals(),
+    );
     Ok(())
 }
 
@@ -467,10 +567,11 @@ fn writer(fixture: &GmFixture) -> impl FnMut() -> String + 'static {
 
 /// The scripts the config-mounts contract depends on. Each must be in both guard
 /// lists, and a copy of `ci-contracts.sh` without one entry must refuse by name.
-const GUARDED: [&str; 3] = [
+const GUARDED: [&str; 4] = [
     "script/test/config-mounts-live.sh",
     "script/test/config-mounts-contract.sh",
     "script/test/fixtures/config-mounts/guest-cm-probe.sh",
+    "script/test/fixtures/config-mounts/guest-gb-probe.sh",
 ];
 
 fn guard_mutations(repo: &Path) -> Result<String, String> {
