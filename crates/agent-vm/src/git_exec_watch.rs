@@ -3,7 +3,9 @@
 //!
 //! An ordinary checkout is mounted read-write, `.git` included, so a guest can
 //! add a hook or a config key that later runs on the host. This detects the
-//! change and does not prevent it.
+//! change and does not prevent it: host Git, which editors and shell prompts run
+//! in the background, may have run the planted command before the session ended
+//! (#1010).
 //!
 //! Everything under `.git` is guest-controlled, so a snapshot never follows a
 //! symlink, never opens a special file, never runs `git`, and is bounded. What
@@ -338,8 +340,9 @@ fn warning(project_dir: &Path, changes: &[(Change, &Path)]) -> String {
         ));
     }
     text.push_str(
-        "\n    Git on this host can run commands from these files, and a shell prompt may run Git \
-         for you.\n    Review them before you use Git in this project.",
+        "\n    Git on this host can run commands from these files. If Git ran here during the \
+         session, even from an editor or shell prompt, it may already have run them.\n    Review \
+         them before you use Git in this project again.",
     );
     text
 }
@@ -370,8 +373,10 @@ impl GitExecWatch {
         if may_still_run {
             notices.emit(format!(
                 "==> WARNING: could not conclusively check Git hooks and config in {}: the \
-                 sandbox is not confirmed stopped and may still change them. Make sure it is \
-                 stopped, then review them before you use Git in this project.",
+                 sandbox is not confirmed stopped and may still change them. If Git ran here \
+                 during the session, even from an editor or shell prompt, it may already have \
+                 run commands from them. Make sure the sandbox is stopped, then review them \
+                 before you use Git in this project again.",
                 crate::one_line::path(&self.project_dir)
             ))?;
         }

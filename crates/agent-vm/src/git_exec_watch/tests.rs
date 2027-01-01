@@ -42,6 +42,25 @@ fn a_guest_not_confirmed_stopped_is_warned_about_even_without_a_change() {
     assert!(output.contains("not confirmed stopped"), "{output}");
 }
 
+/// The check runs after the session, so it must not imply that reviewing first
+/// keeps the host safe.
+#[test]
+fn both_warnings_say_that_host_git_may_already_have_run_the_change() {
+    let project = project();
+    let changed = report(project.path(), |root| {
+        fs::write(root.join(".git/config"), "[core]\nfsmonitor=x\n").unwrap();
+    });
+    assert!(changed.contains("may already have run"), "{changed}");
+
+    let watch = GitExecWatch::start(project.path()).unwrap();
+    let mut output = Vec::new();
+    watch
+        .report(true, &mut LaunchNotices::new(&mut output))
+        .unwrap();
+    let unstopped = String::from_utf8(output).unwrap();
+    assert!(unstopped.contains("may already have run"), "{unstopped}");
+}
+
 #[test]
 fn submodule_and_worktree_git_directories_are_watched() {
     let project = project();

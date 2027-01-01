@@ -31,7 +31,12 @@ flowchart LR
     project -->|git, make, direnv, ...| host[Runs on the host as you]
 ```
 
-When a session ends, `agent-vm` prints a warning that names each file added, changed, or removed under `.git/hooks`, and in `.git/config`, `.git/config.worktree`, and `.git/commondir`; it checks the same files of submodules (`.git/modules/`) and added worktrees (`.git/worktrees/`), and reports a replaced `.git`. **This detects a change; it does not prevent one.** Review the named files with a pager or editor before you run Git in that project.
+When a session ends, `agent-vm` prints a warning that names each file added, changed, or removed under `.git/hooks`, and in `.git/config`, `.git/config.worktree`, and `.git/commondir`; it checks the same files of submodules (`.git/modules/`) and added worktrees (`.git/worktrees/`), and reports a replaced `.git`. **This detects a change; it does not prevent one, and it can come too late.** If Git ran in the project on the host during the session, it may already have run a planted command. Editors and shell prompts often run `git status` in the background.
+
+- **During a session:** do not run Git on the host in that project, and close editors and shell prompts that do. To avoid the risk, give the agent a separate clone and bring its work back through your Git server.
+- **After a warning:** review the named files with a pager, not in an editor that runs Git, before you use Git there again. If you did not make the change and Git may have run, treat it as code that ran as you.
+
+Preventing the change is tracked in [#1010](https://github.com/gregwebs/agent-vm/issues/1010).
 
 It also names a `HEAD` file added, changed, or removed at the project root. If `.git` is missing or broken, Git takes the project directory itself for a repository and runs commands from a `config` and `hooks/` there; that needs this `HEAD`. Delete a new one unless you expect it.
 
