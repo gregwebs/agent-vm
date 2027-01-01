@@ -23,9 +23,35 @@ A launch provisions only the credentials declared by its tool and its `tools` cl
 - Real tokens are stored in host-only `<state-root>/<hash>.secrets/` (mode `0700`, outside guest bind mounts) and re-read per connection.
 - Microsandbox's own host secret store is forced to its owner-private file backend (`MSB_SECRET_STORE=file`) at startup, so launches never prompt for macOS Keychain access. This is separate from `agent-vm secret`'s `dev.agent-vm.credentials` store.
 - For Claude, Codex, and Antigravity, an expired token triggers a host-side OAuth refresh hook that rotates the host login and returns placeholders to the guest. Copilot and static keys recapture on relaunch.
-- GitHub credentials (`gh auth token`) are independent of tool credentials and restricted to host-approved repositories (`agent-vm config repos`) plus `--repo OWNER/REPO` flags. Pass `--no-git` to disable GitHub injection. GraphQL mutations are blocked at the proxy.
+- GitHub credentials (`gh auth token`) are independent of tool credentials and restricted to host-approved repositories (`agent-vm config repos`) plus `--repo OWNER/REPO` flags. Pass `--no-git` to disable GitHub injection. See [What repository approval grants](#what-repository-approval-grants).
 - A placeholder sent to an allowed host that does not own its credential is forwarded unchanged (no secret value), so that host answers with its own auth error and `agent-vm access` shows nothing ([ADR-0093](../adr/0093-prefer-upstream-mechanisms-over-fork-patches.md)). Check the tool's base URL.
 - A `403` (`secret_policy_denied`) means the host secret could not be read, or the destination is not an allowed one. Do not log in inside the guest; run `agent-vm access` on the host to inspect the refusal.
+
+### What repository approval grants
+
+Approval grants day-to-day work on the repository, not administration ([ADR-0095](../adr/0095-repository-approval-excludes-administration.md)):
+
+| Area | Read | Write |
+|---|---|---|
+| `git` clone, fetch, push | yes | yes |
+| Contents, commits, branches, tags, git data | yes | yes; not branch protection or branch rename |
+| Issues, comments, labels, milestones | yes | yes; not dependencies or related issues |
+| Pull requests, reviews, merge | yes | yes; not review dismissal |
+| Check runs, check suites, commit statuses | yes | yes |
+| Releases | yes | yes |
+| Actions runs, jobs, artifacts, caches | yes | rerun, cancel, delete, workflow dispatch |
+| The repository itself, rulesets, environments | yes | no |
+| Collaborators, invitations, deploy keys, webhooks, runners, Actions permissions, secrets, variables, transfer | no | no |
+
+Every other REST route gets a `403` that names it, and all GraphQL mutations are blocked. The exact list is [`repo_routes.rs`](../../crates/agent-vm/src/intercept_hook/repo_routes.rs).
+
+This limits routes, not what the token may do on them: an admin token can still bypass branch protection when it pushes or merges. Use a [fine-grained token](https://github.com/settings/personal-access-tokens) limited to the repositories you approve, with read and write on Contents, Issues, Pull requests, Actions and Commit statuses, and no Administration permission. `gh` prefers `GH_TOKEN` over its stored login:
+
+```bash
+GH_TOKEN="$MY_FINE_GRAINED_TOKEN" agent-vm claude
+```
+
+Issue dependencies (`blocked_by`) and related issues (`relates_to`) are read-only: a write names the other issue by global ID, which could expose an issue from an unapproved repository. Set these links on the host. Sub-issue writes are allowed and carry the same risk for repositories of the same owner; a fine-grained token limits which are exposed.
 
 ### Agent notes (`pi`, `dsh`, `agy`)
 

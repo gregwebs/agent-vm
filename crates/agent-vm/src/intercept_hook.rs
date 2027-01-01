@@ -27,6 +27,7 @@ use crate::{host_credential, secret_bytes::SecretBytes, secrets};
 
 mod http;
 mod oauth_refresh;
+mod repo_routes;
 mod response_filter;
 
 #[derive(ClapArgs)]
@@ -1213,7 +1214,11 @@ fn forward_github_api_with(
         Some((p, q)) => (p, q),
         None => (path.as_str(), ""),
     };
-    let access = if path_no_query == "/graphql" {
+    let access = if has_method_override(headers) {
+        // The policy judges the request line; a header that changes the
+        // method upstream would be judged by nobody.
+        GithubAccess::Deny("agent-vm: HTTP method override headers are not permitted".to_string())
+    } else if path_no_query == "/graphql" {
         // Our verdict comes from the body, so the body must be the only
         // thing GitHub can execute. Two guards on that:
         //
@@ -1377,6 +1382,18 @@ fn build_upstream_request(
     })
 }
 
+fn has_method_override(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, _)| {
+        [
+            "x-http-method-override",
+            "x-http-method",
+            "x-method-override",
+        ]
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+    })
+}
+
 fn is_single_json_content_type(headers: &[(String, String)]) -> bool {
     let mut ct_values = headers
         .iter()
@@ -1484,8 +1501,9 @@ enum GithubAccess {
 
 /// Policy decision for an api.github.com request.
 ///
-/// **Spec:** allow-listed repositories receive host authentication;
-/// off-list, malformed, and unknown REST routes receive a proxy 403.
+/// **Spec:** the [`repo_routes`] of allow-listed repositories receive host
+/// authentication; off-list, malformed, administrative, and unknown REST
+/// routes receive a proxy 403.
 ///
 /// The authenticated utility surface is intentionally method-specific:
 /// `GET /user`, `GET /user/orgs[/...]`, `GET /rate_limit`, `GET /meta`,
@@ -1494,14 +1512,14 @@ enum GithubAccess {
 fn github_access(method: &str, path: &str, allowed: &[String]) -> GithubAccess {
     let p = path.split_once('?').map(|(p, _)| p).unwrap_or(path);
 
-    // Reject `..` traversal anywhere. GitHub server-normalises `..`,
+    // Reject dot segments anywhere. GitHub server-normalises `..`,
     // so a crafted `/repos/<allowed>/.../../<victim>/private` could
     // otherwise resolve upstream to a different repo than we
     // approved. Cheap to reject up front for any method.
     for seg in p.split('/') {
-        if seg == ".." {
+        if seg == "." || seg == ".." {
             return GithubAccess::Deny(format!(
-                "agent-vm: path {path:?} contains '..' (traversal rejected)"
+                "agent-vm: path {path:?} contains a '.' or '..' segment (traversal rejected)"
             ));
         }
     }
@@ -1515,11 +1533,17 @@ fn github_access(method: &str, path: &str, allowed: &[String]) -> GithubAccess {
             return GithubAccess::Deny("agent-vm: malformed repository route".to_string());
         }
         let slug = format!("{owner}/{repo}");
-        if allowed.iter().any(|a| a.eq_ignore_ascii_case(&slug)) {
+        if !allowed.iter().any(|a| a.eq_ignore_ascii_case(&slug)) {
+            return GithubAccess::Deny(format!(
+                "agent-vm: repository {slug} is not on the allow-list"
+            ));
+        }
+        if repo_routes::permits(method, &rest[slug.len()..]) {
             return GithubAccess::Authenticated;
         }
         return GithubAccess::Deny(format!(
-            "agent-vm: repository {slug} is not on the allow-list"
+            "agent-vm: GitHub REST route {method} {p} is not permitted on an approved \
+             repository; do repository administration on the host"
         ));
     }
 
@@ -1984,17 +2008,173 @@ mod tests {
     // ── github_access: allow-listed = my access ───────────────────
 
     #[test]
-    fn gh_access_allow_listed_repo_is_authenticated() {
+    fn gh_access_allow_listed_repo_is_authenticated_for_normal_work() {
         let allowed = al(&["wirenboard/agent-vm"]);
-        for m in ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"] {
+        for (method, route) in [
+            ("GET", ""),
+            ("GET", "?per_page=1"),
+            ("GET", "/contents"),
+            ("GET", "/contents/"),
+            ("GET", "/contents/.github/workflows/ci.yml?ref=main"),
+            ("PUT", "/contents/src/lib.rs"),
+            ("DELETE", "/contents/src/lib.rs"),
+            ("GET", "/branches/main/protection"),
+            ("GET", "/rulesets"),
+            ("GET", "/compare/main...feature/x"),
+            ("POST", "/git/refs"),
+            ("PATCH", "/git/refs/heads/feature/x"),
+            ("DELETE", "/git/refs/heads/feature/x"),
+            ("GET", "/issues?state=open"),
+            ("POST", "/issues"),
+            ("PATCH", "/issues/7"),
+            ("POST", "/issues/7/comments"),
+            ("POST", "/issues/7/labels"),
+            ("POST", "/issues/7/sub_issues"),
+            ("GET", "/issues/7/dependencies/blocked_by"),
+            ("GET", "/issues/7/relates_to"),
+            ("POST", "/issues/7/suggestions/9/approve"),
+            ("PATCH", "/issues/7/artifacts/1"),
+            ("PUT", "/pulls/7/artifacts/report"),
+            ("GET", "/stacks"),
+            ("POST", "/stacks"),
+            ("POST", "/stacks/2/add"),
+            ("GET", "/actions/concurrency_groups/ci"),
+            ("PATCH", "/issues/comments/9"),
+            ("GET", "/pulls/7/files"),
+            ("POST", "/pulls"),
+            ("PATCH", "/pulls/7"),
+            ("POST", "/pulls/7/reviews"),
+            ("POST", "/pulls/7/comments/9/replies"),
+            ("PUT", "/pulls/7/merge"),
+            ("GET", "/commits/feature/x/check-runs"),
+            ("POST", "/statuses/abc123"),
+            ("POST", "/check-runs"),
+            ("POST", "/releases"),
+            ("PATCH", "/releases/3"),
+            ("DELETE", "/releases/assets/3"),
+            ("GET", "/actions/runs/5/logs"),
+            ("GET", "/actions/jobs/5/logs"),
+            ("POST", "/actions/runs/5/rerun-failed-jobs"),
+            ("POST", "/actions/runs/5/cancel"),
+            ("POST", "/actions/workflows/ci.yml/dispatches"),
+        ] {
+            let path = format!("/repos/wirenboard/agent-vm{route}");
             assert_eq!(
-                github_access(m, "/repos/wirenboard/agent-vm", &allowed),
+                github_access(method, &path, &allowed),
                 GithubAccess::Authenticated,
-                "{m} /repos/wirenboard/agent-vm should be Authenticated"
+                "{method} {path} should be Authenticated"
             );
-            assert_eq!(
-                github_access(m, "/repos/wirenboard/agent-vm/issues", &allowed),
-                GithubAccess::Authenticated,
+        }
+    }
+
+    /// Every one of these is denied for every method the proxy forwards.
+    const ADMIN_ONLY_ROUTES: &[&str] = &[
+        "/transfer",
+        "/collaborators",
+        "/collaborators/mallory",
+        "/invitations",
+        "/invitations/1",
+        "/keys",
+        "/keys/1",
+        "/hooks",
+        "/hooks/1",
+        "/hooks/1/config",
+        "/actions/runners",
+        "/actions/runners/1",
+        "/actions/runners/registration-token",
+        "/actions/runners/generate-jitconfig",
+        "/actions/permissions",
+        "/actions/permissions/workflow",
+        "/actions/secrets",
+        "/actions/secrets/TOKEN",
+        "/actions/variables",
+        "/actions/variables/NAME",
+        "/dependabot/secrets",
+        "/dependabot/secrets/TOKEN",
+        "/codespaces/secrets",
+        "/codespaces/secrets/TOKEN",
+        "/environments/prod/secrets",
+        "/environments/prod/secrets/TOKEN",
+        "/environments/prod/variables",
+        "/environments/prod/variables/NAME",
+        // Not named by any table, like a route GitHub adds later.
+        "/some-new-admin-route",
+    ];
+
+    fn assert_route_denied(method: &str, path: &str) {
+        match github_access(method, path, &al(&["allowed/repo"])) {
+            GithubAccess::Deny(reason) => assert!(
+                reason.contains(path.split('?').next().unwrap()),
+                "denial must name the route: {reason}"
+            ),
+            GithubAccess::Authenticated => panic!("{method} {path} must be denied"),
+        }
+    }
+
+    #[test]
+    fn gh_access_admin_routes_are_denied_on_approved_repository() {
+        const METHODS: [&str; 5] = ["GET", "POST", "PATCH", "PUT", "DELETE"];
+        for route in ADMIN_ONLY_ROUTES {
+            for method in METHODS {
+                assert_route_denied(method, &format!("/repos/allowed/repo{route}?a=1"));
+            }
+        }
+        // `POST` is GitHub's legacy spelling of `PATCH`.
+        for method in ["POST", "PATCH", "PUT", "DELETE"] {
+            assert_route_denied(method, "/repos/allowed/repo");
+            assert_route_denied(method, "/repos/allowed/repo/branches/main/protection");
+            assert_route_denied(method, "/repos/allowed/repo/rulesets");
+            assert_route_denied(method, "/repos/allowed/repo/rulesets/1");
+            assert_route_denied(method, "/repos/allowed/repo/environments/prod");
+        }
+        for (method, route) in [
+            ("PUT", "/branches/main/protection/required_status_checks"),
+            ("POST", "/branches/main/rename"),
+            ("POST", "/forks"),
+            ("POST", "/dispatches"),
+            ("PUT", "/topics"),
+            ("PUT", "/actions/workflows/ci.yml/disable"),
+            ("POST", "/actions/runs/5/approve"),
+            ("POST", "/actions/runs/5/pending_deployments"),
+            ("PUT", "/pulls/7/reviews/9/dismissals"),
+            // The body names the other issue by global ID, in any repository.
+            ("POST", "/issues/7/dependencies/blocked_by"),
+            ("DELETE", "/issues/7/dependencies/blocked_by/9"),
+            ("POST", "/issues/7/relates_to"),
+            ("DELETE", "/issues/7/relates_to/9"),
+        ] {
+            assert_route_denied(method, &format!("/repos/allowed/repo{route}"));
+        }
+    }
+
+    #[test]
+    fn gh_access_admin_routes_are_not_reachable_by_respelling() {
+        for (method, path) in [
+            ("GET", "/repos/allowed/repo/Keys"),
+            ("GET", "/repos/allowed/repo/%6beys"),
+            ("GET", "/repos/allowed/repo/actions/%72unners"),
+            ("GET", "/repos/allowed/repo/environments/prod/%73ecrets"),
+            ("GET", "/repos/allowed/repo//keys"),
+            ("GET", "/repos/allowed/repo/keys/"),
+            ("GET", "/repos/allowed/repo/actions//secrets"),
+            ("GET", "/repos/allowed/repo/./keys"),
+            ("GET", "/repos/allowed/repo/contents/../keys"),
+            ("GET", "/repos/allowed/repo/keys.json"),
+            ("DELETE", "/repos/allowed/repo/"),
+            ("PATCH", "/repos/Allowed/Repo"),
+            ("delete", "/repos/allowed/repo/contents/x"),
+            ("GET", "/repos//allowed/repo/keys"),
+            ("GET", "//repos/allowed/repo/keys"),
+            ("GET", "/Repos/allowed/repo/keys"),
+            ("GET", "/repositories/1"),
+            ("DELETE", "/repositories/1/keys/2"),
+        ] {
+            assert!(
+                matches!(
+                    github_access(method, path, &al(&["allowed/repo"])),
+                    GithubAccess::Deny(_)
+                ),
+                "{method} {path} must be denied"
             );
         }
     }
@@ -2025,7 +2205,7 @@ mod tests {
             GithubAccess::Authenticated,
         );
         assert_eq!(
-            github_access("DELETE", "/repos/WIRENBOARD/AGENT-VM", &allowed),
+            github_access("GET", "/repos/WIRENBOARD/AGENT-VM", &allowed),
             GithubAccess::Authenticated,
         );
     }
@@ -4406,6 +4586,42 @@ mod tests {
                 .expect("empty body")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn forward_github_api_never_sends_admin_or_overridden_requests() {
+        struct UnreachableTransport;
+        impl UpstreamTransport for UnreachableTransport {
+            fn send(&self, request: &UpstreamRequest) -> Result<UpstreamResponse> {
+                panic!("{} {} reached upstream", request.method, request.url);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = state_dir_with_gh(dir.path(), Some(b"GH-TOKEN-1011\n"));
+        for head in [
+            "DELETE /repos/allowed/repo HTTP/1.1",
+            "PATCH https://api.github.com/repos/allowed/repo HTTP/1.1",
+            "POST /repos/allowed/repo/hooks HTTP/1.1",
+            "PUT /repos/allowed/repo/collaborators/mallory?permission=admin HTTP/1.1",
+            "DELETE /repositories/1 HTTP/1.1",
+            "POST /repos/allowed/repo/releases HTTP/1.1\r\nX-HTTP-Method-Override: DELETE",
+            "GET /repos/allowed/repo HTTP/1.1\r\nx-http-method: DELETE",
+            "POST /graphql HTTP/1.1\r\nContent-Type: application/json\r\nX-Method-Override: PUT",
+        ] {
+            let request = format!("{head}\r\nHost: api.github.com\r\n\r\n");
+            let response = forward_github_api_with(
+                request.as_bytes(),
+                &["allowed/repo".to_string()],
+                &state_dir,
+                &UnreachableTransport,
+            )
+            .expect("synthesized denial");
+            assert!(
+                response.as_bytes().starts_with(b"HTTP/1.1 403 "),
+                "{head} must get a 403"
+            );
+        }
     }
 
     #[test]
