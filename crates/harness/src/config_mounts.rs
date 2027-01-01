@@ -86,10 +86,10 @@ pub const GB_ROWS: [&str; 8] = [
 // --- The config documents ---------------------------------------------------
 
 /// The named-mount-set document (#397). Declared only, it selects nothing; with
-/// `mounts = ["all-set"]` prepended it selects the three leaves, and a repeated
+/// `mounts = ["set:all-set"]` prepended it selects the three leaves, and a repeated
 /// reference inside `all-set` must change nothing.
 const SETS_TABLE: &str = r#"[mount_sets]
-all-set = ["ro-set", "rw-set", "fork-set", "ro-set"]
+all-set = ["set:ro-set", "set:rw-set", "set:fork-set", "set:ro-set"]
 ro-set = ["~/cm/ro:/cm/ro:ro"]
 rw-set = ["~/cm/rw:/cm/rw:rw"]
 fork-set = ["~/cm/fork:/cm/fork:fork"]
