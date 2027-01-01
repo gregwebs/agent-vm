@@ -116,23 +116,20 @@ async fn finish_launch<T, W>(
     command: &str,
     log_dir: &str,
     profile: bool,
-    shadow_dir: Option<&Path>,
+    shadow_launch: Option<&crate::git_harvest::ShadowLaunch>,
 ) -> Result<i32>
 where
     T: ExecTeardown,
     W: NoticeSink,
 {
     let t_stop = Instant::now();
-    let exit = match ended {
+    let exit_result: Result<i32> = match ended {
         SessionEnd::Guest { .. } => {
-            live_launch_result(
-                notices.emit("==> Stopping sandbox"),
-                mode,
-                teardown,
-                log_dir,
-            )
-            .await?;
-            after_session(teardown, ended, command).await?
+            let stopping = notices.emit("==> Stopping sandbox");
+            match live_launch_result(stopping, mode, teardown, log_dir).await {
+                Ok(()) => after_session(teardown, ended, command).await,
+                Err(error) => Err(error),
+            }
         }
         SessionEnd::Forced(forced) => {
             let delivery = notices.emit_detached(format!(
@@ -145,9 +142,10 @@ where
             ));
             let exit = after_session(teardown, ended, command).await;
             delivery.settle();
-            exit?
+            exit
         }
     };
+    let shadow_outcome = shadow_launch.map(crate::git_harvest::harvest);
     if profile {
         let line = format!("[profile] stop+remove: {:?}", t_stop.elapsed());
         match ended {
@@ -155,12 +153,17 @@ where
             SessionEnd::Forced(_) => notices.emit_detached(line).settle(),
         }
     }
-    if let Some(dir) = shadow_dir {
-        notices.emit(format!(
-            "==> Git shadow retained at {}",
-            crate::one_line::path(dir)
-        ))?;
+    match shadow_outcome {
+        None => {}
+        Some(crate::git_harvest::HarvestOutcome::Unchanged) => {}
+        Some(crate::git_harvest::HarvestOutcome::Imported(refs)) => {
+            notices.emit(format!("==> Imported Git refs: {}", refs.join(", ")))?;
+        }
+        Some(crate::git_harvest::HarvestOutcome::Failed { warning }) => {
+            notices.emit(warning)?;
+        }
     }
+    let exit = exit_result?;
     Ok(exit)
 }
 
@@ -319,8 +322,8 @@ pub(crate) struct SessionLaunch<'a> {
     pub(crate) access_prompt_setting: crate::env_flag::FlagValue,
     pub(crate) access_prompt_warning: Option<String>,
     pub(crate) notify_settings: &'a crate::notify::Settings,
-    /// Retained per-session shadow Git directory, printed on exit (#1027).
-    pub(crate) shadow_dir: Option<&'a Path>,
+    /// Per-session shadow Git state harvested on exit (#1028).
+    pub(crate) shadow_launch: Option<&'a crate::git_harvest::ShadowLaunch>,
     /// `Some` when `AGENT_VM_PROFILE` was set at boot: the instant creation began.
     pub(crate) profile: Option<Instant>,
 }
@@ -470,7 +473,7 @@ impl<'a, S: Created + 'a> SessionRunner<'a, S> {
             access_prompt_warning,
             notify_settings,
             profile,
-            shadow_dir,
+            shadow_launch,
         } = launch;
         let mode = execution.mode();
         let target = ExecTarget {
@@ -751,7 +754,7 @@ impl<'a, S: Created + 'a> SessionRunner<'a, S> {
             inner_cmd,
             log_dir,
             profile.is_some(),
-            shadow_dir,
+            shadow_launch,
         )
         .await?;
 

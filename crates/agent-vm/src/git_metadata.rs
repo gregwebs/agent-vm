@@ -115,13 +115,20 @@ pub(crate) struct GitMetadataMounts {
     requests: Vec<MountRequest>,
     report: GitMetadataReport,
     shadow: Option<crate::git_shadow::ShadowPlan>,
+    shadow_launch: Option<crate::git_harvest::ShadowLaunch>,
 }
 
 impl GitMetadataMounts {
     /// Split the requests from the report so `launch` can append the requests
     /// without cloning them and still describe them afterwards.
-    pub(crate) fn into_parts(self) -> (Vec<MountRequest>, GitMetadataReport) {
-        (self.requests, self.report)
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<MountRequest>,
+        GitMetadataReport,
+        Option<crate::git_harvest::ShadowLaunch>,
+    ) {
+        (self.requests, self.report, self.shadow_launch)
     }
 
     /// Seed a pending shadow and turn it into the writable `.git`, read-only
@@ -132,7 +139,7 @@ impl GitMetadataMounts {
         let Some(plan) = self.shadow.take() else {
             return Ok(self);
         };
-        crate::git_shadow::seed(&plan)?;
+        let launch = crate::git_shadow::seed(plan.clone())?;
         let shadow_git =
             fs::canonicalize(&plan.shadow_git).unwrap_or_else(|_| plan.shadow_git.clone());
         let requests = vec![
@@ -173,6 +180,7 @@ impl GitMetadataMounts {
         self.report.expected = expected;
         self.report.state = MetadataState::Shadowed;
         self.report.shadow_dir = Some(plan.shadow_dir);
+        self.shadow_launch = Some(launch);
         Ok(self)
     }
 }
@@ -460,12 +468,14 @@ pub(crate) fn discover(
                     });
                 let guest_git = topology.project_guest.join(".git");
                 let sid = crate::refusal::SessionId::generate();
+                let sid_text = sid.as_str().to_string();
                 let shadow_dir = topology.shadow_parent.join(sid.as_str());
                 let shadow_git = shadow_dir.join("git");
                 let shadow_dir_display = shadow_dir.clone();
                 return Ok(GitMetadataMounts {
                     requests: Vec::new(),
                     shadow: Some(crate::git_shadow::ShadowPlan {
+                        sid: sid_text,
                         host_git,
                         shadow_dir,
                         shadow_git,
@@ -473,11 +483,14 @@ pub(crate) fn discover(
                         host_objects,
                         host_modules,
                     }),
+                    shadow_launch: None,
                     report: GitMetadataReport {
                         worktree: topology.project_dir.to_path_buf(),
                         state: MetadataState::Silent,
                         expected: Vec::new(),
-                        warnings: Vec::new(),
+                        warnings: crate::git_harvest::orphaned_shadow_warnings(
+                            topology.shadow_parent,
+                        ),
                         shadow_dir: Some(shadow_dir_display),
                     },
                 });
@@ -524,6 +537,7 @@ pub(crate) fn discover(
                         mount,
                     }],
                     shadow: None,
+                    shadow_launch: None,
                     report: GitMetadataReport {
                         worktree: topology.project_dir.to_path_buf(),
                         state: MetadataState::OrdinaryReadOnly,
@@ -793,6 +807,7 @@ pub(crate) fn discover(
             shadow_dir: None,
         },
         shadow: None,
+        shadow_launch: None,
     })
 }
 
@@ -908,6 +923,7 @@ fn ordinary_warning(project_dir: &Path, warning: &str) -> GitMetadataMounts {
             shadow_dir: None,
         },
         shadow: None,
+        shadow_launch: None,
     }
 }
 

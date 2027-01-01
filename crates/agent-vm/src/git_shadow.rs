@@ -22,8 +22,9 @@ pub(crate) const SHADOW_GUEST_OBJECTS: &str = "/.agent-vm-git/objects";
 const MAX_DEPTH: u32 = 64;
 
 /// What discovery decided to seed and mount for one shadow launch.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ShadowPlan {
+    pub(crate) sid: String,
     pub(crate) host_git: PathBuf,
     pub(crate) shadow_dir: PathBuf,
     pub(crate) shadow_git: PathBuf,
@@ -42,13 +43,18 @@ impl ShadowPlan {
 }
 
 /// Create `<state>/<hash>.git-shadows/<sid>/git` and seed it from the host.
-pub(crate) fn seed(plan: &ShadowPlan) -> Result<()> {
+///
+/// The host ref snapshot is taken before seeding (no Git process) and kept
+/// with the shadow owner lock until exit harvesting compares against it.
+pub(crate) fn seed(plan: ShadowPlan) -> Result<crate::git_harvest::ShadowLaunch> {
+    let snapshot = crate::git_harvest::snapshot_host(&plan.host_git)?;
     let parent = plan
         .shadow_dir
         .parent()
         .context("shadow directory has no parent")?;
     create_private_parents(parent)?;
     create_private_dir(&plan.shadow_dir)?;
+    let lock = crate::git_harvest::acquire_owner_lock(&plan.shadow_dir)?;
     create_private_dir(&plan.shadow_git)?;
 
     let host = open_dir_nofollow(&plan.host_git).with_context(|| {
@@ -88,7 +94,11 @@ pub(crate) fn seed(plan: &ShadowPlan) -> Result<()> {
     if plan.host_modules.is_some() {
         create_private_dir(&plan.shadow_git.join("modules"))?;
     }
-    Ok(())
+    Ok(crate::git_harvest::ShadowLaunch {
+        plan,
+        snapshot,
+        _lock: lock,
+    })
 }
 
 fn create_private_parents(parent: &Path) -> Result<()> {

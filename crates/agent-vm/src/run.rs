@@ -1004,7 +1004,8 @@ async fn boot(
         notify_settings,
         resources_ceiling: resources,
         project_path,
-        shadow_dir,
+        shadow_dir: _shadow_dir,
+        shadow_launch,
     } = plan.into_boot_parts();
     // Explicit local binding order preserves reverse-stack drop order on any
     // early `?` below (`image_barrier` first, then `credentials`, and `live`
@@ -1094,7 +1095,7 @@ async fn boot(
             access_prompt_warning,
             notify_settings: &notify_settings,
             profile,
-            shadow_dir: shadow_dir.as_deref(),
+            shadow_launch: shadow_launch.as_ref(),
         },
         notices,
         HostIo::stdio(),
