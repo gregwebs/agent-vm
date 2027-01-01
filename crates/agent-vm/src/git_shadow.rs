@@ -173,18 +173,19 @@ fn copy_regular(parent: &OwnedFd, name: &OsStr, dst: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     let stat = fstat(&fd)?;
-    if u32::from(stat.st_mode) & u32::from(libc::S_IFMT) != u32::from(libc::S_IFREG) {
+    let mode = u64::from(stat.st_mode);
+    if mode & u64::from(libc::S_IFMT) != u64::from(libc::S_IFREG) {
         return Ok(());
     }
-    copy_file_fd_with_mode(fd, u32::from(stat.st_mode), dst)
+    copy_file_fd_with_mode(fd, mode, dst)
 }
 
-fn copy_file_fd_with_mode(fd: OwnedFd, mode: u32, dst: &Path) -> Result<()> {
+fn copy_file_fd_with_mode(fd: OwnedFd, mode: u64, dst: &Path) -> Result<()> {
     let mut file = File::from(fd);
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(mode & 0o777)
+        .mode((mode & 0o777) as u32)
         .open(dst)
         .with_context(|| format!("creating {}", crate::one_line::path(dst)))?;
     io::copy(&mut file, &mut out)
@@ -227,11 +228,11 @@ fn copy_dir_contents(dir: &OwnedFd, dst: &Path, depth: u32) -> Result<()> {
             Err(error) if skip_errno(error) => continue,
             Err(error) => return Err(error.into()),
         };
-        let kind = u32::from(stat.st_mode) & u32::from(libc::S_IFMT);
+        let kind = u64::from(stat.st_mode) & u64::from(libc::S_IFMT);
         let child = dst.join(&name);
-        if kind == u32::from(libc::S_IFREG) {
+        if kind == u64::from(libc::S_IFREG) {
             copy_regular(dir, &name, &child)?;
-        } else if kind == u32::from(libc::S_IFDIR) {
+        } else if kind == u64::from(libc::S_IFDIR) {
             let fd = match openat(
                 dir,
                 &name,
