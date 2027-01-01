@@ -240,6 +240,7 @@ Pure security-boundary predicates (path containment, mount validation, allowance
 | Selective GitHub repository approval with declined repositories | [ADR-0090](docs/adr/0090-selective-github-repo-approval.md) |
 | Remove the project runtime hook | [ADR-0092](docs/adr/0092-remove-project-runtime-hook.md) |
 | Raise boot memory floor and reserve boot zone | [ADR-0094](docs/adr/0094-raise-boot-memory-floor-and-reserve-boot-zone.md) |
+| Shadow Git directory | [ADR-0095](docs/adr/0095-shadow-git-directory.md) |
 
 ## Deliberate non-goals
 

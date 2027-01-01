@@ -234,11 +234,17 @@ A named list of mount declarations in `[mount_sets]`. Declaring a set mounts not
 
 _Avoid_: "mount group", "mount profile", "enabled set".
 
+### Shadow Git directory
+
+A writable per-session copy of a checkout's `.git` directory for `--git-mount=shadow`. It uses read-only host `objects/` via `objects/info/alternates`, discards guest configuration changes at exit, and harvests changed refs into host `refs/agent-vm/*`.
+
+_Avoid_: "Git fork", "forked `.git`".
+
 ### Git metadata mount
 
-An automatic live mount exposing a linked worktree's shared/per-worktree Git metadata (`--git-mount=ro|rw|off`). Governs only that mount, not repository-wide write permissions.
+An automatic live Git mount (`--git-mount=shadow|ro|rw|off`) for ordinary checkouts and linked worktrees. `shadow` is the default and uses a **Shadow Git directory**. `ro` mounts `.git` read-only for an ordinary checkout and keeps [ADR-0062](docs/adr/0062-automatic-git-metadata-mounts.md) metadata mounts plus a read-only `<worktree>/.git` bind for a linked worktree. `rw` and `off` opt out with a launch warning. Governs only that mount, not repository-wide write permissions. A **Forked mount** (`:fork`) is different: it persists a project-scoped copy initialized once from a host directory and never syncs; a Shadow Git directory is per-session and harvests refs to the host repository.
 
-_Avoid_: "read-only repository".
+_Avoid_: "read-only repository", "Git fork", "forked `.git`".
 
 ### Protected config directory
 
