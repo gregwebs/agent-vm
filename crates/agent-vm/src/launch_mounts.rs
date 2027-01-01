@@ -164,6 +164,7 @@ pub(crate) struct PreparedMounts {
     core_volumes: Vec<crate::user::DirVolume>,
     plan: crate::mount::PreparedMountPlan,
     git_report: crate::git_metadata::GitMetadataReport,
+    shadow_launch: Option<crate::git_harvest::ShadowLaunch>,
     sources: crate::mount_section::MountSources,
     sandbox_name: String,
     home_links: Vec<crate::guest_home::GuestHomeLink>,
@@ -176,6 +177,7 @@ pub(crate) struct FinalizedMounts {
     pi_home_host_root: Option<PathBuf>,
     notices: Vec<String>,
     shadow_dir: Option<PathBuf>,
+    shadow_launch: Option<crate::git_harvest::ShadowLaunch>,
     builder: BuilderParts,
 }
 
@@ -258,6 +260,7 @@ impl PreparedMounts {
             mut core_volumes,
             plan,
             git_report,
+            shadow_launch,
             sources,
             sandbox_name,
             home_links,
@@ -366,6 +369,7 @@ impl PreparedMounts {
             pi_home_host_root,
             notices,
             shadow_dir,
+            shadow_launch,
             builder,
         })
     }
@@ -380,6 +384,9 @@ impl FinalizedMounts {
     }
     pub(crate) fn shadow_dir(&self) -> Option<&Path> {
         self.shadow_dir.as_deref()
+    }
+    pub(crate) fn take_shadow_launch(&mut self) -> Option<crate::git_harvest::ShadowLaunch> {
+        self.shadow_launch.take()
     }
     pub(crate) fn into_builder_parts(self) -> BuilderParts {
         self.builder
@@ -495,7 +502,7 @@ impl LaunchMounts {
         let git_metadata = git_metadata.materialize_shadow()?;
         between_discovery_and_prepare();
         let preparation_context = selection.preparation_context();
-        let (git_requests, git_report) = git_metadata.into_parts();
+        let (git_requests, git_report, shadow_launch) = git_metadata.into_parts();
         let mut mount_requests = selection.take_requests().into_inner();
         let sources = selection.into_sources();
         mount_requests.extend(git_requests);
@@ -526,6 +533,7 @@ impl LaunchMounts {
             core_volumes,
             plan: mount_plan,
             git_report,
+            shadow_launch,
             sources,
             sandbox_name: session.sandbox_name.clone(),
             home_links: home_links.to_vec(),

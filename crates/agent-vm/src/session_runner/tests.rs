@@ -372,7 +372,7 @@ impl Prepared {
             access_prompt_setting: self.access.clone(),
             access_prompt_warning: self.access_warning.clone(),
             notify_settings: &self.notify,
-            shadow_dir: None,
+            shadow_launch: None,
             profile: self.profile,
         }
     }

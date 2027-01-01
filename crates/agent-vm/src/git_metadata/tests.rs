@@ -458,7 +458,7 @@ fn discover_returns_one_common_request_for_a_real_worktree() {
         },
     )
     .expect("a real worktree is discoverable");
-    let (requests, report) = mounts.into_parts();
+    let (requests, report, _) = mounts.into_parts();
     assert_eq!(
         requests.len(),
         1,
@@ -592,7 +592,7 @@ fn discover_linked_worktree_protects_pointer_and_refuses_read_only_file() {
         root_mode: false,
     };
     let mounts = discover(GitMountMode::ReadOnly, topology()).unwrap();
-    let (requests, report) = mounts.into_parts();
+    let (requests, report, _) = mounts.into_parts();
     assert_eq!(requests.len(), 2);
     assert!(matches!(
         requests[0].origin,
@@ -949,7 +949,7 @@ fn off_reads_nothing() {
         root_mode: false,
     };
     let off = discover(GitMountMode::Off, topology()).expect("off reads nothing");
-    let (requests, report) = off.into_parts();
+    let (requests, report, _) = off.into_parts();
     assert!(requests.is_empty());
     assert!(report.notice().is_none());
 
