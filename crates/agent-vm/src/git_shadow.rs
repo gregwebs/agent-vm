@@ -173,10 +173,10 @@ fn copy_regular(parent: &OwnedFd, name: &OsStr, dst: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     let stat = fstat(&fd)?;
-    if (stat.st_mode as u32) & libc::S_IFMT as u32 != libc::S_IFREG as u32 {
+    if u32::from(stat.st_mode) & u32::from(libc::S_IFMT) != u32::from(libc::S_IFREG) {
         return Ok(());
     }
-    copy_file_fd_with_mode(fd, stat.st_mode as u32, dst)
+    copy_file_fd_with_mode(fd, u32::from(stat.st_mode), dst)
 }
 
 fn copy_file_fd_with_mode(fd: OwnedFd, mode: u32, dst: &Path) -> Result<()> {
@@ -227,11 +227,11 @@ fn copy_dir_contents(dir: &OwnedFd, dst: &Path, depth: u32) -> Result<()> {
             Err(error) if skip_errno(error) => continue,
             Err(error) => return Err(error.into()),
         };
-        let kind = (stat.st_mode as u32) & libc::S_IFMT as u32;
+        let kind = u32::from(stat.st_mode) & u32::from(libc::S_IFMT);
         let child = dst.join(&name);
-        if kind == libc::S_IFREG as u32 {
+        if kind == u32::from(libc::S_IFREG) {
             copy_regular(dir, &name, &child)?;
-        } else if kind == libc::S_IFDIR as u32 {
+        } else if kind == u32::from(libc::S_IFDIR) {
             let fd = match openat(
                 dir,
                 &name,
