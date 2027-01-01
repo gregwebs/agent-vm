@@ -605,6 +605,41 @@ GIT_DIR="$sentinel/.git" GIT_INDEX_FILE="$sentinel/.git/index" \
 # Restore the tree the `control` rows wrote through.
 rm -f "$common/objects/gm-probe"
 
+# --- Nested .git mount boundary probe host controls (#1024) ------------------
+GB_PROBE="$FIXTURES/guest-gb-probe.sh"
+gb="$work/gb"
+mkdir -p "$gb/dir/.git" "$gb/file" "$gb/root-dir/.git" "$gb/root-file"
+printf 'shadow\n' > "$gb/dir/.git/MARKER"
+printf 'seed\n' > "$gb/root-dir/.git/HEAD"
+printf 'shadow\n' > "$gb/root-dir/.git/MARKER"
+printf 'gitdir: /tmp/unused\n' > "$gb/file/.git"
+printf 'gitdir: /tmp/unused\n' > "$gb/root-file/.git"
+chmod 0444 "$gb/file/.git" "$gb/root-file/.git"
+cp "$GB_PROBE" "$gb/dir/guest-gb-probe.sh"
+cp "$GB_PROBE" "$gb/file/guest-gb-probe.sh"
+cp "$GB_PROBE" "$gb/root-dir/guest-gb-probe.sh"
+cp "$GB_PROBE" "$gb/root-file/guest-gb-probe.sh"
+
+# Host-only negative controls: there is no mount here, so the probe must report
+# not-mounted and the host filesystem's own answers. The real boundary rows run
+# only in the VM harness.
+out="$(cd "$gb/dir" && bash ./guest-gb-probe.sh dir)"
+[[ "$out" == 'GB-D1 marker=shadow mount=not-mounted write=allowed rename=allowed rm=allowed umount=denied' ]] ||
+    fail "GB-D1 host control output: $out"
+out="$(cd "$gb/root-dir" && bash ./guest-gb-probe.sh root-dir)"
+[[ "$out" == 'GB-RD marker=shadow mount=not-mounted umount=denied underlying=hidden rename=skipped restore=skipped' ]] ||
+    fail "GB-RD host control output: $out"
+out="$(cd "$gb/root-file" && bash ./guest-gb-probe.sh root-file)"
+[[ "$out" == 'GB-RF mount=not-mounted umount=denied underlying=hidden rename=skipped restore=skipped' ]] ||
+    fail "GB-RF host control output: $out"
+if [[ "$is_root" == true ]]; then
+    echo 'NOT RUN GB-F1 host control: running as root, mode 0444 does not deny writes'
+else
+    out="$(cd "$gb/file" && bash ./guest-gb-probe.sh file)"
+    [[ "$out" == 'GB-F1 mount=not-mounted write=denied rename_over=allowed rename_away=allowed unlink=allowed umount=denied' ]] ||
+        fail "GB-F1 host control output: $out"
+fi
+
 # The native rows' own bookkeeping: a BLOCKED row is never a pass, and the commit
 # oracle rejects an unmoved branch. Boot-free, so this is the only place the
 # decision runs in CI.
@@ -616,7 +651,7 @@ rm -f "$common/objects/gm-probe"
 "$harness" config-mounts-controls --repo-root "$REPO_ROOT" --only dispatch ||
     fail 'the GM dispatch check failed'
 
-echo 'automatic Git metadata probe controls passed (commit positive control, writable negative control, a-w positive control, off present/resolved, alias present/absent, hostile-environment isolation with its leak demonstration, GM row logic self-check, GM dispatch check; no VM; GM-N3 absent is guest-only)'
+echo 'automatic Git metadata and nested .git boundary probe controls passed (commit positive control, writable negative control, a-w positive control, off present/resolved, alias present/absent, hostile-environment isolation with its leak demonstration, GB host-only probe lines, GM row logic self-check, GM and GB dispatch checks; no VM; GM-N3 absent is guest-only)'
 
 # --- Wrapper preflight refusals ----------------------------------------------
 # The fakes make the host gate deterministic, record every native scratch
