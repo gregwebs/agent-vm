@@ -25,6 +25,7 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -652,10 +653,13 @@ fn automatic_binds(harness: &Harness, config: &serde_json::Value) -> Vec<(String
         harness.project_root.display().to_string(),
         "/agent-vm-state".to_string(),
     ];
+    let project_dot_git = harness.project_root.join(".git").display().to_string();
     let mut found: Vec<(String, String, bool)> = bind_mounts(config)
         .into_iter()
         .filter(|(_, guest, _)| !core.contains(guest))
-        .filter(|(_, guest, _)| guest == &home || guest.starts_with(&format!("{home}/")))
+        .filter(|(_, guest, _)| {
+            guest == &home || guest.starts_with(&format!("{home}/")) || guest == &project_dot_git
+        })
         .collect();
     found.sort();
     found
@@ -709,6 +713,22 @@ fn common_bind(repo: &Repo, readonly: bool) -> (String, String, bool) {
         host.display().to_string(),
         readonly,
     )
+}
+
+/// `(canonical host, guest, readonly)` for the linked worktree's `.git` file bind.
+fn pointer_bind(repo: &Repo) -> (String, String, bool) {
+    let host = repo.dot_git().canonicalize().unwrap();
+    (host.display().to_string(), host.display().to_string(), true)
+}
+
+fn linked_ro_binds(repo: &Repo) -> Vec<(String, String, bool)> {
+    let mut expected = vec![common_bind(repo, true), pointer_bind(repo)];
+    expected.sort();
+    expected
+}
+
+fn linked_rw_binds(repo: &Repo) -> Vec<(String, String, bool)> {
+    vec![common_bind(repo, false)]
 }
 
 fn tool_without_persist() -> &'static str {
@@ -870,7 +890,7 @@ fn default_mode_binds_the_common_directory_once() {
     let (config, stderr) = reached_builder(&out);
     assert_eq!(
         automatic_binds(&h, &config),
-        vec![common_bind(&repo, true)],
+        linked_ro_binds(&repo),
         "{stderr}"
     );
     assert!(stderr.contains(NOTICE_RO), "{stderr}");
@@ -900,12 +920,17 @@ fn only_metadata_directories_are_bound() {
     let out = h.launch(&[], "shell", &[]);
     let (config, stderr) = reached_builder(&out);
     let common = repo.common.canonicalize().unwrap();
-    for (host, guest, _) in automatic_binds(&h, &config) {
+    let pointer = repo.dot_git().canonicalize().unwrap();
+    for (host, guest, readonly) in automatic_binds(&h, &config) {
         assert_eq!(host, guest, "spelled at its host path: {stderr}");
         let path = PathBuf::from(&host);
+        if path == pointer {
+            assert!(readonly, "the .git pointer is read-only: {stderr}");
+            continue;
+        }
         assert!(
             path.starts_with(&common),
-            "every automatic bind is inside the common directory: {host} in {stderr}"
+            "every automatic bind is inside the common directory or the .git pointer: {host} in {stderr}"
         );
         let relative = path.strip_prefix(&common).unwrap();
         let first = relative.components().next();
@@ -1002,9 +1027,19 @@ fn a_bare_common_directory_with_external_worktrees_binds_or_skips_metadata() {
         let out = h.launch(&options, "shell", &[]);
         let (config, stderr) = reached_builder(&out);
         let host = bare.display().to_string();
+        let pointer = h.project_root.join(".git").canonicalize().unwrap();
+        let mut expected = vec![(host.clone(), host, readonly)];
+        if readonly {
+            expected.push((
+                pointer.display().to_string(),
+                pointer.display().to_string(),
+                true,
+            ));
+        }
+        expected.sort();
         assert_eq!(
             automatic_binds(&h, &config),
-            vec![(host.clone(), host, readonly)],
+            expected,
             "{options:?}: a bare repository with no checkout inside it is all metadata: {stderr}"
         );
     }
@@ -1063,7 +1098,7 @@ fn writable_mode_is_per_launch_and_never_persisted() {
     let (rw_config, rw_stderr) = reached_builder(&rw);
     assert_eq!(
         automatic_binds(&h, &rw_config),
-        vec![common_bind(&repo, false)],
+        linked_rw_binds(&repo),
         "{rw_stderr}"
     );
     assert!(rw_stderr.contains(NOTICE_RW), "{rw_stderr}");
@@ -1072,7 +1107,7 @@ fn writable_mode_is_per_launch_and_never_persisted() {
     let (plain_config, plain_stderr) = reached_builder(&plain);
     assert_eq!(
         automatic_binds(&h, &plain_config),
-        vec![common_bind(&repo, true)],
+        linked_ro_binds(&repo),
         "the next launch is read-only again: {plain_stderr}"
     );
     assert!(plain_stderr.contains(NOTICE_RO), "{plain_stderr}");
@@ -1151,7 +1186,7 @@ fn relative_pointers_resolve_to_the_same_bind() {
     let (config, stderr) = reached_builder(&out);
     assert_eq!(
         automatic_binds(&h, &config),
-        vec![common_bind(&repo, true)],
+        linked_ro_binds(&repo),
         "{stderr}"
     );
 }
@@ -1170,7 +1205,7 @@ fn absolute_commondir_and_symlinked_spelling_are_both_bindable() {
     let (config, stderr) = reached_builder(&out);
     assert_eq!(
         automatic_binds(&h, &config),
-        vec![common_bind(&repo, true)],
+        linked_ro_binds(&repo),
         "(a) {stderr}"
     );
 
@@ -1187,13 +1222,18 @@ fn absolute_commondir_and_symlinked_spelling_are_both_bindable() {
 
     let out = h.launch(&[], "shell", &[]);
     let (config, stderr) = reached_builder(&out);
-    assert_eq!(
-        automatic_binds(&h, &config),
-        vec![(
+    let mut expected = vec![
+        (
             host.display().to_string(),
             expected_guest.display().to_string(),
-            true
-        )],
+            true,
+        ),
+        pointer_bind(&repo),
+    ];
+    expected.sort();
+    assert_eq!(
+        automatic_binds(&h, &config),
+        expected,
         "(b) the guest keeps the symlinked spelling, the host is canonical: {stderr}"
     );
 
@@ -1229,6 +1269,9 @@ fn absolute_commondir_and_symlinked_spelling_are_both_bindable() {
                 readonly,
             ),
         ];
+        if readonly {
+            expected.push(pointer_bind(&repo));
+        }
         expected.sort();
         assert_eq!(
             automatic_binds(&h, &config),
@@ -1343,7 +1386,7 @@ fn alternates_and_nested_repositories_are_not_discovered() {
             excluded.display()
         );
     }
-    assert_eq!(automatic_binds(&h, &config), vec![common_bind(&repo, true)]);
+    assert_eq!(automatic_binds(&h, &config), linked_ro_binds(&repo));
 }
 
 /// T10. A `.git` pointer at a plain directory with no linked-worktree evidence is
@@ -1808,7 +1851,7 @@ fn equivalent_declarations_merge_and_different_ones_are_refused() {
     // (a) An explicit read-only declaration is the same declaration.
     let out = h.launch(&["--mount", &format!("{common}:ro")], "shell", &[]);
     let (config, stderr) = reached_builder(&out);
-    assert_eq!(automatic_binds(&h, &config), vec![common_bind(&repo, true)]);
+    assert_eq!(automatic_binds(&h, &config), linked_ro_binds(&repo));
     let mounting: Vec<&str> = stderr
         .lines()
         .filter(|line| line.starts_with("==> Mounting ") && line.contains(&common))
@@ -1831,9 +1874,9 @@ fn equivalent_declarations_merge_and_different_ones_are_refused() {
     h.write_user(&format!("mounts = [\"{common}:ro\"]\n"));
     let out = h.launch(&[], "shell", &[]);
     let (config, stderr) = reached_builder(&out);
-    assert_eq!(automatic_binds(&h, &config), vec![common_bind(&repo, true)]);
+    assert_eq!(automatic_binds(&h, &config), linked_ro_binds(&repo));
     assert!(
-        stderr.contains("==> Mounts: 1 (config \""),
+        stderr.contains("==> Mounts: 2 (config \""),
         "the config origin is kept: {stderr}"
     );
 
@@ -1887,7 +1930,7 @@ fn a_writable_workaround_declaration_merges_under_rw() {
         let (config, stderr) = reached_builder(&out);
         assert_eq!(
             automatic_binds(&h, &config),
-            vec![common_bind(&repo, false)],
+            linked_rw_binds(&repo),
             "via_config={via_config}: one writable bind, merged: {stderr}"
         );
         let mounting = stderr
@@ -1918,7 +1961,7 @@ fn the_opt_outs_do_not_change_git_metadata_mounts() {
     let (config, stderr) = reached_builder(&out);
     assert_eq!(
         automatic_binds(&h, &config),
-        vec![common_bind(&repo, true)],
+        linked_ro_binds(&repo),
         "--no-git is about GitHub credentials: {stderr}"
     );
 
@@ -1929,7 +1972,7 @@ fn the_opt_outs_do_not_change_git_metadata_mounts() {
     let (config, stderr) = reached_builder(&out);
     assert_eq!(
         automatic_binds(&h, &config),
-        vec![common_bind(&repo, true)],
+        linked_ro_binds(&repo),
         "--no-config-mounts does not touch discovery: {stderr}"
     );
     assert!(
@@ -1980,7 +2023,7 @@ fn the_mode_reaches_every_route() {
         let (config, stderr) = reached_builder(&out);
         assert_eq!(
             automatic_binds(&h, &config),
-            vec![common_bind(&repo, false)],
+            linked_rw_binds(&repo),
             "{verb} {args:?}: {stderr}"
         );
         assert!(stderr.contains(NOTICE_RW), "{verb} {args:?}: {stderr}");
@@ -1989,7 +2032,7 @@ fn the_mode_reaches_every_route() {
     // After the verb it is the tool's argument, so the launch stays read-only.
     let out = h.launch(&[], "shell", &["--git-mount=off"]);
     let (config, stderr) = reached_builder(&out);
-    assert_eq!(automatic_binds(&h, &config), vec![common_bind(&repo, true)]);
+    assert_eq!(automatic_binds(&h, &config), linked_ro_binds(&repo));
     assert!(
         guest_command(&stderr).contains("--git-mount=off"),
         "the token reached the guest command: {stderr}"
@@ -2236,10 +2279,20 @@ fn a_fully_git_valid_forgery_binds_read_only() {
     let out = h.launch(&[], "shell", &[]);
     let (config, stderr) = reached_builder(&out);
     let metadata = common.canonicalize().unwrap().display().to_string();
+    let pointer = h.project_root.join(".git").canonicalize().unwrap();
+    let mut expected = vec![
+        (metadata.clone(), metadata.clone(), true),
+        (
+            pointer.display().to_string(),
+            pointer.display().to_string(),
+            true,
+        ),
+    ];
+    expected.sort();
     assert_eq!(
         automatic_binds(&h, &config),
-        vec![(metadata.clone(), metadata.clone(), true)],
-        "accepted, one bind, read-only: {stderr}"
+        expected,
+        "accepted, metadata and .git pointer read-only: {stderr}"
     );
     assert!(stderr.contains(NOTICE_RO), "{stderr}");
     // Nothing but the metadata comes with it: the victim's source stays out of the
@@ -2436,4 +2489,97 @@ fn a_refused_plan_publishes_no_fork() {
         forks[0].join("data/seed").is_file(),
         "the fork holds the copy"
     );
+}
+
+// ---------------------------------------------------------------------------
+// T20 — linked worktree .git pointer protection and ordinary checkout modes
+// ---------------------------------------------------------------------------
+
+/// T20. A linked worktree's host `.git` file must stay writable so the read-only
+/// single-file bind can be created; a read-only host file fails closed before
+/// launch state, with an actionable refusal.
+#[test]
+fn a_read_only_linked_worktree_pointer_fails_closed() {
+    let h = Harness::new();
+    let repo = build_worktree(&h);
+    let pointer = repo.dot_git();
+    std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let before = h.before();
+    let out = h.launch(&[], "shell", &[]);
+    let stderr = stderr_of(&out);
+    h.assert_refused_before_launch_state(&out, &before, "cannot be protected");
+    assert!(stderr.contains("not owner-writable"), "{stderr}");
+    assert!(stderr.contains("chmod u+w"), "{stderr}");
+    assert!(stderr.contains("--git-mount=rw|off"), "{stderr}");
+
+    // `rw` and `off` skip the read-only pointer bind and still launch.
+    std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let rw = h.launch(&["--git-mount=rw"], "shell", &[]);
+    let (config, rw_stderr) = reached_builder(&rw);
+    assert_eq!(
+        automatic_binds(&h, &config),
+        linked_rw_binds(&repo),
+        "{rw_stderr}"
+    );
+    let off = h.launch(&["--git-mount=off"], "shell", &[]);
+    let (config, off_stderr) = reached_builder(&off);
+    assert!(automatic_binds(&h, &config).is_empty(), "{off_stderr}");
+}
+
+/// T21. An ordinary checkout keeps its pre-shadow default unless the mode is
+/// explicit; `ro` binds `.git` read-only, while `rw` and `off` leave it
+/// unshadowed and warn. A symlink at `.git` fails closed when automatic handling
+/// applies.
+#[test]
+fn ordinary_checkout_modes_warn_or_bind_explicitly() {
+    let h = Harness::new();
+    git_ok(&h.project_root, &h.home_root, &["init", "-q"]);
+    let dot_git = h.project_root.join(".git");
+    let canonical = dot_git.canonicalize().unwrap().display().to_string();
+
+    // Default: no automatic handling, no warning, no bind.
+    let out = h.launch(&[], "shell", &[]);
+    let (config, stderr) = reached_builder(&out);
+    assert!(automatic_binds(&h, &config).is_empty(), "{stderr}");
+    assert!(!stderr.contains("Git metadata:"), "{stderr}");
+
+    // Explicit `ro`: single read-only directory bind at `<project>/.git`.
+    let out = h.launch(&["--git-mount=ro"], "shell", &[]);
+    let (config, stderr) = reached_builder(&out);
+    assert_eq!(
+        automatic_binds(&h, &config),
+        vec![(canonical.clone(), canonical.clone(), true)],
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("==> Git metadata: ordinary checkout, read-only"),
+        "{stderr}"
+    );
+
+    // Explicit `rw` and `off`: unshadowed, with a warning and no metadata bind.
+    for mode in ["--git-mount=rw", "--git-mount=off"] {
+        let out = h.launch(&[mode], "shell", &[]);
+        let (config, stderr) = reached_builder(&out);
+        assert!(automatic_binds(&h, &config).is_empty(), "{mode}: {stderr}");
+        assert!(
+            stderr.contains("warning: Git metadata: ordinary checkout"),
+            "{mode}: {stderr}"
+        );
+    }
+
+    // A symlink at `.git` is refused for explicit non-`off` modes.
+    let target = h.home_root.join("ordinary-target");
+    std::fs::rename(&dot_git, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &dot_git).unwrap();
+    for mode in ["--git-mount=ro", "--git-mount=rw"] {
+        let before = h.before();
+        let out = h.launch(&[mode], "shell", &[]);
+        let stderr = stderr_of(&out);
+        h.assert_refused_before_launch_state(&out, &before, "is a symlink");
+        assert!(stderr.contains("--git-mount=off"), "{mode}: {stderr}");
+    }
+    let off = h.launch(&["--git-mount=off"], "shell", &[]);
+    let (config, off_stderr) = reached_builder(&off);
+    assert!(automatic_binds(&h, &config).is_empty(), "{off_stderr}");
 }

@@ -710,6 +710,7 @@ impl LaunchPlan {
         let boot = inputs.image.boot().clone();
         let config_mount_policy = inputs.args.config_mount_policy();
         let git_mount_mode = inputs.args.git_mount_mode();
+        let git_mount_explicit = inputs.args.git_mount_explicit();
         // ADR-0088: the declared ignores travel beside the authorized requests and
         // reach only the refusal feed. Taking them from the same grant is what makes
         // "the tool that declared it" the label a row prints.
@@ -743,6 +744,7 @@ impl LaunchPlan {
                 sets: Some(&inputs.set_scopes.mounts),
                 config_policy: config_mount_policy,
                 git_mode: git_mount_mode,
+                git_mode_explicit: git_mount_explicit,
                 cli: &inputs.args.mount,
             },
             trusted_sources: inputs.trusted_sources,
@@ -3482,6 +3484,10 @@ mod tests {
             "==> Mounting {} (read-only)",
             crate::one_line::path(&common)
         );
+        let expected_pointer = format!(
+            "==> Mounting {} (read-only)",
+            crate::one_line::path(&worktree.join(".git"))
+        );
 
         {
             let env = TestEnv::new_with_project_path(worktree.clone());
@@ -3508,15 +3514,22 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing Git metadata notice: {streamed}"));
             let mounts = lines
                 .iter()
-                .position(|line| *line == "==> Mounts: 1")
+                .position(|line| *line == "==> Mounts: 2")
                 .unwrap_or_else(|| panic!("missing mounts header: {streamed}"));
             let bind = lines
                 .iter()
                 .position(|line| *line == expected_bind)
                 .unwrap_or_else(|| panic!("missing bind line {expected_bind:?}: {streamed}"));
+            let pointer = lines
+                .iter()
+                .position(|line| *line == expected_pointer)
+                .unwrap_or_else(|| {
+                    panic!("missing pointer bind line {expected_pointer:?}: {streamed}")
+                });
             assert!(
-                boot < git && git < mounts && mounts < bind,
-                "notice order: boot={boot} git={git} mounts={mounts} bind={bind}: {streamed}"
+                boot < git && git < mounts && mounts < bind && bind < pointer,
+                "notice order: boot={boot} git={git} mounts={mounts} bind={bind} \
+                 pointer={pointer}: {streamed}"
             );
             assert!(
                 !lines

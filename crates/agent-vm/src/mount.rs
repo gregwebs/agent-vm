@@ -210,12 +210,22 @@ impl ExtraMount {
     /// `None` for a non-UTF-8 spelling, because [`Spelling`] is text: the caller
     /// turns that into a refusal rather than a silently unusable mount.
     pub(crate) fn automatic_bind(spelling: &Path, access: BindAccess) -> Option<Self> {
-        let text = spelling.to_str()?;
+        Self::automatic_bind_paths(spelling, spelling, access)
+    }
+
+    /// An automatic bind whose guest spelling differs from its host source, as
+    /// for an ordinary checkout when the project guest path is remapped.
+    pub(crate) fn automatic_bind_paths(
+        host: &Path,
+        guest: &Path,
+        access: BindAccess,
+    ) -> Option<Self> {
+        let text = host.to_str()?;
         Some(Self {
             source_spelling: Spelling::new(text),
-            host: spelling.to_path_buf(),
-            spelled_host: spelling.to_path_buf(),
-            guest: spelling.to_path_buf(),
+            host: host.to_path_buf(),
+            spelled_host: host.to_path_buf(),
+            guest: guest.to_path_buf(),
             policy: match access {
                 BindAccess::ReadOnly => MountPolicy::BindReadOnly {
                     follow_links: false,
@@ -250,6 +260,10 @@ pub(crate) enum GitMetadataRole {
     Common,
     /// This worktree's own `$GIT_COMMON_DIR/worktrees/<id>`: HEAD, index, logs.
     Worktree,
+    /// An ordinary checkout's `.git` directory.
+    Checkout,
+    /// A linked worktree's `.git` pointer file.
+    Pointer,
 }
 
 impl GitMetadataRole {
@@ -258,6 +272,8 @@ impl GitMetadataRole {
         match self {
             Self::Common => "common directory",
             Self::Worktree => "per-worktree directory",
+            Self::Checkout => "checkout `.git` directory",
+            Self::Pointer => "`.git` pointer file",
         }
     }
 }

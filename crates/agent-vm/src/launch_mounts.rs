@@ -139,6 +139,7 @@ pub(crate) struct LaunchMountDeclarations<'a> {
         Option<&'a crate::config_sets::scope::LaunchScope<crate::config_mounts::MountSetTable>>,
     pub(crate) config_policy: crate::mount_selection::ConfigMountPolicy,
     pub(crate) git_mode: crate::git_metadata::GitMountMode,
+    pub(crate) git_mode_explicit: bool,
     pub(crate) cli: &'a [String],
 }
 
@@ -276,6 +277,7 @@ impl PreparedMounts {
         if let Some(notice) = git_report.notice() {
             notices.push(notice);
         }
+        notices.extend(git_report.warnings().iter().cloned());
         notices.extend(crate::mount_section::lines(&sources, &plan, &sandbox_name));
 
         let mut mount_mkdirs = Vec::new();
@@ -479,6 +481,7 @@ impl LaunchMounts {
                 core_guest_mounts: &core_guest_mounts,
                 core_host_sources: &core_host_sources,
                 selected: selection.requests(),
+                mode_explicit: declarations.git_mode_explicit,
             },
         )?;
         between_discovery_and_prepare();
