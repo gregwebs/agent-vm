@@ -41,6 +41,7 @@ mod egress_policy;
 mod egress_reference;
 mod embedded_runtime;
 mod env_flag;
+mod git_exec_watch;
 mod git_metadata;
 mod github_graphql;
 mod github_repos;

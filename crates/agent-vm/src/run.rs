@@ -820,8 +820,16 @@ fn take_render_completion_gate_for_tests() -> Option<tokio::sync::watch::Receive
 /// Test-only entry to the production `boot` handoff with stderr notices.
 #[cfg(test)]
 pub(crate) async fn boot_for_tests(plan: crate::launch_plan::LaunchPlan) -> Result<i32> {
-    let mut notices = LaunchNotices::to_stderr();
-    boot(plan, &mut notices).await
+    boot_with_notices_for_tests(plan, &mut LaunchNotices::to_stderr()).await
+}
+
+/// [`boot_for_tests`] for a test that reads what was printed.
+#[cfg(test)]
+pub(crate) async fn boot_with_notices_for_tests(
+    plan: crate::launch_plan::LaunchPlan,
+    notices: &mut LaunchNotices<crate::host_stdio::StderrWriter>,
+) -> Result<i32> {
+    boot(plan, notices).await
 }
 
 /// Start the SDK create task, choosing the resolver variant only when the
@@ -1000,6 +1008,7 @@ async fn boot(
     crate::image_acquire::gate_before_sdk_consume().context("preparing sandbox creation")?;
     let resolver = credentials.take_sdk_resolver();
     let exec_config = config.clone();
+    let git_watch = crate::git_exec_watch::GitExecWatch::start(&session.project_dir)?;
     #[cfg(test)]
     let (progress, task) = match take_create_failure_for_tests() {
         Some(message) => {
@@ -1039,7 +1048,8 @@ async fn boot(
     // observes that function: barrier release, credential close, render, image
     // gate and the mandatory handoff after a successful create are guarded
     // there.
-    hand_off_created(
+    let sandbox_created = result.is_ok();
+    let status = hand_off_created(
         result,
         image_barrier,
         &mut credentials,
@@ -1078,8 +1088,18 @@ async fn boot(
         notices,
         HostIo::stdio(),
     )
-    .await
+    .await;
+    // However the session ended. A blocking write is safe: teardown has had its
+    // turn and the signal handlers are gone, so a stalled stderr can be
+    // interrupted.
+    let may_still_run = sandbox_created && !live.guest_stopped();
+    let reported = git_watch.report(may_still_run, notices);
     // The snapshot guard still checks host credentials on every return.
+    match (status, reported) {
+        (status, Ok(())) => status,
+        (Ok(_), Err(report)) => Err(report),
+        (Err(error), Err(report)) => Err(error.context(format!("{report:#}"))),
+    }
 }
 
 /// Best-effort hint at where msb writes a sandbox's per-launch

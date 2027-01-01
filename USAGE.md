@@ -429,6 +429,10 @@ Mount syntax is `HOST[:GUEST][:MODE]...` or `set:[ALIAS:]NAME`.
 
 Details: [Mounts](docs/operations/mounts.md).
 
+### Project files that run on the host
+
+The project is mounted writable, so a guest can change Git hooks, Git config, `Makefile`, `.envrc`, and other files that later run on your host. `agent-vm` warns at exit when `.git` hooks or config changed. It does not prevent the change, and host Git may already have run it: avoid running Git on the host in a project, including through editors and shell prompts, while its session is open. See [Files in your project that run on the host](docs/operations/mounts.md#files-in-your-project-that-run-on-the-host).
+
 ## Credentials
 
 **Sign in on the host, not inside the VM.** Run `claude login`, `codex login`, and `gh auth login` on your host. The guest holds placeholders and the host proxy injects real credentials on outbound requests. Run `agent-vm doctor` to verify what host credentials are detected.

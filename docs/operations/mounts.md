@@ -17,6 +17,42 @@ When the launch directory is the root of a linked Git worktree (`git worktree ad
 - Broken worktree metadata fails before boot with a `git worktree repair` hint; pass `--git-mount=off` to bypass discovery.
 - `ro` protects only the automatic bind itself, not other writable routes to the same directory. If you already mount the metadata directory `:rw`, pass `--git-mount=rw` (or `--git-mount=off`) to avoid a mode conflict.
 
+## Files in your project that run on the host
+
+**A guest can write code that later runs on your host, outside the VM.** An ordinary checkout is mounted read-write, `.git` included:
+
+- `.git/hooks/*` run when you commit, check out, merge, or push.
+- `.git/config` keys such as `core.fsmonitor`, `core.hooksPath`, `core.pager`, aliases, and filters run commands. `core.fsmonitor` runs on `git status`, which many shell prompts and editors run for you.
+- Other project files run when you use them: `Makefile`, `.envrc`, `package.json` scripts, `build.rs`, hook-manager directories such as `.husky/`, editor tasks.
+
+```mermaid
+flowchart LR
+    guest[Guest session] -->|writes| project[Project directory]
+    project -->|git, make, direnv, ...| host[Runs on the host as you]
+```
+
+When a session ends, `agent-vm` prints a warning that names each file added, changed, or removed under `.git/hooks`, and in `.git/config`, `.git/config.worktree`, and `.git/commondir`; it checks the same files of submodules (`.git/modules/`) and added worktrees (`.git/worktrees/`), and reports a replaced `.git`. **This detects a change; it does not prevent one, and it can come too late.** If Git ran in the project on the host during the session, it may already have run a planted command. Editors and shell prompts often run `git status` in the background.
+
+- **During a session:** do not run Git on the host in that project, and close editors and shell prompts that do. To avoid the risk, give the agent a separate clone and bring its work back through your Git server.
+- **After a warning:** review the named files with a pager, not in an editor that runs Git, before you use Git there again. If you did not make the change and Git may have run, treat it as code that ran as you.
+
+Preventing the change is tracked in [#1010](https://github.com/gregwebs/agent-vm/issues/1010).
+
+It also names a `HEAD` file added, changed, or removed at the project root. If `.git` is missing or broken, Git takes the project directory itself for a repository and runs commands from a `config` and `hooks/` there; that needs this `HEAD`. Delete a new one unless you expect it.
+
+The warning covers only what is listed above:
+
+- Not the other project files, including the targets of symlinked hooks, a directory that `.git/hooks` links to, a `core.hooksPath` directory, and files that `.git/config` includes or names as commands (`core.fsmonitor`, filters). Review those as you review any code from the guest.
+- Not the Git directory behind a `.git` that is a file or was already a symlink; only a change of the file or target is reported. This includes a `.git` file that points to a directory inside the project.
+- Not repositories below the project root or in a `--mount`, including a submodule's own `.git` file.
+- Not the shared metadata of a linked worktree when it is writable (`--git-mount=rw`, or inside the project). Review its `hooks` and `config` yourself.
+- Not before the session ends, and not if the launcher itself is killed.
+- It does not say who made the change: your own `git remote add` during the session is reported too.
+
+`not checked` means a file was unreadable, the watched files total more than 16 MiB, or the directories listed (hooks, submodules, worktrees) hold more than 1024 entries or go more than 8 levels deep.
+
+If `agent-vm` cannot confirm that the sandbox stopped, it says that Git hooks and config could not be conclusively checked: the guest may still change them.
+
 ## Mount syntax and modes
 
 Pass `--mount HOST[:GUEST][:MODE]...` or `--mount set:[ALIAS:]NAME` before the tool verb:

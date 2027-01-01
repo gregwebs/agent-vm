@@ -2057,6 +2057,31 @@ async fn memory_monitor_is_joined_even_when_before_remove_is_cancelled() {
     live.finish().await;
 }
 
+/// #1009: only a step that saw the guest stop may say so.
+#[tokio::test]
+async fn launch_teardown_confirms_a_stop_only_when_it_was_observed() {
+    let root = tempfile::tempdir().unwrap();
+    let session = project(root.path());
+    let live = start_live(&session).await;
+    let socket = socket_of(&session, &live);
+    let (monitor, _receipt, dropped) = stalled_monitor().await;
+    let stub = StubTeardown::new(dropped, socket, true);
+    let teardown = LaunchTeardown::new(&stub, &live, monitor);
+    assert!(
+        crate::teardown::ExecTeardown::stop_and_wait(&teardown)
+            .await
+            .is_err()
+    );
+    // The legacy missing-project end asks for a stop and does not wait for it.
+    teardown.stop_in_place().await;
+    assert!(!live.guest_stopped());
+
+    crate::teardown::ExecTeardown::kill_with_timeout(&teardown, Duration::ZERO)
+        .await
+        .expect("kill");
+    assert!(live.guest_stopped());
+}
+
 #[tokio::test]
 async fn launch_teardown_drop_aborts_memory_monitor_on_early_return() {
     let root = tempfile::tempdir().unwrap();
