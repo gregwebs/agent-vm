@@ -636,6 +636,7 @@ pub(crate) struct LaunchPlan {
     notify_settings: crate::notify::Settings,
     resources_ceiling: crate::resources::ResourceCeiling,
     project_path: PathBuf,
+    shadow_dir: Option<PathBuf>,
 }
 
 /// Unpacked [`LaunchPlan`] consumed by `run::boot`.
@@ -657,6 +658,7 @@ pub(crate) struct BootParts {
     pub(crate) notify_settings: crate::notify::Settings,
     pub(crate) resources_ceiling: crate::resources::ResourceCeiling,
     pub(crate) project_path: PathBuf,
+    pub(crate) shadow_dir: Option<PathBuf>,
 }
 
 verus! {
@@ -895,6 +897,7 @@ impl LaunchPlan {
             .pull_policy(resources.prepared_image.pull_policy())
             .workdir(krun_workdir);
         builder = inputs.resources.apply_to(builder);
+        let shadow_dir = finalized.shadow_dir().map(|path| path.to_path_buf());
         let BuilderParts {
             core_binds,
             extra_binds,
@@ -1092,6 +1095,7 @@ impl LaunchPlan {
             notify_settings,
             resources_ceiling: inputs.resources,
             project_path: inputs.project.path().to_owned(),
+            shadow_dir,
         })
     }
 
@@ -1159,6 +1163,7 @@ impl LaunchPlan {
             notify_settings: self.notify_settings,
             resources_ceiling: self.resources_ceiling,
             project_path: self.project_path,
+            shadow_dir: self.shadow_dir,
         }
     }
 }

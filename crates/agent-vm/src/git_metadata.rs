@@ -60,6 +60,8 @@ pub(crate) enum GitMountMode {
     ReadWrite,
     #[value(name = "off")]
     Off,
+    #[value(name = "shadow")]
+    Shadow,
 }
 
 /// What `launch` needs to place metadata binds next to the core binds.
@@ -97,6 +99,12 @@ pub(crate) struct LaunchTopology<'a> {
     /// pre-shadow default (no automatic bind, no warning) unless the mode was
     /// explicit; linked worktrees already have the ADR-0062 default.
     pub(crate) mode_explicit: bool,
+    /// Host-only parent of per-session shadow Git directories
+    /// (`<state>/<hash>.git-shadows`).
+    pub(crate) shadow_parent: &'a Path,
+    /// Whether the launch runs the guest as root (none of the shadow safety
+    /// assumptions would hold for a root guest).
+    pub(crate) root_mode: bool,
 }
 
 /// The automatic requests for one launch, plus what the launch must say about
@@ -106,6 +114,7 @@ pub(crate) struct LaunchTopology<'a> {
 pub(crate) struct GitMetadataMounts {
     requests: Vec<MountRequest>,
     report: GitMetadataReport,
+    shadow: Option<crate::git_shadow::ShadowPlan>,
 }
 
 impl GitMetadataMounts {
@@ -114,6 +123,79 @@ impl GitMetadataMounts {
     pub(crate) fn into_parts(self) -> (Vec<MountRequest>, GitMetadataReport) {
         (self.requests, self.report)
     }
+
+    /// Seed a pending shadow and turn it into the writable `.git`, read-only
+    /// host objects and optional read-only modules requests. Called only after
+    /// every guard passed; a refusal never reaches this method.
+    pub(crate) fn materialize_shadow(mut self) -> anyhow::Result<Self> {
+        use crate::mount::GitMetadataRole;
+        let Some(plan) = self.shadow.take() else {
+            return Ok(self);
+        };
+        crate::git_shadow::seed(&plan)?;
+        let shadow_git =
+            fs::canonicalize(&plan.shadow_git).unwrap_or_else(|_| plan.shadow_git.clone());
+        let requests = vec![
+            shadow_request(
+                &shadow_git,
+                &plan.guest_git,
+                BindAccess::ReadWrite,
+                GitMetadataRole::ShadowCheckout,
+                self.report.worktree.as_path(),
+            )?,
+            shadow_request(
+                &plan.host_objects,
+                &crate::git_shadow::ShadowPlan::guest_objects(),
+                BindAccess::ReadOnly,
+                GitMetadataRole::ShadowObjects,
+                self.report.worktree.as_path(),
+            )?,
+        ];
+        let mut requests = requests;
+        let mut expected = vec![
+            (plan.guest_git.clone(), shadow_git),
+            (
+                crate::git_shadow::ShadowPlan::guest_objects(),
+                plan.host_objects.clone(),
+            ),
+        ];
+        if let Some(modules) = &plan.host_modules {
+            requests.push(shadow_request(
+                modules,
+                &plan.guest_modules(),
+                BindAccess::ReadOnly,
+                GitMetadataRole::ShadowModules,
+                self.report.worktree.as_path(),
+            )?);
+            expected.push((plan.guest_modules(), modules.clone()));
+        }
+        self.requests = requests;
+        self.report.expected = expected;
+        self.report.state = MetadataState::Shadowed;
+        self.report.shadow_dir = Some(plan.shadow_dir);
+        Ok(self)
+    }
+}
+
+fn shadow_request(
+    host: &Path,
+    guest: &Path,
+    access: BindAccess,
+    role: crate::mount::GitMetadataRole,
+    worktree: &Path,
+) -> Result<MountRequest, GitMetadataError> {
+    let Some(mount) = ExtraMount::automatic_bind_paths(host, guest, access) else {
+        return Err(GitMetadataError::layout(
+            worktree,
+            Refusal::NonUtf8 {
+                metadata: guest.to_path_buf(),
+            },
+        ));
+    };
+    Ok(MountRequest {
+        origin: MountOrigin::GitMetadata { role },
+        mount,
+    })
 }
 
 /// What the launch says about the requests once they are handed to `prepare`.
@@ -130,6 +212,8 @@ pub(crate) struct GitMetadataReport {
     expected: Vec<(PathBuf, PathBuf)>,
     /// Launch warnings emitted after the primary notice, without adding a bind.
     warnings: Vec<String>,
+    /// Retained per-session shadow directory to print when the session exits.
+    shadow_dir: Option<PathBuf>,
 }
 
 /// What the guest can do with the metadata after this launch, and therefore what
@@ -151,6 +235,8 @@ enum MetadataState {
     InProjectBind,
     /// An ordinary checkout's `.git` directory is bound read-only on request.
     OrdinaryReadOnly,
+    /// An ordinary checkout's `.git` is replaced by a writable per-session shadow.
+    Shadowed,
     /// Carried by an enclosing declaration of the user's, which keeps its own
     /// access.
     Enclosing(MountOrigin),
@@ -196,6 +282,11 @@ impl GitMetadataReport {
                 "==> Git metadata: ordinary checkout, read-only (--git-mount=rw|off to change)"
                     .to_string(),
             ),
+            MetadataState::Shadowed => Some(
+                "==> Git metadata: ordinary checkout .git is shadowed; changes stay in a \
+                 per-session directory until exit"
+                    .to_string(),
+            ),
             MetadataState::InProjectBind => Some(
                 "==> Git metadata: linked worktree, inside the project bind (writable); no \
                  automatic mount was added"
@@ -214,7 +305,7 @@ impl GitMetadataReport {
     fn has_requests(&self) -> bool {
         matches!(
             self.state,
-            MetadataState::Bound(_) | MetadataState::OrdinaryReadOnly
+            MetadataState::Bound(_) | MetadataState::OrdinaryReadOnly | MetadataState::Shadowed
         )
     }
 
@@ -222,6 +313,10 @@ impl GitMetadataReport {
     /// ordinary checkout left unshadowed by `rw` or `off`).
     pub(crate) fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    pub(crate) fn shadow_dir(&self) -> Option<&Path> {
+        self.shadow_dir.as_deref()
     }
 
     /// Wrap a [`crate::mount::prepare`] failure with the one fact the refusal
@@ -234,7 +329,10 @@ impl GitMetadataReport {
         if !self.has_requests() {
             return error;
         }
-        let context = if matches!(self.state, MetadataState::OrdinaryReadOnly) {
+        let context = if matches!(self.state, MetadataState::Shadowed) {
+            "preparing mounts (including the per-session Git shadow for this checkout; \
+             --git-mount=off launches without it, and every other check still applies)"
+        } else if matches!(self.state, MetadataState::OrdinaryReadOnly) {
             "preparing mounts (including automatic Git metadata mounts for this checkout; \
              --git-mount=off launches without them, and every other check still applies)"
         } else {
@@ -280,15 +378,17 @@ impl GitMetadataReport {
     }
 }
 
-/// The only entry point. Reads host metadata; writes nothing.
+/// The only entry point for discovery. Reads host metadata; writes nothing.
 pub(crate) fn discover(
     mode: GitMountMode,
     topology: LaunchTopology<'_>,
 ) -> Result<GitMetadataMounts, GitMetadataError> {
     let mode_off = matches!(mode, GitMountMode::Off);
     let mode_writable = matches!(mode, GitMountMode::ReadWrite);
+    let mode_shadow = matches!(mode, GitMountMode::Shadow);
     let dot_git = topology.project_dir.join(".git");
     let dot_git_meta = fs::symlink_metadata(&dot_git).ok();
+    let dot_git_present = dot_git_meta.is_some();
     let dot_git_is_dir = dot_git_meta
         .as_ref()
         .map(|meta| meta.file_type().is_dir())
@@ -297,66 +397,159 @@ pub(crate) fn discover(
         .as_ref()
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(false);
+
+    if mode_shadow {
+        let valid = !dot_git_is_symlink && dot_git_is_dir && ordinary_git_dir_valid(&dot_git);
+        let host_fd = if valid {
+            open_host_git_dir(&dot_git)
+        } else {
+            None
+        };
+        let host_alternates = host_fd.as_ref().is_some_and(host_has_alternates);
+        let active = host_fd.as_ref().and_then(host_active_operation);
+        let decision = shadow_guard(ShadowGuardFacts {
+            mode_shadow: true,
+            dot_git_present,
+            root_mode: topology.root_mode,
+            dot_git_is_symlink,
+            dot_git_is_dir,
+            git_dir_valid: valid,
+            host_alternates,
+            active_operation: active.is_some(),
+        });
+        match decision {
+            ShadowGuardDecision::Skip | ShadowGuardDecision::NoOp => {}
+            ShadowGuardDecision::RefuseRoot => {
+                return Err(GitMetadataError::layout(
+                    topology.project_dir,
+                    Refusal::ShadowRoot { path: dot_git },
+                ));
+            }
+            ShadowGuardDecision::RefuseSymlink => {
+                return Err(GitMetadataError::layout(
+                    topology.project_dir,
+                    Refusal::ShadowSymlink { path: dot_git },
+                ));
+            }
+            ShadowGuardDecision::RefuseAlternates => {
+                return Err(GitMetadataError::layout(
+                    topology.project_dir,
+                    Refusal::ShadowAlternates {
+                        path: dot_git.join("objects/info/alternates"),
+                    },
+                ));
+            }
+            ShadowGuardDecision::RefuseActiveOperation => {
+                return Err(GitMetadataError::layout(
+                    topology.project_dir,
+                    Refusal::ShadowActiveOperation {
+                        operation: active.unwrap_or("an active Git operation"),
+                        path: dot_git,
+                    },
+                ));
+            }
+            ShadowGuardDecision::Shadow => {
+                let host_git = fs::canonicalize(&dot_git).unwrap_or_else(|_| dot_git.clone());
+                let host_objects = host_git.join("objects");
+                let host_modules = fs::symlink_metadata(host_git.join("modules"))
+                    .ok()
+                    .filter(|meta| meta.is_dir())
+                    .map(|_| {
+                        fs::canonicalize(host_git.join("modules"))
+                            .unwrap_or_else(|_| host_git.join("modules"))
+                    });
+                let guest_git = topology.project_guest.join(".git");
+                let sid = crate::refusal::SessionId::generate();
+                let shadow_dir = topology.shadow_parent.join(sid.as_str());
+                let shadow_git = shadow_dir.join("git");
+                let shadow_dir_display = shadow_dir.clone();
+                return Ok(GitMetadataMounts {
+                    requests: Vec::new(),
+                    shadow: Some(crate::git_shadow::ShadowPlan {
+                        host_git,
+                        shadow_dir,
+                        shadow_git,
+                        guest_git,
+                        host_objects,
+                        host_modules,
+                    }),
+                    report: GitMetadataReport {
+                        worktree: topology.project_dir.to_path_buf(),
+                        state: MetadataState::Silent,
+                        expected: Vec::new(),
+                        warnings: Vec::new(),
+                        shadow_dir: Some(shadow_dir_display),
+                    },
+                });
+            }
+        }
+    }
+
     let git_dir_valid = topology.mode_explicit
         && !mode_off
         && !dot_git_is_symlink
         && dot_git_is_dir
         && ordinary_git_dir_valid(&dot_git);
-    match ordinary_git_decision(OrdinaryGitFacts {
-        mode_explicit: topology.mode_explicit,
-        mode_off,
-        mode_writable,
-        dot_git_is_dir,
-        dot_git_is_symlink,
-        git_dir_valid,
-    }) {
-        OrdinaryGitDecision::RefuseSymlink => {
-            return Err(GitMetadataError::layout(
-                topology.project_dir,
-                Refusal::OrdinarySymlink { path: dot_git },
-            ));
-        }
-        OrdinaryGitDecision::BindReadOnly => {
-            let host = fs::canonicalize(&dot_git).unwrap_or_else(|_| dot_git.clone());
-            let guest = topology.project_guest.join(".git");
-            let Some(mount) = ExtraMount::automatic_bind_paths(&host, &guest, BindAccess::ReadOnly)
-            else {
+    if !mode_shadow {
+        match ordinary_git_decision(OrdinaryGitFacts {
+            mode_explicit: topology.mode_explicit,
+            mode_off,
+            mode_writable,
+            dot_git_is_dir,
+            dot_git_is_symlink,
+            git_dir_valid,
+        }) {
+            OrdinaryGitDecision::RefuseSymlink => {
                 return Err(GitMetadataError::layout(
                     topology.project_dir,
-                    Refusal::NonUtf8 { metadata: guest },
+                    Refusal::OrdinarySymlink { path: dot_git },
                 ));
-            };
-            return Ok(GitMetadataMounts {
-                requests: vec![MountRequest {
-                    origin: MountOrigin::GitMetadata {
-                        role: GitMetadataRole::Checkout,
+            }
+            OrdinaryGitDecision::BindReadOnly => {
+                let host = fs::canonicalize(&dot_git).unwrap_or_else(|_| dot_git.clone());
+                let guest = topology.project_guest.join(".git");
+                let Some(mount) =
+                    ExtraMount::automatic_bind_paths(&host, &guest, BindAccess::ReadOnly)
+                else {
+                    return Err(GitMetadataError::layout(
+                        topology.project_dir,
+                        Refusal::NonUtf8 { metadata: guest },
+                    ));
+                };
+                return Ok(GitMetadataMounts {
+                    requests: vec![MountRequest {
+                        origin: MountOrigin::GitMetadata {
+                            role: GitMetadataRole::Checkout,
+                        },
+                        mount,
+                    }],
+                    shadow: None,
+                    report: GitMetadataReport {
+                        worktree: topology.project_dir.to_path_buf(),
+                        state: MetadataState::OrdinaryReadOnly,
+                        expected: vec![(guest, host)],
+                        warnings: Vec::new(),
+                        shadow_dir: None,
                     },
-                    mount,
-                }],
-                report: GitMetadataReport {
-                    worktree: topology.project_dir.to_path_buf(),
-                    state: MetadataState::OrdinaryReadOnly,
-                    expected: vec![(guest, host)],
-                    warnings: Vec::new(),
-                },
-            });
+                });
+            }
+            OrdinaryGitDecision::WarnUnshadowedWritable => {
+                return Ok(ordinary_warning(
+                    topology.project_dir,
+                    "warning: Git metadata: ordinary checkout .git is writable (--git-mount=rw); \
+                     the guest can change refs, objects, hooks and config",
+                ));
+            }
+            OrdinaryGitDecision::WarnUnshadowedOff => {
+                return Ok(ordinary_warning(
+                    topology.project_dir,
+                    "warning: Git metadata: ordinary checkout .git is not mounted read-only \
+                     (--git-mount=off); the guest can change refs, objects, hooks and config through \
+                     the project bind",
+                ));
+            }
+            OrdinaryGitDecision::NoOp => {}
         }
-        OrdinaryGitDecision::WarnUnshadowedWritable => {
-            return Ok(ordinary_warning(
-                topology.project_dir,
-                "warning: Git metadata: ordinary checkout .git is writable (--git-mount=rw); \
-                 the guest can change refs, objects, hooks and config",
-            ));
-        }
-        OrdinaryGitDecision::WarnUnshadowedOff => {
-            return Ok(ordinary_warning(
-                topology.project_dir,
-                "warning: Git metadata: ordinary checkout .git is not mounted read-only \
-                 (--git-mount=off); the guest can change refs, objects, hooks and config through \
-                 the project bind",
-            ));
-        }
-        OrdinaryGitDecision::NoOp => {}
     }
 
     let access = match git_mount_access(mode.facts()) {
@@ -597,7 +790,9 @@ pub(crate) fn discover(
             state,
             expected,
             warnings: Vec::new(),
+            shadow_dir: None,
         },
+        shadow: None,
     })
 }
 
@@ -629,6 +824,79 @@ fn ordinary_git_dir_valid(dot_git: &Path) -> bool {
     true
 }
 
+fn open_host_git_dir(dot_git: &Path) -> Option<std::os::fd::OwnedFd> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dot_git)
+        .ok()?;
+    Some(dir.into())
+}
+
+fn host_has_alternates(dir: &std::os::fd::OwnedFd) -> bool {
+    use rustix::fs::{AtFlags, statat};
+    let objects = match rustix::fs::openat(
+        dir,
+        "objects",
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(_) => return false,
+    };
+    let info = match rustix::fs::openat(
+        &objects,
+        "info",
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+            return false;
+        }
+        Err(_) => return true,
+    };
+    match statat(
+        &info,
+        std::ffi::OsStr::from_bytes(b"alternates"),
+        AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Ok(_) => true,
+        Err(rustix::io::Errno::NOENT) => false,
+        Err(_) => true,
+    }
+}
+
+fn host_active_operation(dir: &std::os::fd::OwnedFd) -> Option<&'static str> {
+    use rustix::fs::{AtFlags, statat};
+    use std::os::unix::ffi::OsStrExt;
+    const MARKERS: [&str; 8] = [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_START",
+        "sequencer",
+    ];
+    MARKERS.into_iter().find(|marker| {
+        statat(
+            dir,
+            std::ffi::OsStr::from_bytes(marker.as_bytes()),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .is_ok()
+    })
+}
+
 fn ordinary_warning(project_dir: &Path, warning: &str) -> GitMetadataMounts {
     GitMetadataMounts {
         requests: Vec::new(),
@@ -637,7 +905,9 @@ fn ordinary_warning(project_dir: &Path, warning: &str) -> GitMetadataMounts {
             state: MetadataState::Silent,
             expected: Vec::new(),
             warnings: vec![warning.to_string()],
+            shadow_dir: None,
         },
+        shadow: None,
     }
 }
 
@@ -742,6 +1012,10 @@ impl GitMountMode {
                 off: true,
                 writable: false,
             },
+            Self::Shadow => GitMountModeFacts {
+                off: false,
+                writable: false,
+            },
         }
     }
 }
@@ -774,6 +1048,19 @@ impl std::fmt::Display for GitMetadataError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let worktree = crate::one_line::quoted_path(&self.worktree);
         let reason = self.reason.render();
+        if matches!(
+            self.reason,
+            Refusal::ShadowRoot { .. }
+                | Refusal::ShadowSymlink { .. }
+                | Refusal::ShadowAlternates { .. }
+                | Refusal::ShadowActiveOperation { .. }
+        ) {
+            return write!(
+                f,
+                "Git metadata for {worktree} is unusable: {reason}. Pass --git-mount=rw|off to \
+                 launch without a shadow .git."
+            );
+        }
         if let Refusal::OrdinarySymlink { path } = &self.reason {
             return write!(
                 f,
@@ -890,6 +1177,19 @@ enum Refusal {
         prepared: Option<PathBuf>,
     },
     OrdinarySymlink {
+        path: PathBuf,
+    },
+    ShadowRoot {
+        path: PathBuf,
+    },
+    ShadowSymlink {
+        path: PathBuf,
+    },
+    ShadowAlternates {
+        path: PathBuf,
+    },
+    ShadowActiveOperation {
+        operation: &'static str,
         path: PathBuf,
     },
     PointerNotOwnerWritable {
@@ -1074,6 +1374,22 @@ impl Refusal {
             }
             Self::OrdinarySymlink { path } => format!(
                 "{} is a symlink; automatic Git handling refuses symlinks at the checkout root",
+                quoted(path)
+            ),
+            Self::ShadowRoot { path } => format!(
+                "{} is a Git checkout and --git-mount=shadow is not allowed in root mode",
+                quoted(path)
+            ),
+            Self::ShadowSymlink { path } => format!(
+                "{} is a symlink; --git-mount=shadow refuses symlinks at the checkout root",
+                quoted(path)
+            ),
+            Self::ShadowAlternates { path } => format!(
+                "{} exists; --git-mount=shadow cannot combine a shadow with host alternates",
+                quoted(path)
+            ),
+            Self::ShadowActiveOperation { operation, path } => format!(
+                "{} contains active Git operation state ({operation})",
                 quoted(path)
             ),
             Self::PointerNotOwnerWritable { pointer, .. } => {
@@ -2332,6 +2648,75 @@ pub fn pointer_guard(f: PointerGuardFacts) -> (d: PointerGuardDecision)
         PointerGuardDecision::Protect
     } else {
         PointerGuardDecision::RefuseNotOwnerWritable
+    }
+}
+
+/// The facts the shadow launch guards decide on. Measured before any state is
+/// created; a refusal is therefore side-effect free.
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowGuardFacts {
+    pub mode_shadow: bool,
+    pub dot_git_present: bool,
+    pub root_mode: bool,
+    pub dot_git_is_symlink: bool,
+    pub dot_git_is_dir: bool,
+    pub git_dir_valid: bool,
+    pub host_alternates: bool,
+    pub active_operation: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
+pub enum ShadowGuardDecision {
+    Skip,
+    NoOp,
+    RefuseRoot,
+    RefuseSymlink,
+    RefuseAlternates,
+    RefuseActiveOperation,
+    Shadow,
+}
+
+/// Fail-closed decision for `--git-mount=shadow`. Non-Git directories, bare
+/// repositories and repository subdirectories have no `.git` directory at the
+/// launch root and are no-ops. A present checkout is refused in root mode, on a
+/// symlinked `.git`, with host alternates, or with active Git operation state;
+/// otherwise it is shadowed.
+pub fn shadow_guard(f: ShadowGuardFacts) -> (d: ShadowGuardDecision)
+    ensures
+        (d == ShadowGuardDecision::Skip) == !f.mode_shadow,
+        (d == ShadowGuardDecision::RefuseRoot) == (f.mode_shadow && f.dot_git_present
+            && f.root_mode),
+        (d == ShadowGuardDecision::RefuseSymlink) == (f.mode_shadow && f.dot_git_present
+            && !f.root_mode && f.dot_git_is_symlink),
+        (d == ShadowGuardDecision::RefuseAlternates) == (f.mode_shadow && f.dot_git_present
+            && !f.root_mode && !f.dot_git_is_symlink && f.dot_git_is_dir && f.git_dir_valid
+            && f.host_alternates),
+        (d == ShadowGuardDecision::RefuseActiveOperation) == (f.mode_shadow
+            && f.dot_git_present && !f.root_mode && !f.dot_git_is_symlink && f.dot_git_is_dir
+            && f.git_dir_valid && !f.host_alternates && f.active_operation),
+        (d == ShadowGuardDecision::Shadow) == (f.mode_shadow && f.dot_git_present
+            && !f.root_mode && !f.dot_git_is_symlink && f.dot_git_is_dir && f.git_dir_valid
+            && !f.host_alternates && !f.active_operation),
+        (d == ShadowGuardDecision::NoOp) == (f.mode_shadow && !f.dot_git_present
+            || (f.mode_shadow && f.dot_git_present && !f.root_mode && !f.dot_git_is_symlink
+                && (!f.dot_git_is_dir || !f.git_dir_valid))),
+{
+    if !f.mode_shadow {
+        ShadowGuardDecision::Skip
+    } else if !f.dot_git_present {
+        ShadowGuardDecision::NoOp
+    } else if f.root_mode {
+        ShadowGuardDecision::RefuseRoot
+    } else if f.dot_git_is_symlink {
+        ShadowGuardDecision::RefuseSymlink
+    } else if !f.dot_git_is_dir || !f.git_dir_valid {
+        ShadowGuardDecision::NoOp
+    } else if f.host_alternates {
+        ShadowGuardDecision::RefuseAlternates
+    } else if f.active_operation {
+        ShadowGuardDecision::RefuseActiveOperation
+    } else {
+        ShadowGuardDecision::Shadow
     }
 }
 } // verus!

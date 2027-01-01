@@ -107,6 +107,7 @@ fn resolved_exec_path_entries<'a>(
 /// `profile` adds the teardown's own timing line through the same sink, under the
 /// same rule, because it is written after the teardown and a stalled stderr would
 /// otherwise hang the launcher at its very last step.
+#[allow(clippy::too_many_arguments)] // eight distinct launch-final fields
 async fn finish_launch<T, W>(
     notices: &mut LaunchNotices<W>,
     teardown: &T,
@@ -115,6 +116,7 @@ async fn finish_launch<T, W>(
     command: &str,
     log_dir: &str,
     profile: bool,
+    shadow_dir: Option<&Path>,
 ) -> Result<i32>
 where
     T: ExecTeardown,
@@ -152,6 +154,12 @@ where
             SessionEnd::Guest { .. } => notices.emit(line)?,
             SessionEnd::Forced(_) => notices.emit_detached(line).settle(),
         }
+    }
+    if let Some(dir) = shadow_dir {
+        notices.emit(format!(
+            "==> Git shadow retained at {}",
+            crate::one_line::path(dir)
+        ))?;
     }
     Ok(exit)
 }
@@ -311,6 +319,8 @@ pub(crate) struct SessionLaunch<'a> {
     pub(crate) access_prompt_setting: crate::env_flag::FlagValue,
     pub(crate) access_prompt_warning: Option<String>,
     pub(crate) notify_settings: &'a crate::notify::Settings,
+    /// Retained per-session shadow Git directory, printed on exit (#1027).
+    pub(crate) shadow_dir: Option<&'a Path>,
     /// `Some` when `AGENT_VM_PROFILE` was set at boot: the instant creation began.
     pub(crate) profile: Option<Instant>,
 }
@@ -460,6 +470,7 @@ impl<'a, S: Created + 'a> SessionRunner<'a, S> {
             access_prompt_warning,
             notify_settings,
             profile,
+            shadow_dir,
         } = launch;
         let mode = execution.mode();
         let target = ExecTarget {
@@ -740,6 +751,7 @@ impl<'a, S: Created + 'a> SessionRunner<'a, S> {
             inner_cmd,
             log_dir,
             profile.is_some(),
+            shadow_dir,
         )
         .await?;
 
@@ -971,7 +983,17 @@ pub(crate) mod test_support {
         log_dir: &str,
     ) -> Result<i32> {
         let mut notices = LaunchNotices::new(sink);
-        finish_launch(&mut notices, teardown, ended, mode, command, log_dir, false).await
+        finish_launch(
+            &mut notices,
+            teardown,
+            ended,
+            mode,
+            command,
+            log_dir,
+            false,
+            None,
+        )
+        .await
     }
 
     /// Drive one streaming session to its end with the given supervision.

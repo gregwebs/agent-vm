@@ -42,6 +42,7 @@ mod egress_reference;
 mod embedded_runtime;
 mod env_flag;
 mod git_metadata;
+mod git_shadow;
 mod github_graphql;
 mod github_repos;
 mod guest_home;

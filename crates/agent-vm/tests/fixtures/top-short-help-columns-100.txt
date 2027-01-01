@@ -46,8 +46,8 @@ Mounts & ports:
           Skip this launch's automatic config mounts: the top-level `mounts` defaults and the
           launched tool's own and inherited `mounts`, from the file that declares it
       --git-mount <MODE>
-          Automatic Git metadata mounts for a linked worktree rooted at the launch directory: `ro`
-          (default), `rw`, or `off` [default: ro] [possible values: ro, rw, off]
+          Automatic Git metadata mounts: `ro` (default), `rw`, `shadow`, or `off` [default: ro]
+          [possible values: ro, rw, off, shadow]
   -p, --publish <[BIND:]HOST_PORT:GUEST_PORT>
           Publish a guest TCP port to the host, docker-style (repeatable)
       --auto-publish

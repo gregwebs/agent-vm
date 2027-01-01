@@ -7,6 +7,7 @@
 //! (ADR-0018): once as an `ensures` clause, once as a table a human can read.
 
 use super::*;
+use crate::git_shadow::SHADOW_GUEST_OBJECTS;
 use crate::mount::{HostSyntax, MountRequests, parse_mount_spec, same_declaration};
 use std::path::PathBuf;
 
@@ -22,6 +23,7 @@ fn git_mount_access_matches_the_three_rows() {
         (GitMountMode::ReadOnly, false, false),
         (GitMountMode::ReadWrite, false, true),
         (GitMountMode::Off, true, false),
+        (GitMountMode::Shadow, false, false),
     ] {
         let decision = git_mount_access(mode.facts());
         assert_eq!(decision == MountAccessDecision::Skip, skip, "{mode:?}");
@@ -425,6 +427,8 @@ fn a_remapped_project_is_refused() {
             core_host_sources: &[],
             selected: &[],
             mode_explicit: false,
+            shadow_parent: Path::new("/tmp/agent-vm-test-shadows"),
+            root_mode: false,
         },
     )
     .unwrap_err();
@@ -449,6 +453,8 @@ fn discover_returns_one_common_request_for_a_real_worktree() {
             core_host_sources: &[],
             selected: &[],
             mode_explicit: false,
+            shadow_parent: Path::new("/tmp/agent-vm-test-shadows"),
+            root_mode: false,
         },
     )
     .expect("a real worktree is discoverable");
@@ -495,6 +501,8 @@ fn discover_ordinary_checkout_modes_and_symlink() {
         core_host_sources: &[],
         selected: &[],
         mode_explicit: explicit,
+        shadow_parent: Path::new("/tmp/agent-vm-test-shadows"),
+        root_mode: false,
     };
 
     // Default behavior is unchanged: no request, no warning.
@@ -559,6 +567,8 @@ fn discover_ordinary_checkout_modes_and_symlink() {
             core_host_sources: &[],
             selected: &[],
             mode_explicit: true,
+            shadow_parent: Path::new("/tmp/agent-vm-test-shadows"),
+            root_mode: false,
         },
     )
     .unwrap();
@@ -578,6 +588,8 @@ fn discover_linked_worktree_protects_pointer_and_refuses_read_only_file() {
         core_host_sources: &[],
         selected: &[],
         mode_explicit: true,
+        shadow_parent: Path::new("/tmp/agent-vm-test-shadows"),
+        root_mode: false,
     };
     let mounts = discover(GitMountMode::ReadOnly, topology()).unwrap();
     let (requests, report) = mounts.into_parts();
@@ -880,6 +892,7 @@ fn verify_prepared_refuses_a_changed_host() {
         state: MetadataState::Bound(BindAccess::ReadOnly),
         expected: vec![(guest.clone(), PathBuf::from("/r/main/.git"))],
         warnings: Vec::new(),
+        shadow_dir: None,
     };
     let volume = |host: &str| crate::mount::PreparedVolume {
         guest: guest.clone(),
@@ -932,6 +945,8 @@ fn off_reads_nothing() {
         core_host_sources: &[],
         selected: &[],
         mode_explicit: false,
+        shadow_parent: Path::new("/tmp/agent-vm-test-shadows"),
+        root_mode: false,
     };
     let off = discover(GitMountMode::Off, topology()).expect("off reads nothing");
     let (requests, report) = off.into_parts();
@@ -1054,4 +1069,341 @@ fn canonical_host_source_resolves_the_deepest_existing_ancestor() {
     // Nothing existable: the spelling is kept rather than guessed at.
     let absent = Path::new("/nonexistent-avm-535/x");
     assert_eq!(canonical_host_source(absent), absent);
+}
+
+// ---------------------------------------------------------------------------
+// U9 — shadow guard kernel and seeding (#1027)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shadow_guard_matches_the_exhaustive_oracle() {
+    let mut facts = Vec::new();
+    for mask in 0u16..256 {
+        let f = ShadowGuardFacts {
+            mode_shadow: mask & 1 != 0,
+            dot_git_present: mask & 2 != 0,
+            root_mode: mask & 4 != 0,
+            dot_git_is_symlink: mask & 8 != 0,
+            dot_git_is_dir: mask & 16 != 0,
+            git_dir_valid: mask & 32 != 0,
+            host_alternates: mask & 64 != 0,
+            active_operation: mask & 128 != 0,
+        };
+        let d = shadow_guard(f);
+        let expected = if !f.mode_shadow {
+            ShadowGuardDecision::Skip
+        } else if !f.dot_git_present {
+            ShadowGuardDecision::NoOp
+        } else if f.root_mode {
+            ShadowGuardDecision::RefuseRoot
+        } else if f.dot_git_is_symlink {
+            ShadowGuardDecision::RefuseSymlink
+        } else if !f.dot_git_is_dir || !f.git_dir_valid {
+            ShadowGuardDecision::NoOp
+        } else if f.host_alternates {
+            ShadowGuardDecision::RefuseAlternates
+        } else if f.active_operation {
+            ShadowGuardDecision::RefuseActiveOperation
+        } else {
+            ShadowGuardDecision::Shadow
+        };
+        assert_eq!(d, expected, "{f:?}");
+        facts.push(f);
+    }
+    assert_eq!(facts.len(), 256);
+}
+
+#[test]
+fn discover_shadow_refuses_guards_without_creating_state() {
+    let fixture = fixture_worktree();
+    let root = fixture._root.path().join("shadows-guards");
+    let main = fixture.common.parent().unwrap().to_path_buf();
+    fn topology<'a>(
+        project: &'a Path,
+        guest: &'a Path,
+        root: &'a Path,
+        root_mode: bool,
+    ) -> LaunchTopology<'a> {
+        LaunchTopology {
+            project_dir: project,
+            project_guest: guest,
+            core_guest_mounts: &[],
+            core_host_sources: &[],
+            selected: &[],
+            mode_explicit: true,
+            shadow_parent: root,
+            root_mode,
+        }
+    }
+
+    // root mode refuses a checkout under --git-mount=shadow.
+    let err = discover(GitMountMode::Shadow, topology(&main, &main, &root, true))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("root mode"), "{err}");
+    assert!(!root.exists());
+
+    // Host alternates refuse before creating the shadow store.
+    let alternates = main.join(".git/objects/info/alternates");
+    std::fs::create_dir_all(alternates.parent().unwrap()).unwrap();
+    std::fs::write(&alternates, "/tmp/elsewhere/objects").unwrap();
+    let err = discover(GitMountMode::Shadow, topology(&main, &main, &root, false))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("alternates"), "{err}");
+    std::fs::remove_file(&alternates).unwrap();
+    assert!(!root.exists());
+
+    // Active operations refuse before creating the shadow store.
+    for marker in [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_START",
+    ] {
+        let path = main.join(".git").join(marker);
+        std::fs::write(&path, "active\n").unwrap();
+        let err = discover(GitMountMode::Shadow, topology(&main, &main, &root, false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(marker), "{err}");
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    assert!(!root.exists());
+
+    // Symlinked .git refuses.
+    let link_dir = fixture._root.path().join("symlinked");
+    std::fs::create_dir(&link_dir).unwrap();
+    std::os::unix::fs::symlink(main.join(".git"), link_dir.join(".git")).unwrap();
+    let err = discover(
+        GitMountMode::Shadow,
+        topology(&link_dir, &link_dir, &root, false),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("symlink"), "{err}");
+
+    // Non-Git directories are no-ops and write nothing.
+    let plain = fixture._root.path().join("plain-shadow");
+    std::fs::create_dir(&plain).unwrap();
+    let mounts = discover(GitMountMode::Shadow, topology(&plain, &plain, &root, false)).unwrap();
+    assert!(mounts.requests.is_empty());
+    assert!(mounts.report.notice().is_none());
+    assert!(!root.exists());
+}
+
+#[test]
+fn shadow_seeds_without_git_and_emits_expected_mounts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture_worktree();
+    let main = fixture.common.parent().unwrap().to_path_buf();
+    let host_git = main.join(".git");
+    let config_before = std::fs::read(host_git.join("config")).unwrap();
+    let root = fixture._root.path().join("shadows-ok");
+
+    // Entries that seeding must omit: a symlink and a socket under refs/.
+    std::os::unix::fs::symlink("/etc/passwd", host_git.join("refs/evil-link")).unwrap();
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let fifo = CString::new(host_git.join("refs/evil-fifo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    }
+    std::fs::create_dir_all(host_git.join("modules/sub")).unwrap();
+
+    let topology = LaunchTopology {
+        project_dir: &main,
+        project_guest: Path::new("/workspace"),
+        core_guest_mounts: &[],
+        core_host_sources: &[],
+        selected: &[],
+        mode_explicit: true,
+        shadow_parent: &root,
+        root_mode: false,
+    };
+    let mounts = discover(GitMountMode::Shadow, topology).unwrap();
+    assert!(mounts.requests.is_empty(), "discover writes nothing yet");
+    let mounts = mounts.materialize_shadow().unwrap();
+    assert_eq!(mounts.requests.len(), 3);
+    assert!(mounts.report.notice().unwrap().contains("shadowed"));
+    let shadow_dir = mounts.report.shadow_dir().unwrap().to_path_buf();
+    assert!(shadow_dir.starts_with(&root));
+    let shadow_git = shadow_dir.join("git");
+    assert_eq!(
+        std::fs::symlink_metadata(&shadow_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::read(shadow_git.join("config")).unwrap(),
+        config_before
+    );
+    assert!(shadow_git.join("HEAD").is_file());
+    assert!(shadow_git.join("index").is_file());
+    assert!(shadow_git.join("refs").is_dir());
+    assert!(shadow_git.join("objects").is_dir());
+    assert!(!shadow_git.join("refs/evil-link").exists());
+    assert!(!shadow_git.join("refs/evil-fifo").exists());
+    assert_eq!(
+        std::fs::read_to_string(shadow_git.join("objects/info/alternates")).unwrap(),
+        SHADOW_GUEST_OBJECTS
+    );
+    let binds: Vec<_> = mounts
+        .requests
+        .iter()
+        .map(|request| {
+            let access = match request.mount.policy {
+                MountPolicy::BindReadOnly { .. } => BindAccess::ReadOnly,
+                MountPolicy::BindReadWrite => BindAccess::ReadWrite,
+                ref other => panic!("unexpected mount policy {other:?}"),
+            };
+            (
+                request.mount.host.clone(),
+                request.mount.guest.clone(),
+                access,
+            )
+        })
+        .collect();
+    assert!(
+        binds.iter().any(|(host, guest, access)| {
+            host.as_path().ends_with("git")
+                && guest.as_path() == Path::new("/workspace/.git")
+                && *access == BindAccess::ReadWrite
+        }),
+        "{binds:?}"
+    );
+    assert!(
+        binds.iter().any(|(host, guest, access)| {
+            host.as_path() == main.join(".git/objects").as_path()
+                && guest.as_path() == Path::new(SHADOW_GUEST_OBJECTS)
+                && *access == BindAccess::ReadOnly
+        }),
+        "{binds:?}"
+    );
+    assert!(
+        binds.iter().any(|(host, guest, access)| {
+            host.as_path() == main.join(".git/modules").as_path()
+                && guest.as_path() == Path::new("/workspace/.git/modules")
+                && *access == BindAccess::ReadOnly
+        }),
+        "{binds:?}"
+    );
+
+    // Simulate the guest's fixed object bind with a host path and drive the
+    // seeded metadata through an ordinary Git workflow.
+    std::fs::write(
+        shadow_git.join("objects/info/alternates"),
+        format!("{}\n", crate::one_line::path(&host_git.join("objects"))),
+    )
+    .unwrap();
+    let git = |args: &[&str], cwd: &Path| {
+        let out = std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", fixture._root.path().join("home"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_DIR", &shadow_git)
+            .env("GIT_WORK_TREE", &main)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=shadow",
+                "-c",
+                "user.email=shadow@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "shadow git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(git(&["status", "--porcelain"], &main).is_empty());
+    std::fs::write(main.join("tracked.txt"), "changed\n").unwrap();
+    std::fs::write(main.join("new.txt"), "new\n").unwrap();
+    assert!(git(&["status", "--porcelain"], &main).contains("tracked.txt"));
+    assert!(git(&["diff"], &main).contains("-seed"));
+    git(&["add", "tracked.txt", "new.txt"], &main);
+    git(&["commit", "-q", "-m", "shadow commit"], &main);
+    git(&["branch", "shadow-branch"], &main);
+    std::fs::write(main.join("tracked.txt"), "stashed\n").unwrap();
+    git(&["stash", "push", "-q", "-m", "shadow stash"], &main);
+    git(&["config", "user.name", "shadow"], &main);
+    git(
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/repo.git",
+        ],
+        &main,
+    );
+    assert!(
+        git(&["config", "--get", "remote.origin.url"], &main)
+            .trim()
+            .ends_with("example.invalid/repo.git")
+    );
+    assert_eq!(
+        std::fs::read(host_git.join("config")).unwrap(),
+        config_before
+    );
+}
+
+#[test]
+fn shadow_handles_bare_and_subdirectory_as_noop() {
+    let fixture = fixture_worktree();
+    let main = fixture.common.parent().unwrap().to_path_buf();
+    let root = fixture._root.path().join("shadows-noop");
+    let sub = main.join("subdir");
+    std::fs::create_dir(&sub).unwrap();
+    let topology = LaunchTopology {
+        project_dir: &sub,
+        project_guest: &sub,
+        core_guest_mounts: &[],
+        core_host_sources: &[],
+        selected: &[],
+        mode_explicit: true,
+        shadow_parent: &root,
+        root_mode: false,
+    };
+    let mounts = discover(GitMountMode::Shadow, topology).unwrap();
+    assert!(mounts.requests.is_empty());
+    assert!(!root.exists());
+
+    let bare = fixture._root.path().join("bare.git");
+    std::fs::create_dir(&bare).unwrap();
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let topology = LaunchTopology {
+        project_dir: &bare,
+        project_guest: &bare,
+        core_guest_mounts: &[],
+        core_host_sources: &[],
+        selected: &[],
+        mode_explicit: true,
+        shadow_parent: &root,
+        root_mode: false,
+    };
+    let mounts = discover(GitMountMode::Shadow, topology).unwrap();
+    assert!(mounts.requests.is_empty());
+    assert!(!root.exists());
 }

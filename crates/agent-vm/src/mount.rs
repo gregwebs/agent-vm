@@ -264,6 +264,12 @@ pub(crate) enum GitMetadataRole {
     Checkout,
     /// A linked worktree's `.git` pointer file.
     Pointer,
+    /// A writable per-session shadow `.git` directory for an ordinary checkout.
+    ShadowCheckout,
+    /// The host object directory mounted read-only for a shadow checkout.
+    ShadowObjects,
+    /// The host submodule directory mounted read-only for a shadow checkout.
+    ShadowModules,
 }
 
 impl GitMetadataRole {
@@ -274,6 +280,9 @@ impl GitMetadataRole {
             Self::Worktree => "per-worktree directory",
             Self::Checkout => "checkout `.git` directory",
             Self::Pointer => "`.git` pointer file",
+            Self::ShadowCheckout => "shadow `.git` directory",
+            Self::ShadowObjects => "read-only object directory",
+            Self::ShadowModules => "read-only modules directory",
         }
     }
 }

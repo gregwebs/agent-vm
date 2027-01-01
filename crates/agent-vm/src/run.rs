@@ -525,17 +525,19 @@ pub struct Args {
     )]
     no_config_mounts: bool,
 
-    /// Automatic Git metadata mounts for a linked worktree rooted at the launch
-    /// directory: `ro` (default), `rw`, or `off`.
+    /// Automatic Git metadata mounts: `ro` (default), `rw`, `shadow`, or `off`.
     ///
-    /// Mounts only that worktree's per-worktree and shared `.git` directories at
-    /// their host paths, never another checkout's source. `ro` protects that bind,
-    /// not the repository: other writable routes still write, and the guest can
-    /// read shared history, refs and other worktrees' records. `rw` lets the guest
+    /// For an ordinary checkout, `shadow` seeds a private per-session `.git` and
+    /// mounts host objects read-only, so guest Git writes never touch the host
+    /// checkout. For a linked worktree, `ro` and `rw` mount that worktree's and
+    /// the shared `.git` directories at their host paths; `shadow` keeps the
+    /// read-only linked-worktree mounts. `ro` protects the bind, not the
+    /// repository: other writable routes still write, and the guest can read
+    /// shared history, refs and other worktrees' records. `rw` lets the guest
     /// change shared refs, objects, config and hooks that later run on the host.
-    /// There is deliberately no environment variable or config setting: write
-    /// access is chosen per launch. `off` skips discovery entirely.
-    /// Independent of `--no-git` (GitHub credentials) and `--no-config-mounts`.
+    /// `off` skips discovery entirely. There is deliberately no environment
+    /// variable or config setting: the mode is chosen per launch. Independent of
+    /// `--no-git` (GitHub credentials) and `--no-config-mounts`.
     #[arg(
         long = "git-mount",
         value_enum,
@@ -1002,6 +1004,7 @@ async fn boot(
         notify_settings,
         resources_ceiling: resources,
         project_path,
+        shadow_dir,
     } = plan.into_boot_parts();
     // Explicit local binding order preserves reverse-stack drop order on any
     // early `?` below (`image_barrier` first, then `credentials`, and `live`
@@ -1091,6 +1094,7 @@ async fn boot(
             access_prompt_warning,
             notify_settings: &notify_settings,
             profile,
+            shadow_dir: shadow_dir.as_deref(),
         },
         notices,
         HostIo::stdio(),
