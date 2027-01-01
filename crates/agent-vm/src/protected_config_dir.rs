@@ -182,6 +182,9 @@ pub(crate) enum StorePurpose {
     /// along its route (ADR-0076 R2.4): the guest must not be able to rewrite a
     /// file a later launch reads as host authority.
     TrustedSource,
+    /// `<state root>/<hash>.git-shadows`: per-session shadow Git directories
+    /// for ordinary checkouts (#1027).
+    GitShadows,
 }
 
 impl StorePurpose {
@@ -196,6 +199,7 @@ impl StorePurpose {
             }
             Self::RuntimeState => "where the sandbox runtime writes its own state",
             Self::TrustedSource => "where a trusted config source is read",
+            Self::GitShadows => "where agent-vm keeps per-session shadow Git directories",
         }
     }
     /// What a guest could plant at a store path that does not exist yet, for the
@@ -206,6 +210,7 @@ impl StorePurpose {
             Self::ProjectSessions => "a refusal record",
             Self::RuntimeState => "runtime state",
             Self::TrustedSource => "a trusted config source",
+            Self::GitShadows => "a shadow Git directory",
         }
     }
     /// What a guest that can write the store could do, as the reason a refusal
@@ -219,6 +224,7 @@ impl StorePurpose {
                  project's"
             }
             Self::TrustedSource => "the guest could rewrite that trusted source for a later launch",
+            Self::GitShadows => "the guest could forge or erase another session's Git shadow",
         }
     }
 }
@@ -2600,6 +2606,9 @@ mod tests {
         fn sessions(&self) -> PathBuf {
             self.state.join("ab12cd34ef56.sessions")
         }
+        fn git_shadows(&self) -> PathBuf {
+            self.state.join("ab12cd34ef56.git-shadows")
+        }
         fn msb_home(&self) -> PathBuf {
             self.state.join("msb-home")
         }
@@ -2616,6 +2625,7 @@ mod tests {
         fn launch_stores(&self) -> Vec<Store> {
             vec![
                 Store::new(StorePurpose::ProjectSessions, self.sessions()),
+                Store::new(StorePurpose::GitShadows, self.git_shadows()),
                 Store::new(StorePurpose::RuntimeState, self.msb_home()),
             ]
         }
@@ -2808,6 +2818,29 @@ mod tests {
             message.contains(&t.sessions().display().to_string()),
             "{message}"
         );
+        assert!(message.contains(":ro"), "{message}");
+    }
+
+    #[test]
+    fn a_writable_bind_of_git_shadows_is_refused() {
+        let t = Tree::new();
+        fs::create_dir_all(t.git_shadows().join("deadbeef/git")).unwrap();
+        let guard = t.guard_with(&t.launch_stores());
+        let path = t.git_shadows();
+        eprintln!(
+            "PATH={} DIRS={:?}",
+            path.display(),
+            guard
+                .dirs
+                .iter()
+                .map(|d| (&d.spelled, d.purpose, &d.paths))
+                .collect::<Vec<_>>()
+        );
+        let message = guard
+            .check_writable_mount(Declaration::Argv, &Spelling::new("/decl"), &path, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("shadow Git"), "{message}");
         assert!(message.contains(":ro"), "{message}");
     }
 

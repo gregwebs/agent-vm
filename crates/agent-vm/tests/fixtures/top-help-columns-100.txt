@@ -167,19 +167,20 @@ Mounts & ports:
           forwarded to the tool.
 
       --git-mount <MODE>
-          Automatic Git metadata mounts for a linked worktree rooted at the launch directory: `ro`
-          (default), `rw`, or `off`.
+          Automatic Git metadata mounts: `ro` (default), `rw`, `shadow`, or `off`.
 
-          Mounts only that worktree's per-worktree and shared `.git` directories at their host
-          paths, never another checkout's source. `ro` protects that bind, not the repository: other
-          writable routes still write, and the guest can read shared history, refs and other
-          worktrees' records. `rw` lets the guest change shared refs, objects, config and hooks that
-          later run on the host. There is deliberately no environment variable or config setting:
-          write access is chosen per launch. `off` skips discovery entirely. Independent of
-          `--no-git` (GitHub credentials) and `--no-config-mounts`.
+          For an ordinary checkout, `shadow` seeds a private per-session `.git` and mounts host
+          objects read-only, so guest Git writes never touch the host checkout. For a linked
+          worktree, `ro` and `rw` mount that worktree's and the shared `.git` directories at their
+          host paths; `shadow` keeps the read-only linked-worktree mounts. `ro` protects the bind,
+          not the repository: other writable routes still write, and the guest can read shared
+          history, refs and other worktrees' records. `rw` lets the guest change shared refs,
+          objects, config and hooks that later run on the host. `off` skips discovery entirely.
+          There is deliberately no environment variable or config setting: the mode is chosen per
+          launch. Independent of `--no-git` (GitHub credentials) and `--no-config-mounts`.
 
           [default: ro]
-          [possible values: ro, rw, off]
+          [possible values: ro, rw, off, shadow]
 
   -p, --publish <[BIND:]HOST_PORT:GUEST_PORT>
           Publish a guest TCP port to the host, docker-style (repeatable).

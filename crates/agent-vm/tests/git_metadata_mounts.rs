@@ -2583,3 +2583,143 @@ fn ordinary_checkout_modes_warn_or_bind_explicitly() {
     let (config, off_stderr) = reached_builder(&off);
     assert!(automatic_binds(&h, &config).is_empty(), "{off_stderr}");
 }
+
+// ---------------------------------------------------------------------------
+// T22 — --git-mount=shadow for ordinary checkouts (#1027)
+// ---------------------------------------------------------------------------
+
+/// T22. `--git-mount=shadow` seeds a private per-session shadow `.git`, mounts
+/// it writable, mounts host objects and modules read-only at their fixed guest
+/// paths, reports the shadow notice, and leaves the host `.git` untouched.
+#[test]
+fn shadow_mode_mounts_shadow_and_host_objects() {
+    let h = Harness::new();
+    git_ok(&h.project_root, &h.home_root, &["init", "-q"]);
+    git_ok(
+        &h.project_root,
+        &h.home_root,
+        &["config", "user.name", "shadow"],
+    );
+    git_ok(
+        &h.project_root,
+        &h.home_root,
+        &["config", "user.email", "shadow@example.invalid"],
+    );
+    let host_git = h.project_root.join(".git");
+    write_file(&host_git.join("refs/heads/feature"), "abc\n");
+    std::fs::create_dir_all(host_git.join("modules/sub")).unwrap();
+
+    let out = h.launch(&["--git-mount=shadow"], "shell", &[]);
+    let (config, stderr) = reached_builder(&out);
+    assert!(
+        stderr.contains("ordinary checkout .git is shadowed"),
+        "{stderr}"
+    );
+    let state = state_dir(&stderr);
+    let hash = state.file_name().unwrap().to_string_lossy().into_owned();
+    let shadows = state.parent().unwrap().join(format!("{hash}.git-shadows"));
+    let session = std::fs::read_dir(&shadows)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let shadow_git = session.join("git");
+    assert_eq!(
+        std::fs::symlink_metadata(&session)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::read(host_git.join("config")).unwrap(),
+        std::fs::read(shadow_git.join("config")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(shadow_git.join("objects/info/alternates")).unwrap(),
+        "/.agent-vm-git/objects"
+    );
+    assert_eq!(
+        std::fs::read_to_string(shadow_git.join("refs/heads/feature")).unwrap(),
+        "abc\n"
+    );
+    assert_eq!(
+        std::fs::read(host_git.join("refs/heads/feature")).unwrap(),
+        b"abc\n"
+    );
+
+    let binds = bind_mounts(&config);
+    let project_git = h.project_root.join(".git").display().to_string();
+    let shadow_display = shadow_git.canonicalize().unwrap().display().to_string();
+    assert!(
+        binds.iter().any(|(host, guest, readonly)| {
+            *guest == project_git && host == &shadow_display && !*readonly
+        }),
+        "{stderr}\n{binds:?}"
+    );
+    assert!(
+        binds.iter().any(|(host, guest, readonly)| {
+            guest == "/.agent-vm-git/objects"
+                && Path::new(host) == host_git.join("objects").canonicalize().unwrap().as_path()
+                && *readonly
+        }),
+        "{stderr}\n{binds:?}"
+    );
+    assert!(
+        binds.iter().any(|(host, guest, readonly)| {
+            guest == &format!("{project_git}/modules")
+                && host == &host_git.join("modules").display().to_string()
+                && *readonly
+        }),
+        "{stderr}\n{binds:?}"
+    );
+    assert!(
+        binds
+            .iter()
+            .all(|(host, _, readonly)| { host != &host_git.display().to_string() || *readonly }),
+        "host .git itself must never be mounted writable: {binds:?}"
+    );
+}
+
+/// T22 guards: --root, symlinked .git, alternates and active operations fail
+/// before session state is created.
+#[test]
+fn shadow_mode_guards_refuse_before_launch_state() {
+    let h = Harness::new();
+    git_ok(&h.project_root, &h.home_root, &["init", "-q"]);
+
+    // --root with shadow refuses.
+    let before = h.before();
+    let out = h.launch(&["--root", "--git-mount=shadow"], "shell", &[]);
+    h.assert_refused_before_launch_state(&out, &before, "root mode");
+
+    // Alternates refuse.
+    let alternates = h.project_root.join(".git/objects/info/alternates");
+    std::fs::create_dir_all(alternates.parent().unwrap()).unwrap();
+    write_file(&alternates, "/tmp/elsewhere/objects");
+    let before = h.before();
+    let out = h.launch(&["--git-mount=shadow"], "shell", &[]);
+    h.assert_refused_before_launch_state(&out, &before, "alternates");
+    std::fs::remove_file(&alternates).unwrap();
+
+    // Active operation state refuses.
+    for marker in ["MERGE_HEAD", "REVERT_HEAD", "BISECT_START"] {
+        let path = h.project_root.join(".git").join(marker);
+        write_file(&path, "active\n");
+        let before = h.before();
+        let out = h.launch(&["--git-mount=shadow"], "shell", &[]);
+        h.assert_refused_before_launch_state(&out, &before, marker);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    // Symlinked .git refuses.
+    let target = h.home_root.join("shadow-target");
+    let dot_git = h.project_root.join(".git");
+    std::fs::rename(&dot_git, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &dot_git).unwrap();
+    let before = h.before();
+    let out = h.launch(&["--git-mount=shadow"], "shell", &[]);
+    h.assert_refused_before_launch_state(&out, &before, "symlink");
+}

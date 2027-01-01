@@ -175,6 +175,7 @@ pub(crate) struct PreparedMounts {
 pub(crate) struct FinalizedMounts {
     pi_home_host_root: Option<PathBuf>,
     notices: Vec<String>,
+    shadow_dir: Option<PathBuf>,
     builder: BuilderParts,
 }
 
@@ -262,6 +263,7 @@ impl PreparedMounts {
             home_links,
             identity_patch,
         } = self;
+        let shadow_dir = git_report.shadow_dir().map(Path::to_path_buf);
         for volume in &mut core_volumes {
             let source = volume.host_path.clone();
             let canonical = source.canonicalize().with_context(|| {
@@ -363,6 +365,7 @@ impl PreparedMounts {
         Ok(FinalizedMounts {
             pi_home_host_root,
             notices,
+            shadow_dir,
             builder,
         })
     }
@@ -374,6 +377,9 @@ impl FinalizedMounts {
     }
     pub(crate) fn pi_home_host_root(&self) -> Option<&Path> {
         self.pi_home_host_root.as_deref()
+    }
+    pub(crate) fn shadow_dir(&self) -> Option<&Path> {
+        self.shadow_dir.as_deref()
     }
     pub(crate) fn into_builder_parts(self) -> BuilderParts {
         self.builder
@@ -482,8 +488,11 @@ impl LaunchMounts {
                 core_host_sources: &core_host_sources,
                 selected: selection.requests(),
                 mode_explicit: declarations.git_mode_explicit,
+                shadow_parent: &session.git_shadows_dir(),
+                root_mode: guest_identity.is_none(),
             },
         )?;
+        let git_metadata = git_metadata.materialize_shadow()?;
         between_discovery_and_prepare();
         let preparation_context = selection.preparation_context();
         let (git_requests, git_report) = git_metadata.into_parts();
@@ -598,6 +607,7 @@ fn launch_stores(session: &ProjectSession) -> Result<Vec<crate::protected_config
     use crate::protected_config_dir::{Store, StorePurpose};
     Ok(vec![
         Store::new(StorePurpose::ProjectSessions, session.sessions_dir()),
+        Store::new(StorePurpose::GitShadows, session.git_shadows_dir()),
         Store::new(
             StorePurpose::RuntimeState,
             crate::msb_install::msb_home_dir()?,

@@ -288,6 +288,13 @@ impl ProjectSession {
             .with_file_name(format!("{}.sessions", self.project_hash))
     }
 
+    /// Host-only parent of per-session shadow Git directories for ordinary
+    /// checkouts (`<state>/<hash>.git-shadows/<sid>/`).
+    pub fn git_shadows_dir(&self) -> PathBuf {
+        self.state_dir
+            .with_file_name(format!("{}.git-shadows", self.project_hash))
+    }
+
     /// Host-absolute HOME for the non-root guest — `<state_dir>/home`. This
     /// is the *host-side bind source*; the guest-visible mount path is the
     /// mirrored host `$HOME` (e.g. `/Users/claude`), not this path — see
@@ -1167,6 +1174,17 @@ mod tests {
             sandbox_name: "other".into(),
         };
         assert_ne!(different_project.mount_store_dir(), store);
+    }
+
+    #[test]
+    fn git_shadows_dir_is_a_private_sibling_of_project_state() {
+        let session = throwaway_session();
+        let store = session.git_shadows_dir();
+        assert_eq!(store, session.project_dir.join("deadbeef0000.git-shadows"));
+        assert_eq!(store.parent(), session.state_dir.parent());
+        assert!(!store.starts_with(&session.state_dir));
+        assert_ne!(store, session.mount_store_dir());
+        assert_ne!(store, session.sessions_dir());
     }
 
     #[test]
