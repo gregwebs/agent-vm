@@ -545,6 +545,11 @@ pub struct Args {
     )]
     git_mount: crate::git_metadata::GitMountMode,
 
+    /// Whether `--git-mount` was typed on the command line. Filled by `cli`
+    /// from clap's value source; never a command-line argument.
+    #[arg(skip)]
+    git_mount_explicit: bool,
+
     /// Force a PTY for a direct command, even when stdout is redirected.
     ///
     /// Launch options precede `run` or the top-level `--`; the same token after
@@ -646,6 +651,18 @@ impl Args {
     /// precedent).
     pub(crate) fn git_mount_mode(&self) -> crate::git_metadata::GitMountMode {
         self.git_mount
+    }
+
+    /// Whether `--git-mount` was explicitly supplied.
+    pub(crate) fn git_mount_explicit(&self) -> bool {
+        self.git_mount_explicit
+    }
+
+    /// Record whether `--git-mount` came from the command line. Ordinary
+    /// checkouts keep their pre-shadow default unless it did.
+    pub(crate) fn reconcile_git_mount(&mut self, matches: &clap::ArgMatches) {
+        self.git_mount_explicit =
+            matches.value_source("git_mount") == Some(clap::parser::ValueSource::CommandLine);
     }
 
     /// The launch's resource ceiling (ADR-0070 D1), decided once while parsing:

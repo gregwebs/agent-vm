@@ -420,6 +420,7 @@ fn mount_inputs<'a>(
             sets: None,
             config_policy: ConfigMountPolicy::Apply,
             git_mode,
+            git_mode_explicit: false,
             cli,
         },
         trusted_sources: Vec::new(),
@@ -508,18 +509,26 @@ fn prepare_binds_linked_worktree_metadata_and_orders_notices() {
         finalized.notices(),
         [
             NOTICE_RO.to_string(),
-            "==> Mounts: 1".to_string(),
+            "==> Mounts: 2".to_string(),
             format!("==> Mounting {} (read-only)", plain(&linked.common)),
+            format!(
+                "==> Mounting {} (read-only)",
+                plain(&linked.worktree.join(".git"))
+            ),
         ]
     );
     let parts = finalized.into_builder_parts();
     assert_eq!(parts.core_binds.len(), 3);
     let automatic_binds = &parts.extra_binds;
-    assert_eq!(automatic_binds.len(), 1, "{automatic_binds:?}");
+    assert_eq!(automatic_binds.len(), 2, "{automatic_binds:?}");
     let bind = &automatic_binds[0];
     assert_eq!(&bind.guest, &linked.common);
     assert_eq!(&bind.host, &linked.common);
     assert_eq!(bind.access, ExtraBindAccess::ReadOnly);
+    let pointer = &automatic_binds[1];
+    assert_eq!(&pointer.guest, &linked.worktree.join(".git"));
+    assert_eq!(&pointer.host, &linked.worktree.join(".git"));
+    assert_eq!(pointer.access, ExtraBindAccess::ReadOnly);
 
     // (b) explicit-origin scan control: same path, explicit `:ro` spelling
     let cli = vec![format!(
@@ -547,17 +556,24 @@ fn prepare_binds_linked_worktree_metadata_and_orders_notices() {
         finalized.notices(),
         [
             NOTICE_RO.to_string(),
-            "==> Mounts: 1 (--mount)".to_string(),
+            "==> Mounts: 2 (--mount)".to_string(),
             format!("==> Mounting {} (read-only)", plain(&linked.common)),
+            format!(
+                "==> Mounting {} (read-only)",
+                plain(&linked.worktree.join(".git"))
+            ),
         ]
     );
     let parts = finalized.into_builder_parts();
     let explicit_binds = &parts.extra_binds;
-    assert_eq!(explicit_binds.len(), 1, "{explicit_binds:?}");
+    assert_eq!(explicit_binds.len(), 2, "{explicit_binds:?}");
     let bind = &explicit_binds[0];
     assert_eq!(&bind.guest, &linked.common);
     assert_eq!(&bind.host, &linked.common);
     assert_eq!(bind.access, ExtraBindAccess::ReadOnly);
+    let pointer = &explicit_binds[1];
+    assert_eq!(&pointer.guest, &linked.worktree.join(".git"));
+    assert_eq!(pointer.access, ExtraBindAccess::ReadOnly);
 
     // (c) mixed declarations: argv order then automatic metadata, with distinct
     // guests and modes.
@@ -583,10 +599,11 @@ fn prepare_binds_linked_worktree_metadata_and_orders_notices() {
     .expect("mixed linked worktree plan prepares");
     let expected_lines = vec![
         NOTICE_RO.to_string(),
-        "==> Mounts: 3 (--mount)".to_string(),
-        format!("==> Mounting {} -> /guest-rw", plain(&rw_canon)),
-        format!("==> Mounting {} -> /guest-ro (read-only)", plain(&ro_canon)),
-        format!("==> Mounting {} (read-only)", plain(&linked.common)),
+        "==> Mounts: 4 (--mount)".to_string(),
+        format!(
+            "==>   view all 4 mounts: agent-vm msb inspect {}",
+            session.sandbox_name
+        ),
     ];
     assert_eq!(
         mixed
@@ -600,13 +617,19 @@ fn prepare_binds_linked_worktree_metadata_and_orders_notices() {
     assert_eq!(finalized.notices(), expected_lines.as_slice());
     let parts = finalized.into_builder_parts();
     let binds = &parts.extra_binds;
-    assert_eq!(binds.len(), 3, "{binds:?}");
+    assert_eq!(binds.len(), 4, "{binds:?}");
+    let pointer_path = linked.worktree.join(".git");
     let expected_binds = [
         ("/guest-rw", rw_canon.clone(), ExtraBindAccess::Writable),
         ("/guest-ro", ro_canon.clone(), ExtraBindAccess::ReadOnly),
         (
             linked.common.to_str().unwrap(),
             linked.common.clone(),
+            ExtraBindAccess::ReadOnly,
+        ),
+        (
+            pointer_path.to_str().unwrap(),
+            pointer_path.clone(),
             ExtraBindAccess::ReadOnly,
         ),
     ];
@@ -643,8 +666,12 @@ fn prepare_binds_linked_worktree_metadata_and_orders_notices() {
         finalized.notices(),
         [
             NOTICE_RO.to_string(),
-            "==> Mounts: 2 (--mount)".to_string(),
+            "==> Mounts: 3 (--mount)".to_string(),
             format!("==> Mounting {} (read-only)", plain(&linked.common)),
+            format!(
+                "==> Mounting {} (read-only)",
+                plain(&linked.worktree.join(".git"))
+            ),
             format!(
                 "==> Initialized fork {} -> {}; delete {} to reset",
                 plain(&fork_src),
@@ -1010,16 +1037,20 @@ fn prepare_refuses_metadata_repointed_after_discovery() {
             finalized.notices(),
             [
                 NOTICE_RO.to_string(),
-                "==> Mounts: 1".to_string(),
+                "==> Mounts: 2".to_string(),
                 format!(
                     "==> Mounting {} (read-only)",
                     plain(&baseline_linked.common)
+                ),
+                format!(
+                    "==> Mounting {} (read-only)",
+                    plain(&baseline_linked.worktree.join(".git"))
                 ),
             ]
         );
         let parts = finalized.into_builder_parts();
         let baseline_binds = &parts.extra_binds;
-        assert_eq!(baseline_binds.len(), 1, "{baseline_binds:?}");
+        assert_eq!(baseline_binds.len(), 2, "{baseline_binds:?}");
         let bind = &baseline_binds[0];
         assert_eq!(&bind.guest, &baseline_linked.common);
         assert_eq!(&bind.host, &baseline_linked.common);
@@ -2371,8 +2402,9 @@ fn prepare_accepts_bare_common_directory_with_all_worktrees_outside() {
         let expected_notices = if readonly {
             vec![
                 NOTICE_RO.to_string(),
-                "==> Mounts: 1".to_string(),
+                "==> Mounts: 2".to_string(),
                 format!("==> Mounting {} (read-only)", plain(&bare_canon)),
+                format!("==> Mounting {} (read-only)", plain(&external.join(".git"))),
             ]
         } else {
             vec![
@@ -2387,19 +2419,23 @@ fn prepare_accepts_bare_common_directory_with_all_worktrees_outside() {
             "mode={mode:?}"
         );
         let parts = finalized.into_builder_parts();
-        assert_eq!(
-            extra_access(&parts),
-            vec![(
-                bare_canon.clone(),
-                bare_canon,
-                if readonly {
-                    ExtraBindAccess::ReadOnly
-                } else {
-                    ExtraBindAccess::Writable
-                }
-            )],
-            "mode={mode:?}"
-        );
+        let mut expected_access = vec![(
+            bare_canon.clone(),
+            bare_canon,
+            if readonly {
+                ExtraBindAccess::ReadOnly
+            } else {
+                ExtraBindAccess::Writable
+            },
+        )];
+        if readonly {
+            expected_access.push((
+                external.join(".git"),
+                external.join(".git"),
+                ExtraBindAccess::ReadOnly,
+            ));
+        }
+        assert_eq!(extra_access(&parts), expected_access, "mode={mode:?}");
     }
 }
 
@@ -2580,9 +2616,33 @@ fn prepare_skips_in_project_metadata_and_announces_writable_project() {
         )
         .expect("in-project metadata prepares");
         let finalized = finalize_mounts(mounts, &session, &links, false).expect("finalize");
-        assert_eq!(finalized.notices(), [NOTICE_IN_PROJECT], "mode={mode:?}");
+        let notices = finalized.notices().to_vec();
         let parts = finalized.into_builder_parts();
-        assert!(parts.extra_binds.is_empty(), "mode={mode:?}");
+        if mode == GitMountMode::ReadOnly {
+            assert_eq!(
+                notices,
+                [
+                    NOTICE_RO.to_string(),
+                    "==> Mounts: 1".to_string(),
+                    format!(
+                        "==> Mounting {} (read-only)",
+                        plain(&project_path.join(".git"))
+                    ),
+                ],
+                "mode={mode:?}"
+            );
+            assert_eq!(
+                parts.extra_binds.len(),
+                1,
+                "mode={mode:?} {:?}",
+                parts.extra_binds
+            );
+            assert_eq!(&parts.extra_binds[0].guest, &project_path.join(".git"));
+            assert_eq!(parts.extra_binds[0].access, ExtraBindAccess::ReadOnly);
+        } else {
+            assert_eq!(notices, [NOTICE_IN_PROJECT], "mode={mode:?}");
+            assert!(parts.extra_binds.is_empty(), "mode={mode:?}");
+        }
         assert_eq!(parts.core_binds.len(), 3);
     }
 }
@@ -2645,19 +2705,30 @@ fn prepare_reports_enclosing_declaration_reachable() {
     assert_eq!(
         finalized.notices(),
         [
-            format!("{NOTICE_ENCLOSING}--mount; no automatic mount was added"),
-            "==> Mounts: 1 (--mount)".to_string(),
+            NOTICE_RO.to_string(),
+            "==> Mounts: 2 (--mount)".to_string(),
             format!("==> Mounting {}", plain(&repos)),
+            format!(
+                "==> Mounting {} (read-only)",
+                plain(&linked.worktree.join(".git"))
+            ),
         ]
     );
     let parts = finalized.into_builder_parts();
     assert_eq!(
         extra_access(&parts),
-        vec![(
-            repos.clone(),
-            repos_canon.clone(),
-            ExtraBindAccess::Writable
-        )]
+        vec![
+            (
+                repos.clone(),
+                repos_canon.clone(),
+                ExtraBindAccess::Writable
+            ),
+            (
+                linked.worktree.join(".git"),
+                linked.worktree.join(".git"),
+                ExtraBindAccess::ReadOnly
+            ),
+        ]
     );
 
     // (b) config rw parent.
@@ -2677,22 +2748,30 @@ fn prepare_reports_enclosing_declaration_reachable() {
     assert_eq!(
         finalized.notices(),
         [
-            format!(
-                "{NOTICE_ENCLOSING}mounts[0] in {}; no automatic mount was added",
-                quoted(&config_file)
-            ),
-            format!("==> Mounts: 1 (config {})", quoted(&config_file)),
+            NOTICE_RO.to_string(),
+            format!("==> Mounts: 2 (config {})", quoted(&config_file)),
             format!("==> Mounting {}", plain(&repos)),
+            format!(
+                "==> Mounting {} (read-only)",
+                plain(&linked.worktree.join(".git"))
+            ),
         ]
     );
     let parts = finalized.into_builder_parts();
     assert_eq!(
         extra_access(&parts),
-        vec![(
-            repos.clone(),
-            repos_canon.clone(),
-            ExtraBindAccess::Writable
-        )]
+        vec![
+            (
+                repos.clone(),
+                repos_canon.clone(),
+                ExtraBindAccess::Writable
+            ),
+            (
+                linked.worktree.join(".git"),
+                linked.worktree.join(".git"),
+                ExtraBindAccess::ReadOnly
+            ),
+        ]
     );
 
     // (c) `--git-mount=rw` under a declared `:ro` parent.
@@ -2807,12 +2886,16 @@ fn prepare_mixed_enclosing_declaration_binds_only_aliased_worktree_metadata() {
         finalized.notices(),
         [
             NOTICE_RO.to_string(),
-            "==> Mounts: 2 (--mount)".to_string(),
+            "==> Mounts: 3 (--mount)".to_string(),
             format!("==> Mounting {}", plain(&repos_canon)),
             format!(
                 "==> Mounting {} -> {} (read-only)",
                 plain(&per_worktree_canon),
                 plain(&spelled)
+            ),
+            format!(
+                "==> Mounting {} (read-only)",
+                plain(&project_path.join(".git"))
             ),
         ]
     );
@@ -2822,6 +2905,11 @@ fn prepare_mixed_enclosing_declaration_binds_only_aliased_worktree_metadata() {
         vec![
             (repos, repos_canon, ExtraBindAccess::Writable),
             (spelled, per_worktree_canon, ExtraBindAccess::ReadOnly),
+            (
+                project_path.join(".git"),
+                project_path.join(".git"),
+                ExtraBindAccess::ReadOnly,
+            ),
         ]
     );
 }

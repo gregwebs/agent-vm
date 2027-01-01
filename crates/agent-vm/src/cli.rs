@@ -969,6 +969,7 @@ fn validate_direct_launch(
         .map_err(|error| anyhow::Error::new(direct_program_error(&error)))?;
     let mut args = run::Args::from_arg_matches(matches)?;
     args.image.reconcile(matches);
+    args.reconcile_git_mount(matches);
     args.launch_build().map_err(|conflict| {
         anyhow::Error::new(direct_usage_error(
             clap::error::ErrorKind::ArgumentConflict,
@@ -1025,6 +1026,7 @@ fn validate_verb_launch(
 ) -> Result<ValidatedVerb> {
     let mut args = run::Args::from_arg_matches(matches)?;
     args.image.reconcile(matches);
+    args.reconcile_git_mount(matches);
     args.launch_build().map_err(|conflict| {
         anyhow::Error::new(command.error(clap::error::ErrorKind::ArgumentConflict, conflict))
     })?;

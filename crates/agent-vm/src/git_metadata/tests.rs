@@ -424,6 +424,7 @@ fn a_remapped_project_is_refused() {
             core_guest_mounts: &[],
             core_host_sources: &[],
             selected: &[],
+            mode_explicit: false,
         },
     )
     .unwrap_err();
@@ -447,6 +448,7 @@ fn discover_returns_one_common_request_for_a_real_worktree() {
             core_guest_mounts: &[],
             core_host_sources: &[],
             selected: &[],
+            mode_explicit: false,
         },
     )
     .expect("a real worktree is discoverable");
@@ -478,6 +480,141 @@ fn discover_returns_one_common_request_for_a_real_worktree() {
     let claimed = crate::mount::claim(requests, &[]).expect("claim accepts it");
     assert_eq!(claimed.len(), 1);
     let _ = MountRequests::new(claimed);
+}
+
+/// Ordinary checkout (`.git` directory) modes and the O_NOFOLLOW symlink refusal.
+#[test]
+fn discover_ordinary_checkout_modes_and_symlink() {
+    use std::os::unix::fs::symlink;
+    let fixture = fixture_worktree();
+    let checkout = fixture.common.parent().unwrap().to_path_buf();
+    let topology = |explicit: bool| LaunchTopology {
+        project_dir: &checkout,
+        project_guest: &checkout,
+        core_guest_mounts: &[],
+        core_host_sources: &[],
+        selected: &[],
+        mode_explicit: explicit,
+    };
+
+    // Default behavior is unchanged: no request, no warning.
+    let default = discover(GitMountMode::ReadOnly, topology(false)).unwrap();
+    assert!(default.requests.is_empty());
+    assert!(default.report.warnings().is_empty());
+
+    // Explicit `ro` binds only `.git` read-only and reports the ordinary state.
+    let ro = discover(GitMountMode::ReadOnly, topology(true)).unwrap();
+    assert_eq!(ro.requests.len(), 1);
+    assert!(matches!(
+        ro.requests[0].origin,
+        crate::mount::MountOrigin::GitMetadata {
+            role: crate::mount::GitMetadataRole::Checkout
+        }
+    ));
+    assert_eq!(ro.requests[0].mount.guest, checkout.join(".git"));
+    assert_eq!(
+        ro.requests[0].mount.host,
+        fixture.common.canonicalize().unwrap()
+    );
+    assert!(matches!(
+        ro.requests[0].mount.policy,
+        crate::mount::MountPolicy::BindReadOnly { .. }
+    ));
+    assert!(ro.report.notice().unwrap().contains("ordinary checkout"));
+
+    // `rw` and `off` leave `.git` unshadowed and warn.
+    for (mode, needle) in [
+        (GitMountMode::ReadWrite, "writable"),
+        (GitMountMode::Off, "not mounted read-only"),
+    ] {
+        let mounts = discover(mode, topology(true)).unwrap();
+        assert!(mounts.requests.is_empty(), "{mode:?}");
+        assert_eq!(mounts.report.warnings().len(), 1, "{mode:?}");
+        assert!(mounts.report.warnings()[0].contains(needle), "{mode:?}");
+    }
+
+    // A symlink at `.git` fails closed under explicit `ro`/`rw`, but `off`
+    // does not inspect it.
+    let moved = fixture._root.path().join("dot-git-real");
+    std::fs::rename(checkout.join(".git"), &moved).unwrap();
+    symlink(&moved, checkout.join(".git")).unwrap();
+    for mode in [GitMountMode::ReadOnly, GitMountMode::ReadWrite] {
+        let error = discover(mode, topology(true)).unwrap_err();
+        assert!(format!("{error}").contains("symlink"), "{mode:?}: {error}");
+        assert!(format!("{error}").contains("--git-mount=off"), "{mode:?}");
+    }
+    let off = discover(GitMountMode::Off, topology(true)).unwrap();
+    assert!(off.requests.is_empty());
+
+    // Non-Git directories are no-ops even when explicit.
+    std::fs::remove_file(checkout.join(".git")).unwrap();
+    let plain = fixture._root.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let non_git = discover(
+        GitMountMode::ReadOnly,
+        LaunchTopology {
+            project_dir: &plain,
+            project_guest: &plain,
+            core_guest_mounts: &[],
+            core_host_sources: &[],
+            selected: &[],
+            mode_explicit: true,
+        },
+    )
+    .unwrap();
+    assert!(non_git.requests.is_empty());
+    assert!(non_git.report.warnings().is_empty());
+}
+
+/// Linked worktree pointer protection and its 0444 fail-closed guard.
+#[test]
+fn discover_linked_worktree_protects_pointer_and_refuses_read_only_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = fixture_worktree();
+    let topology = || LaunchTopology {
+        project_dir: &fixture.worktree,
+        project_guest: &fixture.worktree,
+        core_guest_mounts: &[],
+        core_host_sources: &[],
+        selected: &[],
+        mode_explicit: true,
+    };
+    let mounts = discover(GitMountMode::ReadOnly, topology()).unwrap();
+    let (requests, report) = mounts.into_parts();
+    assert_eq!(requests.len(), 2);
+    assert!(matches!(
+        requests[0].origin,
+        crate::mount::MountOrigin::GitMetadata {
+            role: crate::mount::GitMetadataRole::Common
+        }
+    ));
+    assert!(matches!(
+        requests[1].origin,
+        crate::mount::MountOrigin::GitMetadata {
+            role: crate::mount::GitMetadataRole::Pointer
+        }
+    ));
+    assert_eq!(requests[1].mount.guest, fixture.worktree.join(".git"));
+    assert_eq!(requests[1].mount.host, fixture.worktree.join(".git"));
+    assert!(matches!(
+        requests[1].mount.policy,
+        crate::mount::MountPolicy::BindReadOnly { .. }
+    ));
+    assert!(report.expected.contains(&(
+        fixture.worktree.join(".git"),
+        fixture.worktree.join(".git").canonicalize().unwrap()
+    )));
+
+    let pointer = fixture.worktree.join(".git");
+    let original = std::fs::metadata(&pointer).unwrap().permissions();
+    std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let error = discover(GitMountMode::ReadOnly, topology()).unwrap_err();
+    let text = format!("{error}");
+    assert!(text.contains("not owner-writable"), "{text}");
+    assert!(text.contains("chmod u+w"), "{text}");
+    assert!(discover(GitMountMode::ReadWrite, topology()).is_ok());
+    assert!(discover(GitMountMode::Off, topology()).is_ok());
+    std::fs::set_permissions(&pointer, original).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -742,6 +879,7 @@ fn verify_prepared_refuses_a_changed_host() {
         worktree: PathBuf::from("/r/wt"),
         state: MetadataState::Bound(BindAccess::ReadOnly),
         expected: vec![(guest.clone(), PathBuf::from("/r/main/.git"))],
+        warnings: Vec::new(),
     };
     let volume = |host: &str| crate::mount::PreparedVolume {
         guest: guest.clone(),
@@ -793,6 +931,7 @@ fn off_reads_nothing() {
         core_guest_mounts: &[],
         core_host_sources: &[],
         selected: &[],
+        mode_explicit: false,
     };
     let off = discover(GitMountMode::Off, topology()).expect("off reads nothing");
     let (requests, report) = off.into_parts();

@@ -44,6 +44,7 @@ use crate::mount::{
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use vstd::prelude::*;
 
@@ -92,6 +93,10 @@ pub(crate) struct LaunchTopology<'a> {
     /// read-only"). Discovery is where that is visible, so it is where it is
     /// decided.
     pub(crate) selected: &'a [MountRequest],
+    /// Whether the user typed `--git-mount`. Ordinary checkouts keep their
+    /// pre-shadow default (no automatic bind, no warning) unless the mode was
+    /// explicit; linked worktrees already have the ADR-0062 default.
+    pub(crate) mode_explicit: bool,
 }
 
 /// The automatic requests for one launch, plus what the launch must say about
@@ -123,6 +128,8 @@ pub(crate) struct GitMetadataReport {
     state: MetadataState,
     /// `(guest, canonical host)` for each request, measured at discovery.
     expected: Vec<(PathBuf, PathBuf)>,
+    /// Launch warnings emitted after the primary notice, without adding a bind.
+    warnings: Vec<String>,
 }
 
 /// What the guest can do with the metadata after this launch, and therefore what
@@ -142,6 +149,8 @@ enum MetadataState {
     /// Inside the writable project bind, so the guest already reaches it and an
     /// `ro` bind there would carve a read-only hole in the project.
     InProjectBind,
+    /// An ordinary checkout's `.git` directory is bound read-only on request.
+    OrdinaryReadOnly,
     /// Carried by an enclosing declaration of the user's, which keeps its own
     /// access.
     Enclosing(MountOrigin),
@@ -183,6 +192,10 @@ impl GitMetadataReport {
                  hooks and config shared by every worktree of this repository"
                     .to_string(),
             ),
+            MetadataState::OrdinaryReadOnly => Some(
+                "==> Git metadata: ordinary checkout, read-only (--git-mount=rw|off to change)"
+                    .to_string(),
+            ),
             MetadataState::InProjectBind => Some(
                 "==> Git metadata: linked worktree, inside the project bind (writable); no \
                  automatic mount was added"
@@ -199,7 +212,16 @@ impl GitMetadataReport {
     /// The two skipped states hold no request, so a `prepare` failure on such a
     /// launch keeps exactly the chain it had before the feature.
     fn has_requests(&self) -> bool {
-        matches!(self.state, MetadataState::Bound(_))
+        matches!(
+            self.state,
+            MetadataState::Bound(_) | MetadataState::OrdinaryReadOnly
+        )
+    }
+
+    /// Launch warnings that accompany the primary notice (for example an
+    /// ordinary checkout left unshadowed by `rw` or `off`).
+    pub(crate) fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// Wrap a [`crate::mount::prepare`] failure with the one fact the refusal
@@ -212,10 +234,14 @@ impl GitMetadataReport {
         if !self.has_requests() {
             return error;
         }
-        error.context(
+        let context = if matches!(self.state, MetadataState::OrdinaryReadOnly) {
+            "preparing mounts (including automatic Git metadata mounts for this checkout; \
+             --git-mount=off launches without them, and every other check still applies)"
+        } else {
             "preparing mounts (including automatic Git metadata mounts for this linked worktree; \
-             --git-mount=off launches without them, and every other check still applies)",
-        )
+             --git-mount=off launches without them, and every other check still applies)"
+        };
+        error.context(context)
     }
 
     /// Narrows — does not close — the gap between discovery and binding: every
@@ -259,6 +285,80 @@ pub(crate) fn discover(
     mode: GitMountMode,
     topology: LaunchTopology<'_>,
 ) -> Result<GitMetadataMounts, GitMetadataError> {
+    let mode_off = matches!(mode, GitMountMode::Off);
+    let mode_writable = matches!(mode, GitMountMode::ReadWrite);
+    let dot_git = topology.project_dir.join(".git");
+    let dot_git_meta = fs::symlink_metadata(&dot_git).ok();
+    let dot_git_is_dir = dot_git_meta
+        .as_ref()
+        .map(|meta| meta.file_type().is_dir())
+        .unwrap_or(false);
+    let dot_git_is_symlink = dot_git_meta
+        .as_ref()
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false);
+    let git_dir_valid = topology.mode_explicit
+        && !mode_off
+        && !dot_git_is_symlink
+        && dot_git_is_dir
+        && ordinary_git_dir_valid(&dot_git);
+    match ordinary_git_decision(OrdinaryGitFacts {
+        mode_explicit: topology.mode_explicit,
+        mode_off,
+        mode_writable,
+        dot_git_is_dir,
+        dot_git_is_symlink,
+        git_dir_valid,
+    }) {
+        OrdinaryGitDecision::RefuseSymlink => {
+            return Err(GitMetadataError::layout(
+                topology.project_dir,
+                Refusal::OrdinarySymlink { path: dot_git },
+            ));
+        }
+        OrdinaryGitDecision::BindReadOnly => {
+            let host = fs::canonicalize(&dot_git).unwrap_or_else(|_| dot_git.clone());
+            let guest = topology.project_guest.join(".git");
+            let Some(mount) = ExtraMount::automatic_bind_paths(&host, &guest, BindAccess::ReadOnly)
+            else {
+                return Err(GitMetadataError::layout(
+                    topology.project_dir,
+                    Refusal::NonUtf8 { metadata: guest },
+                ));
+            };
+            return Ok(GitMetadataMounts {
+                requests: vec![MountRequest {
+                    origin: MountOrigin::GitMetadata {
+                        role: GitMetadataRole::Checkout,
+                    },
+                    mount,
+                }],
+                report: GitMetadataReport {
+                    worktree: topology.project_dir.to_path_buf(),
+                    state: MetadataState::OrdinaryReadOnly,
+                    expected: vec![(guest, host)],
+                    warnings: Vec::new(),
+                },
+            });
+        }
+        OrdinaryGitDecision::WarnUnshadowedWritable => {
+            return Ok(ordinary_warning(
+                topology.project_dir,
+                "warning: Git metadata: ordinary checkout .git is writable (--git-mount=rw); \
+                 the guest can change refs, objects, hooks and config",
+            ));
+        }
+        OrdinaryGitDecision::WarnUnshadowedOff => {
+            return Ok(ordinary_warning(
+                topology.project_dir,
+                "warning: Git metadata: ordinary checkout .git is not mounted read-only \
+                 (--git-mount=off); the guest can change refs, objects, hooks and config through \
+                 the project bind",
+            ));
+        }
+        OrdinaryGitDecision::NoOp => {}
+    }
+
     let access = match git_mount_access(mode.facts()) {
         MountAccessDecision::Skip => return Ok(GitMetadataMounts::default()),
         MountAccessDecision::ReadOnly => BindAccess::ReadOnly,
@@ -288,6 +388,30 @@ pub(crate) fn discover(
             &measured,
         ));
     };
+
+    let pointer_owner_writable = dot_git_meta
+        .as_ref()
+        .map(|meta| meta.permissions().mode() & 0o200 != 0)
+        .unwrap_or(false);
+    let pointer_decision = pointer_guard(PointerGuardFacts {
+        linked: true,
+        mode_off,
+        mode_writable,
+        owner_writable: pointer_owner_writable,
+    });
+    if pointer_decision == PointerGuardDecision::RefuseNotOwnerWritable {
+        let mode = dot_git_meta
+            .as_ref()
+            .map(|meta| meta.permissions().mode() & 0o7777)
+            .unwrap_or(0);
+        return Err(GitMetadataError::layout(
+            topology.project_dir,
+            Refusal::PointerNotOwnerWritable {
+                pointer: dot_git,
+                mode,
+            },
+        ));
+    }
 
     let coverage = worktree_coverage(CoverageFacts {
         worktree_under_common: byte_contains(&common.guest, &worktree.guest),
@@ -443,14 +567,78 @@ pub(crate) fn discover(
         state = MetadataState::Bound(access);
     }
 
+    if pointer_decision == PointerGuardDecision::Protect {
+        let pointer_host = fs::canonicalize(&dot_git).unwrap_or_else(|_| dot_git.clone());
+        let pointer_guest = topology.project_guest.join(".git");
+        let Some(mount) =
+            ExtraMount::automatic_bind_paths(&pointer_host, &pointer_guest, BindAccess::ReadOnly)
+        else {
+            return Err(GitMetadataError::layout(
+                topology.project_dir,
+                Refusal::NonUtf8 {
+                    metadata: pointer_guest,
+                },
+            ));
+        };
+        expected.push((pointer_guest, pointer_host));
+        requests.push(MountRequest {
+            origin: MountOrigin::GitMetadata {
+                role: GitMetadataRole::Pointer,
+            },
+            mount,
+        });
+        state = MetadataState::Bound(BindAccess::ReadOnly);
+    }
+
     Ok(GitMetadataMounts {
         requests,
         report: GitMetadataReport {
             worktree: topology.project_dir.to_path_buf(),
             state,
             expected,
+            warnings: Vec::new(),
         },
     })
+}
+
+/// Open `.git` with `O_NOFOLLOW | O_DIRECTORY` and validate the directory.
+///
+/// The `symlink_metadata` check above classifies the path; this open is the
+/// one that decides, so a symlink swapped in before validation fails closed
+/// instead of redirecting the read.
+fn ordinary_git_dir_valid(dot_git: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(dir) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dot_git)
+    else {
+        return false;
+    };
+    if !dir.metadata().map(|meta| meta.is_dir()).unwrap_or(false) {
+        return false;
+    }
+    let Ok(canonical) = fs::canonicalize(dot_git) else {
+        return false;
+    };
+    if !git_dir_contract(&canonical) {
+        return false;
+    }
+    // Keep the verified directory descriptor open across validation.
+    drop(dir);
+    true
+}
+
+fn ordinary_warning(project_dir: &Path, warning: &str) -> GitMetadataMounts {
+    GitMetadataMounts {
+        requests: Vec::new(),
+        report: GitMetadataReport {
+            worktree: project_dir.to_path_buf(),
+            state: MetadataState::Silent,
+            expected: Vec::new(),
+            warnings: vec![warning.to_string()],
+        },
+    }
 }
 
 /// The first declaration that encloses `guest`, and what it means for the
@@ -586,6 +774,25 @@ impl std::fmt::Display for GitMetadataError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let worktree = crate::one_line::quoted_path(&self.worktree);
         let reason = self.reason.render();
+        if let Refusal::OrdinarySymlink { path } = &self.reason {
+            return write!(
+                f,
+                "Git metadata for {worktree} is unusable: {}. Remove the symlink or pass \
+                 --git-mount=off to launch without automatic Git metadata mounts.",
+                Refusal::OrdinarySymlink { path: path.clone() }.render()
+            );
+        }
+        if let Refusal::PointerNotOwnerWritable { pointer, mode } = &self.reason {
+            let pointer_quoted = crate::one_line::quoted_path(pointer);
+            return write!(
+                f,
+                "linked worktree metadata for {worktree} cannot be protected: {pointer_quoted} is \
+                 not owner-writable (mode {mode:04o}), so the read-only `.git` mount would fail \
+                 when the VM starts. Run `chmod u+w {pointer_quoted}` or pass \
+                 --git-mount=rw|off to launch without read-only protection for the `.git` pointer \
+                 file."
+            );
+        }
         if self.reason.is_race() {
             // A race is not a broken repository, so `git worktree repair` would
             // be advice about the wrong thing.
@@ -681,6 +888,13 @@ enum Refusal {
         guest: PathBuf,
         expected: PathBuf,
         prepared: Option<PathBuf>,
+    },
+    OrdinarySymlink {
+        path: PathBuf,
+    },
+    PointerNotOwnerWritable {
+        pointer: PathBuf,
+        mode: u32,
     },
 }
 
@@ -857,6 +1071,13 @@ impl Refusal {
                     quoted(guest),
                     quoted(expected)
                 )
+            }
+            Self::OrdinarySymlink { path } => format!(
+                "{} is a symlink; automatic Git handling refuses symlinks at the checkout root",
+                quoted(path)
+            ),
+            Self::PointerNotOwnerWritable { pointer, .. } => {
+                format!("{} is not owner-writable", quoted(pointer))
             }
         }
     }
@@ -2012,6 +2233,105 @@ pub fn declaration_enclosure(f: EnclosureFacts) -> (e: Enclosure)
         Enclosure::Reachable
     } else {
         Enclosure::Shadowed
+    }
+}
+/// The facts measured for an ordinary checkout at the launch root. `git_dir_valid`
+/// is measured only when the mode is explicit and not `off`, because `off` must
+/// not read the checkout's contents.
+#[derive(Clone, Copy, Debug)]
+pub struct OrdinaryGitFacts {
+    pub mode_explicit: bool,
+    pub mode_off: bool,
+    pub mode_writable: bool,
+    pub dot_git_is_dir: bool,
+    pub dot_git_is_symlink: bool,
+    pub git_dir_valid: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
+pub enum OrdinaryGitDecision {
+    NoOp,
+    RefuseSymlink,
+    BindReadOnly,
+    WarnUnshadowedWritable,
+    WarnUnshadowedOff,
+}
+
+/// How `--git-mount` treats an ordinary checkout's `.git` directory. Only an
+/// explicit non-`off` mode applies automatic handling to ordinary checkouts;
+/// `off` warns on a present `.git` directory without reading it, and a symlink
+/// fails closed only when automatic handling applies.
+pub fn ordinary_git_decision(f: OrdinaryGitFacts) -> (d: OrdinaryGitDecision)
+    ensures
+        (d == OrdinaryGitDecision::RefuseSymlink) == (f.mode_explicit && !f.mode_off
+            && f.dot_git_is_symlink),
+        (d == OrdinaryGitDecision::BindReadOnly) == (f.mode_explicit && !f.mode_off
+            && !f.dot_git_is_symlink && f.dot_git_is_dir && f.git_dir_valid
+            && !f.mode_writable),
+        (d == OrdinaryGitDecision::WarnUnshadowedWritable) == (f.mode_explicit && !f.mode_off
+            && !f.dot_git_is_symlink && f.dot_git_is_dir && f.git_dir_valid
+            && f.mode_writable),
+        (d == OrdinaryGitDecision::WarnUnshadowedOff) == (f.mode_explicit && f.mode_off
+            && f.dot_git_is_dir),
+        (d == OrdinaryGitDecision::NoOp) == (!f.mode_explicit
+            || (f.mode_off && !f.dot_git_is_dir)
+            || (!f.mode_off && !f.dot_git_is_symlink
+                && (!f.dot_git_is_dir || !f.git_dir_valid))),
+{
+    if !f.mode_explicit {
+        OrdinaryGitDecision::NoOp
+    } else if f.mode_off {
+        if f.dot_git_is_dir {
+            OrdinaryGitDecision::WarnUnshadowedOff
+        } else {
+            OrdinaryGitDecision::NoOp
+        }
+    } else if f.dot_git_is_symlink {
+        OrdinaryGitDecision::RefuseSymlink
+    } else if !f.dot_git_is_dir || !f.git_dir_valid {
+        OrdinaryGitDecision::NoOp
+    } else if f.mode_writable {
+        OrdinaryGitDecision::WarnUnshadowedWritable
+    } else {
+        OrdinaryGitDecision::BindReadOnly
+    }
+}
+
+/// The facts for protecting a linked worktree's `.git` pointer file with a
+/// read-only single-file bind.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerGuardFacts {
+    pub linked: bool,
+    pub mode_off: bool,
+    pub mode_writable: bool,
+    pub owner_writable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
+pub enum PointerGuardDecision {
+    Skip,
+    Protect,
+    RefuseNotOwnerWritable,
+}
+
+/// Read-only modes bind the linked worktree's `.git` pointer file read-only, but
+/// a file without its owner-write bit (for example mode 0444) makes the sandbox
+/// open fail before the VM starts, so discovery refuses it with an actionable
+/// message instead.
+pub fn pointer_guard(f: PointerGuardFacts) -> (d: PointerGuardDecision)
+    ensures
+        (d == PointerGuardDecision::Skip) == (!f.linked || f.mode_off || f.mode_writable),
+        (d == PointerGuardDecision::Protect) == (f.linked && !f.mode_off && !f.mode_writable
+            && f.owner_writable),
+        (d == PointerGuardDecision::RefuseNotOwnerWritable) == (f.linked && !f.mode_off
+            && !f.mode_writable && !f.owner_writable),
+{
+    if !f.linked || f.mode_off || f.mode_writable {
+        PointerGuardDecision::Skip
+    } else if f.owner_writable {
+        PointerGuardDecision::Protect
+    } else {
+        PointerGuardDecision::RefuseNotOwnerWritable
     }
 }
 } // verus!
