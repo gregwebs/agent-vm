@@ -596,14 +596,14 @@ fn copy_validated_tree(dir: &OwnedFd, dst: &Path, rel: &[u8], depth: u32) -> Res
         child_rel.push(b'/');
         child_rel.extend_from_slice(name_bytes);
         let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let kind = (stat.st_mode as u32) & libc::S_IFMT as u32;
-        if kind == libc::S_IFLNK as u32 {
+        let kind = u64::from(stat.st_mode) & u64::from(libc::S_IFMT);
+        if kind == u64::from(libc::S_IFLNK) {
             bail!(
                 "refusing symlink inside shadow objects: {}",
                 escape_ref_name(&child_rel)
             );
         }
-        if kind == libc::S_IFDIR as u32 {
+        if kind == u64::from(libc::S_IFDIR) {
             let fd = openat(
                 dir,
                 name,
@@ -613,7 +613,7 @@ fn copy_validated_tree(dir: &OwnedFd, dst: &Path, rel: &[u8], depth: u32) -> Res
             let child_dst = dst.join(name);
             create_private_dir(&child_dst)?;
             copy_validated_tree(&fd, &child_dst, &child_rel, depth + 1)?;
-        } else if kind == libc::S_IFREG as u32 {
+        } else if kind == u64::from(libc::S_IFREG) {
             if starts_with(&child_rel, b"objects/info/") {
                 continue;
             }
@@ -624,7 +624,7 @@ fn copy_validated_tree(dir: &OwnedFd, dst: &Path, rel: &[u8], depth: u32) -> Res
                 Mode::empty(),
             )?;
             let stat = fstat(&fd)?;
-            if (stat.st_mode as u32) & libc::S_IFMT as u32 != libc::S_IFREG as u32 {
+            if u64::from(stat.st_mode) & u64::from(libc::S_IFMT) != u64::from(libc::S_IFREG) {
                 bail!(
                     "shadow object changed into a special node: {}",
                     escape_ref_name(&child_rel)
@@ -706,9 +706,9 @@ fn skip_errno(error: Errno) -> bool {
     )
 }
 
-fn kind_at(dir: &OwnedFd, name: &OsStr) -> Result<Option<u32>> {
+fn kind_at(dir: &OwnedFd, name: &OsStr) -> Result<Option<u64>> {
     match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => Ok(Some((stat.st_mode as u32) & libc::S_IFMT as u32)),
+        Ok(stat) => Ok(Some(u64::from(stat.st_mode) & u64::from(libc::S_IFMT))),
         Err(error) if skip_errno(error) => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -724,13 +724,13 @@ fn read_regular_at(
     let Some(kind) = kind_at(dir, name)? else {
         return Ok(None);
     };
-    if kind == libc::S_IFLNK as u32 {
+    if kind == u64::from(libc::S_IFLNK) {
         if strict {
             bail!("refusing symlink at shadow {label}");
         }
         return Ok(None);
     }
-    if kind != libc::S_IFREG as u32 {
+    if kind != u64::from(libc::S_IFREG) {
         if strict {
             bail!("refusing non-regular file at shadow {label}");
         }
@@ -747,7 +747,7 @@ fn read_regular_at(
         Err(error) => return Err(error.into()),
     };
     let stat = fstat(&fd)?;
-    if (stat.st_mode as u32) & libc::S_IFMT as u32 != libc::S_IFREG as u32 {
+    if u64::from(stat.st_mode) & u64::from(libc::S_IFMT) != u64::from(libc::S_IFREG) {
         if strict {
             bail!("refusing special node at shadow {label}");
         }
@@ -871,10 +871,10 @@ fn read_loose_refs(
         }
         return Ok(());
     };
-    if kind == libc::S_IFLNK as u32 {
+    if kind == u64::from(libc::S_IFLNK) {
         bail!("refusing symlink at shadow refs");
     }
-    if kind != libc::S_IFDIR as u32 {
+    if kind != u64::from(libc::S_IFDIR) {
         bail!("shadow refs is not a directory");
     }
     let refs_dir = openat(
@@ -915,7 +915,7 @@ fn walk_loose_refs(
         let Some(kind) = kind_at(dir, name)? else {
             continue;
         };
-        if kind == libc::S_IFLNK as u32 {
+        if kind == u64::from(libc::S_IFLNK) {
             if strict {
                 bail!(
                     "refusing symlink inside shadow refs: {}",
@@ -924,7 +924,7 @@ fn walk_loose_refs(
             }
             continue;
         }
-        if kind == libc::S_IFDIR as u32 {
+        if kind == u64::from(libc::S_IFDIR) {
             let fd = openat(
                 dir,
                 name,
@@ -932,7 +932,7 @@ fn walk_loose_refs(
                 Mode::empty(),
             )?;
             walk_loose_refs(&fd, &child_rel, strict, out, depth + 1)?;
-        } else if kind == libc::S_IFREG as u32 {
+        } else if kind == u64::from(libc::S_IFREG) {
             if !is_candidate_source(&child_rel) {
                 continue;
             }
@@ -1096,7 +1096,7 @@ fn shadow_lock_is_active(shadow_dir: &Path) -> bool {
     let Some(kind) = kind_at(&dir, OsStr::new(OWNER_LOCK)).ok().flatten() else {
         return false;
     };
-    if kind != libc::S_IFREG as u32 {
+    if kind != u64::from(libc::S_IFREG) {
         return false;
     }
     let Ok(fd) = openat(

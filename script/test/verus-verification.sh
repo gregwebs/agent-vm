@@ -90,7 +90,7 @@ repo_gate() {
     [[ -n "$region" ]] ||
         fail "cargo verus never checked the agent-vm crate: [package.metadata.verus] verify = true may have been removed from crates/agent-vm/Cargo.toml"
 
-    printf '%s\n' "$region" | grep -Eq "$RESULTS_OK" ||
+    grep -Eq "$RESULTS_OK" <<<"$region" ||
         fail "the verification gate verified 0 functions in agent-vm: [package.metadata.verus] verify = true or the verus! block may have been removed"
 
     echo "verus gate: agent-vm contracts verified"
